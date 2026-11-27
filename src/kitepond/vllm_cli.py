@@ -185,8 +185,14 @@ def _prepare_serve(args: argparse.Namespace) -> None:
     full_glm = model.kind == CheckpointKind.MODEL_OPT_MIXED
     if full_glm and mode != (8, 1, 8):
         raise ValueError("Full GLM-5.3 NVFP4 requires TP8 with DP1 and DCP8")
-    if model.kind == CheckpointKind.FLASH_FP8 and mode != (8, 1, 1):
-        raise ValueError("GLM-5.3-Flash FP8 requires TP8 with DP1 and DCP1")
+    if model.kind == CheckpointKind.FLASH_FP8:
+        if mode not in ((8, 1, 1), (8, 1, 8)):
+            raise ValueError("GLM-5.3-Flash FP8 requires TP8 with DP1 and DCP1 or DCP8")
+        if mode == (8, 1, 8) and args.speculative_config is None:
+            raise ValueError(
+                'GLM-5.3-Flash FP8 DCP8 requires --speculative-config '
+                '{"method":"mtp","num_speculative_tokens":3}'
+            )
 
     _, dp, dcp = mode
     _require(args, enable_expert_parallel=True, data_parallel_size_local=dp)
