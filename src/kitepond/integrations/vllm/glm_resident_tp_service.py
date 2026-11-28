@@ -22,6 +22,7 @@ from .glm_resident_tp_launch import (
     GlmResidentTpPrefillMooncakeConnector,
     GlmResidentTpPrefillScheduler,
     GlmResidentTpPrefillWorker,
+    _Profile,
 )
 
 MIDDLEWARE = f"{resident_tp_control.__module__}.{resident_tp_control.__name__}"
@@ -32,7 +33,13 @@ def _path(cls):
 
 
 def configure_resident_tp_service(
-    config, *, role, relay_file, model_sha256=None, decode_host=None
+    config,
+    *,
+    role,
+    relay_file,
+    model_sha256=None,
+    decode_host=None,
+    decode_bootstrap=None,
 ):
     """Set explicit classes before constructing the native vLLM role."""
     transfer = config.kv_transfer_config
@@ -81,7 +88,8 @@ def configure_resident_tp_service(
             actual != (4, 1, 1, 1, 4)
             or parallel.cp_kv_cache_interleave_size != 4
             or transfer.engine_id != p_engine
-            or transfer.kv_role != "kv_producer"
+            or transfer.kv_role
+            != ("kv_both" if decode_bootstrap is not None else "kv_producer")
             or not _digest(model_sha256)
             or K0_CONFIG in config.additional_config
         ):
@@ -92,7 +100,12 @@ def configure_resident_tp_service(
             "relay_file": relay_file,
             "decode_host": str(IPv4Address(decode_host)),
         }
+        if decode_bootstrap is not None:
+            result.additional_config[TP_PREFILL_PARAM]["decode_bootstrap"] = (
+                decode_bootstrap
+            )
         result.additional_config[K0_CONFIG] = {"model_sha256": model_sha256}
+        _Profile.from_config(result)
         worker, scheduler, connector = (
             GlmResidentTpPrefillWorker,
             GlmResidentTpPrefillScheduler,
@@ -105,6 +118,7 @@ def configure_resident_tp_service(
             or transfer.kv_role != "kv_both"
             or model_sha256 is not None
             or decode_host is not None
+            or decode_bootstrap is not None
         ):
             raise ValueError(
                 "Private reverse D requires its enrolled native DP4 selected owner"

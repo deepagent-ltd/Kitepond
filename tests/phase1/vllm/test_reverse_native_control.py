@@ -161,7 +161,7 @@ async def post(client, op, body, *, bearer=TOKEN):
     )
 
 
-def make_scheduler(tmp_path, monkeypatch, *, role):
+def make_scheduler(tmp_path, monkeypatch, *, role, p_warm=False):
     stock = _scheduler(tmp_path)
     cfg = stock.vllm_config
     file, relay = relay_file(tmp_path)
@@ -205,7 +205,13 @@ def make_scheduler(tmp_path, monkeypatch, *, role):
                 cfg.speculative_config = prior
 
         monkeypatch.setattr(prefill._Profile, "from_config", classmethod(profile))
-        engine_id, kv_role = "P", "kv_producer"
+        if p_warm:
+            cfg.additional_config[TP_PREFILL_PARAM]["decode_bootstrap"] = (
+                "http://127.0.0.1:31100"
+            )
+            cfg.scheduler_config.max_model_len = 4608
+            cfg.scheduler_config.max_num_batched_tokens = 4160
+        engine_id, kv_role = "P", "kv_both" if p_warm else "kv_producer"
         extra = {"bootstrap_server_address": "127.0.0.1:31000"}
 
     cfg.kv_transfer_config = KVTransferConfig(
@@ -224,6 +230,9 @@ def make_scheduler(tmp_path, monkeypatch, *, role):
 
         cache = native_layout()
         cache.hash_block_size = 16
+        if p_warm:
+            cache.num_blocks = 256
+            cfg.cache_config.num_gpu_blocks = cache.num_blocks
     return expected(
         vllm_config=cfg,
         kv_cache_config=cache,
@@ -592,9 +601,15 @@ def test_decode_terminal_cancel_withdraw_and_release_use_same_native_permit(
             }
             assert reverse._custody.owner.lease_for("next") is lease2
             original["reported_lanes"] = 4
-            assert (await post(client, "terminal-publish", publish)).json()["receipt"][
-                "status"
-            ] == "acked"
+            published = (await post(client, "terminal-publish", publish)).json()
+            assert published["receipt"]["status"] == "acked"
+            from kitepond.integrations.vllm.glm_tp_return_wire import open_origin
+
+            signed_release = open_origin(relay, "release", published["release_proof"])
+            assert signed_release["rank_statuses"] == ["acked"] * 4
+            assert signed_release["lease_sha256"] == lease2.sha256
+            assert signed_release["permit_sha256"] == original["read"].permit.sha256
+            assert signed_release["destinations"] == body["destinations"]
             assert reverse._custody.owner.lease_for("next") is None
             print(
                 "NATIVE_D_FAULT after_three_writer_fences held=true fourth released=true"

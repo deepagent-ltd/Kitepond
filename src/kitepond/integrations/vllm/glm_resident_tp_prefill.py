@@ -87,6 +87,35 @@ def bind_resident_tp_prefill_k0(
     )
 
 
+def bind_resident_tp_terminal_destination(
+    runner,
+    layout,
+    rank: int,
+    block_ids: tuple[tuple[int, ...], ...],
+    tail_stamps: Mapping[str, torch.Tensor],
+) -> ColdRestoreLayout:
+    """Address retained, writable P pages before their first imported read."""
+    transfer = runner.vllm_config.kv_transfer_config
+    if (
+        transfer is None
+        or transfer.kv_role not in ("kv_consumer", "kv_both")
+        or layout.committed_kda_slot != 0
+        or layout.target_valid_tokens != layout.draft_valid_tokens
+        or layout.boundary_status != "decode_ready"
+    ):
+        raise ValueError(
+            "GLM resident TP return needs its native consumer and accepted slot"
+        )
+    return _bind_resident_tp_k0_layout(
+        runner,
+        layout,
+        rank,
+        block_ids,
+        None,
+        tail_stamps,
+    )
+
+
 def _bind_resident_tp_k0_layout(
     runner,
     layout,
