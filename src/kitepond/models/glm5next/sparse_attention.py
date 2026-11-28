@@ -5,9 +5,6 @@
 import torch
 
 from vllm.utils.flashinfer import flashinfer_trtllm_batch_decode_with_kv_cache_mla
-from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
-    FlashInferMLASparseImpl,
-)
 
 
 def run_sm120_rank_attention(
@@ -42,6 +39,7 @@ def run_sm120_rank_attention(
     count, heads, _ = query.shape
     topk = physical_topk.shape[1]
     output = query.new_empty((count, heads, 512))
+    lse = query.new_empty((count, heads), dtype=torch.float32)
     result = flashinfer_trtllm_batch_decode_with_kv_cache_mla(
         query=query.unsqueeze(1),
         kv_cache=kv_cache.unsqueeze(1),
@@ -58,14 +56,14 @@ def run_sm120_rank_attention(
         sparse_mla_top_k=topk,
         kv_scale_format="arbitrary_fp32",
         backend="sparse",
+        lse=lse,
         return_lse=True,
         return_lse_base="base2",
     )
     if not isinstance(result, tuple) or len(result) != 2:
         raise RuntimeError("GLM DCP attention requires an actual FlashInfer LSE")
-    out, raw_lse = result
+    out, _ = result
     out = out.squeeze(1)
-    lse = FlashInferMLASparseImpl._normalize_lse(raw_lse, count, heads)
     empty = valid_counts == 0
     out.masked_fill_(empty[:, None, None], 0.0)
     lse.masked_fill_(empty[:, None], float("-inf"))
