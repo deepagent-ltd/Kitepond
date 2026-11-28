@@ -276,6 +276,18 @@ class NativeMixedPrefillTransport:
         flight.cancel.set()
         return first
 
+    def seal_unopened(self, reservation: MixedPrefillReservation) -> None:
+        """Close only when the transport never opened a scratch window."""
+        self._check_thread()
+        req_id = reservation.request_id
+        if req_id in self._flights:
+            raise ValueError("Mixed P transfer has already opened its native write")
+        zero = self._zero.get(req_id)
+        if zero is not None and zero[0] != reservation:
+            raise ValueError("Mixed P cancel changed its initialized native destination")
+        self._lifetime.retire_unopened(reservation)
+        self._zero.pop(req_id, None)
+
     def poll(self, reservation: MixedPrefillReservation) -> MixedPrefillCompletion | None:
         self._check_thread()
         flight = self._flights.get(reservation.request_id)
