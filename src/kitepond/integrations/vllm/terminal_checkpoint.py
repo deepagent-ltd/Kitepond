@@ -365,6 +365,14 @@ class StockTerminalCheckpoints:
             self._read_observer(lease, permit, checkpoint_proof)
         return permit
 
+    def active_read_permit(self, lease: TerminalPinLease) -> TerminalReadPermit:
+        """Read, but never create or revive, this retained lease's own permit."""
+        permit = self._require_live(lease).permit
+        if permit is None:
+            raise ValueError("Native terminal lease has no active read permit")
+        self.require_read_open(lease, permit)
+        return permit
+
     def require_read_open(
         self, lease: TerminalPinLease, permit: TerminalReadPermit
     ) -> None:

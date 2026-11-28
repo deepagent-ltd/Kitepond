@@ -11,7 +11,7 @@ from .glm_cold_prefill_admission import ColdPrefillControl, ColdPrefillPrompt
 from .glm_mixed_return_state import MixedPrefillReservation
 from .glm_private_mixed_prefill import GlmPrivateMixedPrefillScheduler
 from .glm_terminal_manifest import GlmTerminalCheckpointVerifier
-from .glm_warm_control import GlmWarmControl
+from .glm_warm_control import GlmWarmControl, TERM_PEER_ENROLL, TERM_PEER_LEASE
 from .glm_warm_decode_scheduler import GlmDecodeWarmReturns
 
 
@@ -124,6 +124,14 @@ class GlmPrivateMixedWarmDecodeControl:
         self.messages = GlmWarmControl(control, mixed_owner=self._owner)
         self.loop = GlmDecodeWarmReturns(scheduler, rpc, self.require_destination)
 
+        from .glm_private_terminal_peer import LocalTerminalPeerIssuer, configured_port
+
+        self._terminal_peer = None
+        if configured_port(scheduler.vllm_config) is not None:
+            self._terminal_peer = LocalTerminalPeerIssuer(
+                scheduler._terminal_startup, self.messages, p_engine_id, p_dp_owner,
+            )
+
     def require_destination(self, destination):
         if type(destination) is not MixedPrefillReservation or (
             destination.engine_id, destination.owner, destination.boot_id
@@ -137,6 +145,10 @@ class GlmPrivateMixedWarmDecodeControl:
             raise ValueError("Mixed D warm target has no live forward host offer")
 
     def handle(self, operation, payload):
+        if operation in {TERM_PEER_ENROLL, TERM_PEER_LEASE}:
+            if self._terminal_peer is None:
+                raise ValueError("Private mixed D terminal peer is not enabled")
+            return self._terminal_peer.handle(operation, payload)
         if operation == "warm_prepare" and payload.keys() == {"source", "destination"}:
             source = self.messages.open("source", payload["source"])
             destination = self.messages.open("mixed_destination", payload["destination"])

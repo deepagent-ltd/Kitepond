@@ -284,11 +284,20 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
         if self._private_rpc is not None or self._private_ack is None or not self._private_ack.attached:
             raise ValueError("Private mixed P worker controls require its completed startup")
         self._private_rpc = rpc
+        from .glm_private_terminal_peer import LocalTerminalPeerClient, configured_port
 
-    def bind_private_mixed_warm_ingress(self, decode_startup):
-        """Bind current D enrollment on the actual P Core owner thread."""
-        from .glm_private_mixed_warm import GlmPrivateMixedWarmIngress
-        from .glm_terminal_bootstrap import GlmTerminalStartup, TerminalStartupIdentity
+        port = configured_port(self.vllm_config)
+        if port is not None:
+            identity = self._require_private_warm_binding()
+            role = self._private_role
+            client = LocalTerminalPeerClient(
+                port, identity, self._private_early._messages,
+                role.worker_engine_id, role.dp_rank,
+            )
+            self._install_private_warm_verifier(client.verifier())
+
+    def _require_private_warm_binding(self):
+        from .glm_terminal_bootstrap import TerminalStartupIdentity
 
         if (
             not self._private_producer
@@ -298,21 +307,32 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
             or not self._private_ack.attached
             or self._private_warm_ingress is not None
             or type(self.connector) is not EarlyMooncakeConnector
-            or type(decode_startup) is not GlmTerminalStartup
         ):
             raise ValueError("Private mixed P warm binding needs the enrolled native owners")
         self._private_early._require_owner()
         role = self._private_role
-        identity = TerminalStartupIdentity(
+        return TerminalStartupIdentity(
             role.d_engine_id, role.d_boot_id,
             self.vllm_config.additional_config["kitepond_glm_host"]["model_sha256"],
         )
-        verifier = decode_startup.require_local_prefill_verifier(identity)
+
+    def _install_private_warm_verifier(self, verifier):
+        from .glm_private_mixed_warm import GlmPrivateMixedWarmIngress
+
         ingress = GlmPrivateMixedWarmIngress(
             self, self._private_early._control, verifier,
         )
         self._private_warm_ingress = ingress
         return ingress
+
+    def bind_private_mixed_warm_ingress(self, decode_startup):
+        """Bind current D enrollment on the actual P Core owner thread."""
+        from .glm_terminal_bootstrap import GlmTerminalStartup
+
+        if type(decode_startup) is not GlmTerminalStartup:
+            raise ValueError("Private mixed P warm binding needs the enrolled native owners")
+        identity = self._require_private_warm_binding()
+        return self._install_private_warm_verifier(decode_startup.require_local_prefill_verifier(identity))
 
     def _call(self, method, *args):
         if self._private_rpc is None:

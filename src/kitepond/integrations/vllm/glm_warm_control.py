@@ -34,6 +34,8 @@ from .terminal_checkpoint import (
 )
 
 NAMESPACE = "kitepond.glm-warm-return.v1"
+TERM_PEER_ENROLL = "terminal_peer_enrollment"
+TERM_PEER_LEASE = "terminal_peer_read_lease"
 OPERATIONS = frozenset(
     {
         "warm_arm",
@@ -45,6 +47,8 @@ OPERATIONS = frozenset(
         "warm_poll",
         "warm_release",
         "warm_cancel",
+        TERM_PEER_ENROLL,
+        TERM_PEER_LEASE,
     }
 )
 

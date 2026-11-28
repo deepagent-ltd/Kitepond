@@ -126,6 +126,19 @@ def _load_credentials(config: VllmConfig) -> _Credentials:
     ):
         raise ValueError("GLM terminal startup requires the enabled native D role")
 
+    credentials = _read_terminal_credentials(path)
+    identity = credentials.identity
+    if (identity.engine_id, identity.boot_id) != (
+        config.kv_transfer_config.engine_id,
+        scope.get("boot_id"),
+    ) or identity.engine_id != scope.get("authority_engine_id"):
+        raise ValueError("GLM terminal credential file belongs to another engine boot")
+    return credentials
+
+
+def _read_terminal_credentials(path: str | None) -> _Credentials:
+    if not path or not os.path.isabs(path):
+        raise ValueError("A private GLM terminal credentials path is required")
     try:
         fd = os.open(path, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW | os.O_NONBLOCK)
         with os.fdopen(fd, "rb") as file:
@@ -165,12 +178,6 @@ def _load_credentials(config: VllmConfig) -> _Credentials:
         keys = tuple(bytes.fromhex(raw["rank_keys"][str(rank)]) for rank in range(4))
     except (UnicodeError, ValueError, OSError):
         raise ValueError("Invalid private GLM terminal credential file") from None
-
-    if (identity.engine_id, identity.boot_id) != (
-        config.kv_transfer_config.engine_id,
-        scope.get("boot_id"),
-    ) or identity.engine_id != scope.get("authority_engine_id"):
-        raise ValueError("GLM terminal credential file belongs to another engine boot")
     return _Credentials(identity, keys)
 
 
@@ -261,6 +268,7 @@ class GlmTerminalStartup:
         self._thread = get_ident()
         self._verify_transport = None
         self._local_prefill_peer: tuple[int, TerminalStartupIdentity] | None = None
+        self._local_peer_enrollment: tuple[tuple[TerminalRankEnrollment, ...], int] | None = None
         self._cold_regions: NativeGlmColdRegions | None = None
         self._cold_signers: tuple[TerminalRankSigner, ...] = ()
 
@@ -279,6 +287,29 @@ class GlmTerminalStartup:
         ):
             raise ValueError("Mixed P requires the enrolled native D boot and representation")
         return capture.verifier
+
+    def local_peer_enrollment(
+        self,
+    ) -> tuple[TerminalStartupIdentity, tuple[TerminalRankEnrollment, ...], int]:
+        self._require_owner()
+        peer, enrollment = self._local_prefill_peer, self._local_peer_enrollment
+        if peer is None or peer[0] != os.getpid() or enrollment is None:
+            raise ValueError("Native D terminal enrollment is unavailable")
+        self.require_local_prefill_verifier(peer[1])
+        return peer[1], *enrollment
+
+    def require_peer_lease(self, request_id: str, lease_sha256: str):
+        self._require_owner()
+        if self._local_prefill_peer is None:
+            raise ValueError("Native D terminal enrollment is unavailable")
+        self.require_local_prefill_verifier(self._local_prefill_peer[1])
+        owner = self._scheduler._terminal_checkpoints
+        lease = owner.lease_for(request_id)
+        if lease is None or lease.sha256 != lease_sha256:
+            raise ValueError("Native D does not retain the requested terminal lease")
+        permit = owner.active_read_permit(lease)
+        self._scheduler._terminal_capture.terminal_host_prefix.require_durable(lease)
+        return lease, permit
 
     def require_cold_regions(self) -> NativeGlmColdRegions:
         self._require_owner()
@@ -418,15 +449,14 @@ class GlmTerminalStartup:
                 raise ValueError(
                     "GLM terminal worker enrollment cannot authenticate rank or boot"
                 )
+        row_bytes = _terminal_mla_row_bytes(self._scheduler.vllm_config, cache, roles)
         verifier = GlmTerminalCheckpointVerifier(
             dict(enumerate(credentials.rank_keys)),
             {report.rank: report.region_sha256 for report in reports},
             fence.require_durable,
             roles,
             representation_sha256=identity.representation_sha256,
-            mla_row_bytes=_terminal_mla_row_bytes(
-                self._scheduler.vllm_config, cache, roles
-            ),
+            mla_row_bytes=row_bytes,
         )
         from .glm_cold_scheduler import _Deployment
 
@@ -457,6 +487,7 @@ class GlmTerminalStartup:
                 cold_regions.close()
             raise
         self._local_prefill_peer = os.getpid(), identity
+        self._local_peer_enrollment = tuple(sorted(reports, key=lambda report: report.rank)), row_bytes
         self._cold_regions = cold_regions
         if cold_regions is not None:
             self._cold_signers = tuple(
