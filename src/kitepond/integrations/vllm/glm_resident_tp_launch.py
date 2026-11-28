@@ -3,7 +3,7 @@
 
 import asyncio
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from ipaddress import IPv4Address
 from secrets import token_hex
 from threading import get_ident
@@ -22,12 +22,13 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
 from vllm.distributed.parallel_state import get_dcp_group
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu_worker import Worker
 
 from .glm_dcp_prefill_dp_decode import GlmDcpPrefillDpDecodeScope
-from .glm_k0_routes import K0_CONFIG, GlmK0Route, GlmK0SchedulerRoutes
+from .glm_k0_routes import K0_CONFIG, GlmK0Metadata, GlmK0Route, GlmK0SchedulerRoutes
 from .glm_k0_runtime import GlmK0PrefillRuntime
 from .glm_k0_worker import GlmK0MTP
 from .glm_mixed_forward_control import (
@@ -38,7 +39,11 @@ from .glm_mixed_forward_control import (
     GlmResidentPrefillOffer,
     GlmResidentRankReady,
 )
+from .glm_resident_tp_return_control import prefill_terminal_control
 from .glm_resident_tp_source import GlmResidentTpPrefillSource
+from .glm_reverse_terminal_control import P_TERMINAL_OPERATIONS
+from .glm_tp_return_native import GlmResidentTpReturnWorker
+from .glm_tp_return_scheduler import RETURN_WORKER_METHODS, GlmNativeTpReturnOwner
 from .host_authority import NativeHostGrant
 from .ready_transport import ReadyTicket
 from .terminal_checkpoint import TerminalTransferIdentity
@@ -52,6 +57,7 @@ class _Profile:
     relay: GlmMixedForwardControl
     decode_host: str
     model_sha256: str
+    decode_bootstrap: str | None
 
     @classmethod
     def from_config(cls, cfg):
@@ -62,12 +68,13 @@ class _Profile:
         parallel = cfg.parallel_config
         if (
             type(settings) is not dict
-            or settings.keys() != {"relay_file", "decode_host"}
+            or settings.keys() - {"decode_bootstrap"} != {"relay_file", "decode_host"}
             or type(k0) is not dict
             or k0.keys() != {"model_sha256"}
             or not _digest(k0["model_sha256"])
             or transfer is None
-            or transfer.kv_role != "kv_producer"
+            or transfer.kv_role
+            != ("kv_both" if "decode_bootstrap" in settings else "kv_producer")
             or (
                 parallel.tensor_parallel_size,
                 parallel.pipeline_parallel_size,
@@ -102,7 +109,27 @@ class _Profile:
                 "Resident TP P bootstrap does not match its authenticated engine"
             )
         decode_host = str(IPv4Address(settings["decode_host"]))
-        return cls(relay, decode_host, k0["model_sha256"])
+        bootstrap = settings.get("decode_bootstrap")
+        if "decode_bootstrap" in settings:
+            if type(bootstrap) is not str:
+                raise ValueError(
+                    "Resident TP P reverse bootstrap must be an HTTP endpoint"
+                )
+            endpoint = urlsplit(bootstrap)
+            if (
+                endpoint.scheme != "http"
+                or endpoint.hostname != decode_host
+                or not endpoint.port
+                or endpoint.username is not None
+                or endpoint.path
+                or endpoint.query
+                or endpoint.fragment
+                or relay.identity[-1] != 2
+            ):
+                raise ValueError(
+                    "Resident TP P reverse bootstrap changed the selected D owner"
+                )
+        return cls(relay, decode_host, k0["model_sha256"], bootstrap)
 
 
 class GlmResidentTpPrefillMooncakeConnector(MooncakeConnector):
@@ -115,6 +142,7 @@ class GlmResidentTpPrefillMooncakeConnector(MooncakeConnector):
         )
         self._owner = None
         self.source = None
+        self.reverse_worker = None
         super().__init__(vllm_config, role, kv_cache_config)
         if role is KVConnectorRole.WORKER:
             worker = self.connector_worker
@@ -149,6 +177,27 @@ class GlmResidentTpPrefillMooncakeConnector(MooncakeConnector):
             ),
         )
 
+    def may_load_async(self, request):
+        owner = None if self._owner is None else self._owner.native_return
+        if owner is not None and owner.owns_unpublished(request):
+            return True
+        return super().may_load_async(request)
+
+    def get_num_new_matched_tokens(self, request, num_computed_tokens):
+        owner = None if self._owner is None else self._owner.native_return
+        if owner is not None:
+            matched = owner.matched(request, num_computed_tokens)
+            if matched is not None:
+                return matched, True
+        return super().get_num_new_matched_tokens(request, num_computed_tokens)
+
+    def update_state_after_alloc(self, request, blocks, num_external_tokens):
+        owner = None if self._owner is None else self._owner.native_return
+        if owner is not None and owner.owns_unpublished(request):
+            owner.on_allocation(request, blocks, num_external_tokens)
+            return
+        return super().update_state_after_alloc(request, blocks, num_external_tokens)
+
     def on_new_request(self, request):
         plan = self._routes.require(request)
         super().on_new_request(request)
@@ -161,6 +210,9 @@ class GlmResidentTpPrefillMooncakeConnector(MooncakeConnector):
         return held, response
 
     def build_connector_meta(self, scheduler_output):
+        owner = None if self._owner is None else self._owner.native_return
+        if owner is not None:
+            owner.normalize_first_k0_step(scheduler_output)
         return self._routes.build(
             scheduler_output, super().build_connector_meta(scheduler_output)
         )
@@ -174,6 +226,17 @@ class GlmResidentTpPrefillMooncakeConnector(MooncakeConnector):
         ):
             raise ValueError("Resident TP P runner changed the startup model identity")
         rank_source.bind_runner(runner)
+        if profile.decode_bootstrap is not None:
+            self.reverse_worker = GlmResidentTpReturnWorker(
+                self.connector_worker,
+                profile.relay,
+                profile.decode_bootstrap,
+                runner,
+                rank_source._tail_stamps,
+            )
+            runner.kitepond_k0.bind_warm_import_verifier(
+                self.reverse_worker.verify_warm_import,
+            )
         runner.kitepond_k0.bind_resident_authority(
             profile.relay.decode_engine_id,
             profile.relay.identity[3],
@@ -216,13 +279,26 @@ class GlmResidentTpPrefillScheduler(Scheduler):
         self._rpc = None
         self._seen: dict[str, int] = {}
 
+        self.native_return = (
+            GlmNativeTpReturnOwner(self, self.connector.profile)
+            if self.connector.profile.decode_bootstrap is not None
+            else None
+        )
+        if self.native_return is not None and self.recompute_kv_load_failures:
+            raise ValueError(
+                "Mixed P native return requires kv_load_failure_policy=fail"
+            )
+
     def get_owner_worker_control_registration(self):
         def bind(rpc):
             if self._rpc is not None:
                 raise ValueError("Resident TP P worker owner already enrolled")
             self._rpc = rpc
 
-        return (_PREPARE, _RETIRE), bind
+        methods = (_PREPARE, _RETIRE)
+        if self.native_return is not None:
+            methods += RETURN_WORKER_METHODS
+        return methods, bind
 
     def add_request(self, request):
         params = request.kv_transfer_params or {}
@@ -303,11 +379,15 @@ class GlmResidentTpPrefillScheduler(Scheduler):
             request.request_id, command.transfer_id, command.epoch, grant.sha256
         )
         ticket = ReadyTicket(attempt, token_hex(16))
-        if command.original_tokens != 4097:
+        imported = 0
+        reverse = self.native_return
+        if reverse is not None:
+            imported = reverse.attach(command, request)
+        elif command.original_tokens != 4097:
             raise ValueError(
                 "Resident TP P warm continuation needs its native receiver"
             )
-        self.connector.stage_prefill(request, grant, ticket)
+        self.connector.stage_prefill(request, grant, ticket, imported)
         self._active = _Pending(request, command, scope, ticket)
         try:
             super().add_request(request)
@@ -315,6 +395,8 @@ class GlmResidentTpPrefillScheduler(Scheduler):
             if request.request_id not in self.requests:
                 self._active = None
                 self.connector._routes.retire(request)
+                if reverse is not None:
+                    reverse.retire_request(request)
             raise
         self._seen[command.transfer_id] = command.deadline_monotonic_ns
 
@@ -326,6 +408,12 @@ class GlmResidentTpPrefillScheduler(Scheduler):
 
     def prefill_control(self, operation, envelope):
         relay = self.connector.profile.relay
+        if operation in P_TERMINAL_OPERATIONS:
+            if self.native_return is None:
+                raise ValueError("Resident P warm receiver is not enabled")
+            return prefill_terminal_control(
+                self.native_return, relay, operation, envelope
+            )
         command = relay.open_prefill(operation, envelope)
         active = self._active
         if operation == "admit" or active is None or active.command != command:
@@ -370,10 +458,88 @@ class GlmResidentTpPrefillScheduler(Scheduler):
             active.offer = offer
         return {"arm": relay.seal("arm", active.offer)}
 
+    def schedule(self, *args, **kwargs):
+        reverse = self.native_return
+        if reverse is not None:
+            reverse.expire_idle_prefix()
+        plan = super().schedule(*args, **kwargs)
+        if reverse is not None:
+            reverse.observe_schedule(plan)
+            reverse.observe_first_read(plan)
+        return plan
+
+    def update_from_output(self, scheduler_output, model_runner_output):
+        reverse = self.native_return
+        pending = None if reverse is None else reverse.pending
+        if pending is not None and pending.request is not None:
+            key = pending.request.request_id
+            transfer = model_runner_output.kv_connector_output
+            if pending.published and not reverse.ledger["loaded"]:
+                transfer = transfer if transfer is not None else KVConnectorOutput()
+                transfer = replace(
+                    transfer,
+                    failed_recving=set(transfer.failed_recving or ()) | {key},
+                    finished_recving=set(transfer.finished_recving or ()) | {key},
+                    finished_sending=set(transfer.finished_sending or ()) - {key},
+                )
+            elif (
+                not pending.published
+                and transfer is not None
+                and key in (transfer.failed_recving or ())
+            ):
+                # Native failures are consumed before the completion hook.
+                # Hold private pages until the owner authenticates all fences.
+                transfer = replace(
+                    transfer, failed_recving=set(transfer.failed_recving) - {key}
+                )
+            if transfer is not model_runner_output.kv_connector_output:
+                model_runner_output = replace(
+                    model_runner_output, kv_connector_output=transfer
+                )
+        return super().update_from_output(scheduler_output, model_runner_output)
+
+    def _publish_native_return(self, output):
+        return super()._update_from_kv_xfer_finished(output)
+
+    def _update_from_kv_xfer_finished(self, output):
+        reverse = self.native_return
+        pending = None if reverse is None else reverse.pending
+        if (
+            pending is not None
+            and pending.request is not None
+            and not pending.published
+        ):
+            key = pending.request.request_id
+            output = replace(
+                output,
+                finished_recving=set(output.finished_recving or ()) - {key},
+                failed_recving=set(output.failed_recving or ()) - {key},
+                finished_sending=set(output.finished_sending or ()) - {key},
+            )
+        return super()._update_from_kv_xfer_finished(output)
+
+    def finish_requests(self, request_ids, finished_status):
+        finished = super().finish_requests(request_ids, finished_status)
+        reverse = self.native_return
+        pending = None if reverse is None else reverse.pending
+        if pending is not None and pending.request is not None and pending.read is None:
+            request = pending.request
+            if request.is_finished() and request.request_id in self._aborted_kv_loads:
+                self._publish_native_return(
+                    KVConnectorOutput(finished_recving={request.request_id})
+                )
+        return finished
+
     def _free_blocks(self, request):
+        reverse = self.native_return
+        if reverse is not None:
+            reverse.retire_request(request)
         active = self._active
         if active is not None and active.request is request:
+            if reverse is not None:
+                reverse.retain_forward_prefix(active)
             if active.offer is None:
+                # Native expiry can release a send loan without an API poll.
                 self._rpc(_RETIRE, timeout=5, args=(active.ticket.attempt,))
             self._active = None
         return super()._free_blocks(request)
@@ -446,6 +612,10 @@ class GlmResidentTpPrefillWorker(Worker):
                 raise ValueError(
                     "Resident TP P warmup cannot process a serving request"
                 )
+        elif type(scheduler_output.kv_connector_metadata) is GlmK0Metadata:
+            reverse = self._connector().reverse_worker
+            if reverse is not None:
+                reverse.before_native_step(scheduler_output.kv_connector_metadata)
         return super().execute_model(scheduler_output)
 
     def _connector(self):
@@ -471,3 +641,18 @@ class GlmResidentTpPrefillWorker(Worker):
             source.retire_offer(attempt),
             source.worker.sender_loop,
         ).result(timeout=4)
+
+    def kitepond_prepare_mixed_tp_return(self, reservation):
+        return self._connector().reverse_worker.prepare(reservation)
+
+    def kitepond_start_mixed_tp_return(self, reservation, read, attempts):
+        self._connector().reverse_worker.start(reservation, read, attempts)
+
+    def kitepond_poll_mixed_tp_return(self, reservation):
+        return self._connector().reverse_worker.poll(reservation)
+
+    def kitepond_retire_mixed_tp_return(self, reservation, publish: bool = False):
+        self._connector().reverse_worker.retire(reservation, publish)
+
+    def kitepond_cancel_mixed_tp_return(self, reservation):
+        self._connector().reverse_worker.cancel(reservation)

@@ -17,6 +17,7 @@ from .glm_reverse_terminal_control import (
     D_BASE,
     D_TERMINAL_OPERATIONS,
     P_BASE,
+    P_TERMINAL_OPERATIONS,
 )
 
 CONTROL_PATH = "/_kitepond/glm-resident-tp-control"
@@ -85,7 +86,10 @@ async def resident_tp_control(request, call_next):
         factory = partial(_DecodeOwnerTransport, owner=owner)
     else:
         namespace = PREFILL_NAMESPACE
-        operations = P_BASE
+        options = core.vllm_config.additional_config[TP_PREFILL_PARAM]
+        operations = (
+            P_BASE | P_TERMINAL_OPERATIONS if "decode_bootstrap" in options else P_BASE
+        )
         factory = ConnectorControlTransport
     return await private_control_ingress(
         request,

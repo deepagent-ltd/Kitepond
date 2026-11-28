@@ -16,6 +16,7 @@ from .glm_resident_dp_terminal_writers import (
     ResidentDpTerminalRead,
     ResidentDpTerminalRetirement,
 )
+from .glm_tp_return_wire import release_body, seal_origin
 from .terminal_checkpoint import TerminalReadPermit, TerminalTransferIdentity
 
 P_BASE = frozenset({"ready", "cancel"})
@@ -214,8 +215,8 @@ class ReverseTerminalControl:
             "attempts": [asdict(attempt) for attempt in attempts],
         }
 
-    def _finish(self, receipt):
-        self._completed = (self._frame.lease.sha256, receipt)
+    def _finish(self, receipt, origin=None):
+        self._completed = (self._frame.lease.sha256, receipt, origin)
         self._frame = self._read = None
 
     def _poll(self):
@@ -226,19 +227,21 @@ class ReverseTerminalControl:
             return None
         if type(result) is not ResidentDpTerminalRetirement:
             raise ValueError("Resident D cannot publish an incomplete native fence")
+        body = release_body(
+            self._frame.lease,
+            self._read,
+            result.attempts,
+            tuple(item.outcome for item in result.dispositions),
+        )
+        origin = seal_origin(self.relay, "release", body)
         self._custody.settle(
             self._frame.lease,
             read=self._read,
             attempts=result.attempts,
             worker_retirement=result,
         )
-        outcome = (
-            "acked"
-            if all(p.outcome == "acked" for p in result.dispositions)
-            else "abort_settled"
-        )
-        receipt = CheckpointReadReceipt(self._read.permit.sha256, 0, outcome, 0)
-        self._finish(receipt)
+        receipt = CheckpointReadReceipt(**body["receipt"])
+        self._finish(receipt, origin)
         return receipt
 
     def _cancel(self):
@@ -283,12 +286,26 @@ class ReverseTerminalControl:
         ):
             self._cancel()
 
+    @staticmethod
+    def _published_result(final):
+        _, receipt, origin = final
+        result = {"receipt": None if receipt is None else asdict(receipt)}
+        if origin is not None:
+            result["release_proof"] = origin
+        return result
+
     def handle(self, operation, envelope):
         if operation not in D_TERMINAL_OPERATIONS:
             raise ValueError("Resident D control cannot serve a different role")
         body = open_terminal(self.relay, operation, envelope)
         if operation == "terminal-offer" and not body:
-            return {"source": self._offer()}
+            source = self._offer()
+            if source is None:
+                return {"source": None}
+            return {
+                "source": source,
+                "source_proof": seal_origin(self.relay, "source", source),
+            }
         fields = {"lease_sha256", "local_tokens", "prefix_sha256", "destinations"}
         if body.keys() != (
             fields if operation == "terminal-open" else {"lease_sha256"}
@@ -310,7 +327,7 @@ class ReverseTerminalControl:
             and final is not None
             and final[0] == key
         ):
-            return {"receipt": None if final[1] is None else asdict(final[1])}
+            return self._published_result(final)
         if self._frame is None or self._frame.lease.sha256 != key:
             raise ValueError("Resident D request changed its native active lease")
         if operation == "terminal-open":
@@ -319,5 +336,9 @@ class ReverseTerminalControl:
             return self._cancel()
         if operation in ("terminal-status", "terminal-publish"):
             receipt = self._poll()
-            return {"receipt": None if receipt is None else asdict(receipt)}
+            return (
+                {"receipt": None}
+                if receipt is None
+                else self._published_result(self._completed)
+            )
         raise ValueError("Resident D named terminal operation is unavailable")
