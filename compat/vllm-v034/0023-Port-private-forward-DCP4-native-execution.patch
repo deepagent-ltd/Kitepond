@@ -106,15 +106,18 @@
      (host_group_id,) = cache.host_group_ids
      host_group = cache.kv_cache_groups[host_group_id]
      host = host_group.kv_cache_spec
-@@ -453,6 +467,7 @@
+@@ -453,6 +467,10 @@
      local_matches = (
          local_matches
          and geometry in ((256, 528), (64, 656))
-+        and (expected_size == 8 or (layout.world_size == 4 and geometry == (256, 528)))
++        and group.world_size == expected_size
++        and layout.world_size == expected_size
++        and (expected_size == 8 or (geometry == (256, 528)
++                                    and layout.full_draft_source_layers == 0))
          and (
              geometry != (64, 656)
              or (
-@@ -501,8 +516,8 @@
+@@ -501,8 +519,8 @@
      torch.distributed.all_gather_object(
          reports, (layout.rank, local_matches, descriptor), group=group.cpu_group
      )
