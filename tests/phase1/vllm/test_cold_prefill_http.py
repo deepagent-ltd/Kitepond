@@ -55,6 +55,7 @@ class _LoopbackNativeWire(AsyncMPClient):
         self.calls = []
 
         self.core = EngineCoreProc.__new__(EngineCoreProc)
+        self.core.batch_queue = None
         self.core.shutdown_state = EngineShutdownState.RUNNING
         self.core.output_queue = SimpleQueue()
         connector = SimpleNamespace(
