@@ -19,6 +19,10 @@ from .glm_resident_dp_kpool import (
     ResidentKpoolWitness,
     ResidentTerminalMTP,
 )
+from .glm_resident_dp_terminal_material import (
+    ResidentDpMaterialCustody,
+    ResidentDpTerminalOffer,
+)
 from .glm_terminal_manifest import _accepted_row
 from .glm_terminal_worker import GlmTerminalRunner, NativeTerminalRows
 from .terminal_checkpoint import (
@@ -103,6 +107,7 @@ class ResidentDpAcceptedFrame:
     rows: NativeTerminalRows
     visible: tuple[int, ...]
     kpool_stamps: tuple[NativeKpoolRows, ...] | None = None
+    material_offer: ResidentDpTerminalOffer | None = None
 
     def __post_init__(self):
         if (
@@ -125,6 +130,12 @@ class ResidentDpAcceptedFrame:
                 "Resident DP frame changed its accepted native prefix or selectors"
             )
         _accepted_row(self.lease, self.rows)
+        if self.material_offer is not None and (
+            type(self.material_offer) is not ResidentDpTerminalOffer
+            or self.material_offer.lease_sha256 != self.lease.sha256
+            or self.kpool_stamps is None
+        ):
+            raise ValueError("Resident DP frame has a foreign material offer")
         if self.kpool_stamps is not None and (
             type(self.kpool_stamps) is not tuple
             or len(self.kpool_stamps) != 12
@@ -162,6 +173,18 @@ class GlmSelectedDpTerminalRunner(GlmTerminalRunner):
             raise ValueError("Resident terminal needs fixed native KV tail addresses")
         self._resident_kpool = ResidentKpoolWitness(
             self, self.speculator.kpool_valid_query_rows
+        )
+
+    def bind_resident_material(self, receiver, writers, *, clock=monotonic_ns):
+        previous = getattr(self, "_resident_material", None)
+        if not hasattr(self, "_resident_kpool") or (
+            previous is not None and not previous.may_replace(receiver)
+        ):
+            raise ValueError(
+                "Resident material requires a fresh admitted native owner request"
+            )
+        self._resident_material = ResidentDpMaterialCustody(
+            self, receiver, writers, clock=clock
         )
 
     def arm_resident_frame(self, identity, imported):
@@ -240,8 +263,17 @@ class GlmSelectedDpTerminalRunner(GlmTerminalRunner):
             )
             witness = getattr(self, "_resident_kpool", None)
             stamps = None if witness is None else witness.record_accepted(lease)
-            return ResidentDpAcceptedFrame(
+            frame = ResidentDpAcceptedFrame(
                 lease, imported, rows, tuple(visible), stamps
+            )
+            material = getattr(self, "_resident_material", None)
+            return (
+                frame
+                if material is None
+                else replace(
+                    frame,
+                    material_offer=material.capture(frame),
+                )
             )
         finally:
             self.drop_resident_frame(lease.identity)
