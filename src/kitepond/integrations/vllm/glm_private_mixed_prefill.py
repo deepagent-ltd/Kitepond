@@ -299,17 +299,26 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
         ingress = params.get(_PRODUCER_INGRESS) if type(params) is dict else None
         if (
             type(ingress) is not dict
-            or ingress.keys() != {"source", "offer"}
+            or ingress.keys() not in ({"offer"}, {"source", "offer"})
             or params.keys() != {"transfer_id", _PRODUCER_INGRESS}
         ):
-            raise ValueError("Resident K0 P requires its signed continuation ingress")
+            raise ValueError("Resident K0 P requires its signed continuation ingress or cold offer")
         del params[_PRODUCER_INGRESS]
         try:
-            return self.add_private_mixed_prefill(request, ingress["source"], ingress["offer"])
+            if "source" in ingress:
+                return self.add_private_mixed_prefill(request, ingress["source"], ingress["offer"])
+            return self._add_private_cold_prefill(request, ingress["offer"])
         except BaseException:
             if request.request_id not in self.requests:
                 params[_PRODUCER_INGRESS] = ingress
             raise
+
+    def _add_private_cold_prefill(self, request, offer_wire):
+        early = self._private_early
+        if not self._private_producer or early is None or self._private_rpc is None:
+            raise ValueError("Resident K0 cold P is not active on this owner")
+        early.authorize_cold(request, offer_wire)
+        return self._enqueue_private_prefill(request)
 
     def add_private_mixed_prefill(self, request, source_wire, offer_wire):
         """Admit one real native Request using the D source and forward grant."""
@@ -317,11 +326,14 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
         if early is None or self._private_rpc is None:
             raise ValueError("Private mixed P early allocation is not active on this owner")
         early.authorize(request, source_wire, offer_wire)
+        return self._enqueue_private_prefill(request)
+
+    def _enqueue_private_prefill(self, request):
         try:
             super().add_request(request)
         except BaseException:
             if request.request_id not in self.requests:
-                early.retire(request)
+                self._private_early.retire(request)
             raise
 
     def private_mixed_prefill_reservation(self, request_id):
