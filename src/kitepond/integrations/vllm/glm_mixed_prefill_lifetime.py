@@ -39,7 +39,7 @@ def reserve_mixed_prefill(
     cache: KVCacheConfig,
 ) -> MixedPrefillReservation:
     """Bind the actual waiting request and its privately retained device pages."""
-    if type(lease) is not TerminalPinLease or type(blocks) is not KVCacheBlocks:
+    if type(request) is not Request or type(lease) is not TerminalPinLease or type(blocks) is not KVCacheBlocks:
         raise ValueError("Mixed P reservation needs its native lease and block handles")
     source = lease.identity
     boundary = lease.requested_common_tokens
@@ -47,7 +47,6 @@ def reserve_mixed_prefill(
     prompt_boundary = request.num_prompt_tokens - int(params.get("_p_side_truncated") is not True)
     if (
         not role.is_owner
-        or type(request) is not Request
         or request.status is not RequestStatus.WAITING_FOR_REMOTE_KVS
         or (source.source_engine_id, source.source_boot_id) != (role.d_engine_id, role.d_boot_id)
         or source.deadline_monotonic_ns <= monotonic_ns()
