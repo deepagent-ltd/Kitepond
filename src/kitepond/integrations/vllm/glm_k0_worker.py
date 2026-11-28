@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
+from threading import get_ident
 
 import torch
 from kitepond.core.readiness import _digest
@@ -25,6 +26,8 @@ from .ready_transport import ReadyPublisher
 
 class GlmK0MTP(MTPSpeculator):
     """Bind admitted inputs and observe the native draft before finalizing saves."""
+
+    _native_boot_warmup_thread: int | None = None
 
     def __init__(self, config, device, runtime: GlmK0PrefillRuntime):
         super().__init__(config, device)
@@ -56,7 +59,10 @@ class GlmK0MTP(MTPSpeculator):
             if not dummy_run or is_profile:
                 raise RuntimeError("Expected a native serving DP dummy on resident K0 P")
             num_speculative_tokens = 0
-        active = not (dummy_run or is_profile) and has_kv_transfer_group()
+        warmup = self._native_boot_warmup_thread
+        if warmup is not None and warmup != get_ident():
+            raise RuntimeError("Resident K0 pre-start warmup must stay on its worker thread")
+        active = warmup is None and not (dummy_run or is_profile) and has_kv_transfer_group()
         if active:
             if num_speculative_tokens != 0 or mm_inputs is not None:
                 raise ValueError(
