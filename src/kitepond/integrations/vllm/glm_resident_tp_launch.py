@@ -557,6 +557,38 @@ class _ResidentTpK0Runner(GPUModelRunner):
     def _make_speculator(self):
         return GlmK0MTP(self.vllm_config, self.device, self.kitepond_k0)
 
+    def gather_batch_req_state(self, scheduler_output, dummy_run):
+        batch, uniform = super().gather_batch_req_state(scheduler_output, dummy_run)
+        metadata = scheduler_output.kv_connector_metadata
+        if (
+            batch is None
+            or type(metadata) is not GlmK0Metadata
+            or len(metadata.chunks) != 1
+            or not scheduler_output.skip_drafts
+            or scheduler_output.num_spec_tokens_to_schedule != 0
+            or scheduler_output.scheduled_spec_decode_tokens
+            or batch.prefill_runs_as_decode_np is None
+            or len(batch.req_ids) != 1
+            or not batch.prefill_runs_as_decode_np[0]
+        ):
+            return batch, uniform
+        chunk = metadata.chunks[0]
+        if (
+            not 0 <= chunk.route.imported_tokens <= chunk.start
+            or chunk.start <= 0
+            or not chunk.final
+            or chunk.end - chunk.start != 1
+            or batch.req_ids[0] != chunk.request_id
+            or batch.num_computed_prefill_tokens_np[0] != chunk.start
+            or batch.prefill_len_np[0] != chunk.end
+        ):
+            return batch, uniform
+        # The registered K0 route owns a fenced import or prior local state.
+        # The final causal prompt row must use the native non-spec state layout.
+        return batch._replace(
+            prefill_runs_as_decode_np=None, decode_graph_eligible=False
+        ), None
+
 
 _NATIVE_WARMUP_REQUEST = re.compile(r"_warmup_[0-9]+_")
 
