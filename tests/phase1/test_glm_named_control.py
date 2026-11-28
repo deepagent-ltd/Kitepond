@@ -43,6 +43,7 @@ def _worker(role, rank, *, create=None):
             },
         ),
     )
+    config.cache_config.kv_cache_layout = "LBHNC"
     config.model_config = SimpleNamespace(
         use_mla=False, get_total_num_kv_heads=lambda: 1
     )
