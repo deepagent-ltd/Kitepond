@@ -11,6 +11,7 @@ import threading
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from typing import TYPE_CHECKING, Literal
+from weakref import ReferenceType
 
 from kitepond.core.contracts import Wait
 
@@ -119,6 +120,11 @@ class NativeHostAuthority:
             ),
         )
 
+    def _is_live_source(self, block: KVCacheBlock) -> bool:
+        owner = block.pool
+        pool = owner() if isinstance(owner, ReferenceType) else owner
+        return pool is self.pool and not block.is_null and block.ref_cnt > 0
+
     def reserve(
         self,
         request_id: str,
@@ -147,7 +153,7 @@ class NativeHostAuthority:
 
         shared, partial = divmod(prefix_tokens, self.block_tokens)
         if len(source) != shared + bool(partial) or any(
-            block.pool is not self.pool or block.is_null or block.ref_cnt <= 0
+            not self._is_live_source(block)
             for block in source
         ):
             raise ValueError(

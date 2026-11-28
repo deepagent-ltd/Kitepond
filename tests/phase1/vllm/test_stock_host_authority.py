@@ -88,6 +88,33 @@ def test_foreign_thread_cannot_reserve_a_native_page():
     assert pool.get_num_free_blocks() == 5
 
 
+@pytest.mark.parametrize("source_kind", ["foreign", "orphaned", "released", "null"])
+def test_reservation_rejects_foreign_or_inactive_source_without_touching_pools(
+    source_kind,
+):
+    pool, authority = _authority()
+    foreign, foreign_authority = _authority()
+    if source_kind in {"foreign", "orphaned"}:
+        (source,) = foreign.get_new_blocks(1)
+        if source_kind == "orphaned":
+            del foreign, foreign_authority
+            assert source.pool() is None
+    elif source_kind == "released":
+        (source,) = pool.get_new_blocks(1)
+        pool.free_blocks((source,))
+    else:
+        source = pool.null_block
+
+    before = authority.observe()
+    references = source.ref_cnt
+    with pytest.raises(ValueError, match="resolved live host page span"):
+        authority.reserve(
+            "r", "t", 1, prefix_tokens=1024, reservation_tokens=2048, source=(source,)
+        )
+    assert authority.observe() == before
+    assert source.ref_cnt == references
+
+
 def test_failed_native_adoption_preserves_the_exact_authority_lease():
     pool, authority = _authority()
     grant = authority.reserve(

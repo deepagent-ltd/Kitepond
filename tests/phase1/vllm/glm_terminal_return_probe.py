@@ -454,7 +454,6 @@ def test_native_prefill_return_holds_d_until_all_four_p_read_fences(
             step,
             ModelRunnerOutput(
                 req_ids=[],
-                req_id_to_index={},
                 kv_connector_output=output,
             ),
         )
@@ -690,7 +689,6 @@ def test_native_prefill_return_holds_d_until_all_four_p_read_fences(
             worker_outputs = [
                 ModelRunnerOutput(
                     req_ids=[],
-                    req_id_to_index={},
                     kv_connector_output=KVConnectorOutput(
                         kv_connector_worker_meta=child.build_connector_worker_meta()
                     ),

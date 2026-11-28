@@ -190,7 +190,6 @@ def submit(scheduler, owner, request_id="r", *, arm=True):
     step = scheduler.schedule()
     output = ModelRunnerOutput(
         req_ids=[request_id],
-        req_id_to_index={request_id: 0},
         sampled_token_ids=[[33]],
     )
     return request, step, output

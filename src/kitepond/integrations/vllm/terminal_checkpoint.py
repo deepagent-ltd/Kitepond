@@ -252,7 +252,7 @@ class StockTerminalCheckpoints:
             or model_output is None
             or scheduled[1] <= 0
             or scheduled[0].num_scheduled_tokens.get(req_id, 0) <= 0
-            or req_id not in model_output.req_id_to_index
+            or req_id not in model_output.req_ids
             or request.num_in_flight_tokens
             or request.num_stale_output_tokens
             or not 0 < common < visible
