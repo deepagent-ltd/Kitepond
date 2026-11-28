@@ -94,30 +94,41 @@ def geometry(directory, role, *, boot="boot", enabled=True):
     return config, cache, size, padded
 
 
-@pytest.mark.skipif(
-    not callable(getattr(runtime.HiSparseHostPool, "after_unpin", None)),
-    reason="native post-unpin pool retirement is not available",
-)
 def test_four_native_registrations_keep_mla_views_across_processes(
     tmp_path, monkeypatch
 ):
     directory = tmp_path / "s"
     directory.mkdir(mode=0o700)
     attachments = []
+    detached = []
+    synchronized = []
+
+    def unpin(tensor):
+        assert len(synchronized) == len(detached) + 1
+        rank = next(i for i, attached in enumerate(attachments) if attached is tensor)
+        assert (directory / f"host-region-{rank}.sock").exists()
+        detached.append(rank)
+
+    monkeypatch.setattr(runtime, "pin_tensor", attachments.append)
     monkeypatch.setattr(
-        runtime, "pin_tensor", lambda tensor: attachments.append(tensor)
+        torch.accelerator, "synchronize", lambda: synchronized.append(True)
     )
-    config, cache, size, padded = geometry(directory, "authority")
+    monkeypatch.setattr(
+        runtime, "get_hisparse_backend", lambda: SimpleNamespace(unpin_tensor=unpin)
+    )
     with ExitStack() as cleanup:
         extents = []
         for rank in range(4):
+            config, cache, size, padded = geometry(directory, "authority")
+            config.instance_id = f"cold-extent-native-{rank}"
+            config.kv_transfer_config = None
             group = SimpleNamespace(rank_in_group=rank, world_size=4)
             monkeypatch.setattr(host, "get_dcp_group", lambda group=group: group)
             monkeypatch.setattr(host, "get_tp_group", lambda group=group: group)
-            pool = runtime.HiSparseHostPool(config, cache)
+            pool = runtime.get_hisparse_host_pool(config, cache)
+            cleanup.callback(runtime.release_rank_local_hisparse_host_pool, config)
             assert pool.allocate(size).nbytes == size
             extent = host.describe_glm_cold_backing(pool.registered)
-            cleanup.callback(pool.after_unpin)
             assert extent is not None
             assert pool.registered is attachments[rank]
             assert pool.registered.nbytes == padded
@@ -144,6 +155,12 @@ def test_four_native_registrations_keep_mla_views_across_processes(
                 extent.region.mapping[padded + 2 * PAGE : padded + 2 * PAGE + 3]
                 == b"tmp"
             )
+
+    assert sorted(detached) == [0, 1, 2, 3]
+    deadline = monotonic() + 3
+    while list(directory.glob("host-region-*.sock")) and monotonic() < deadline:
+        sleep(0.02)
+    assert not list(directory.glob("host-region-*.sock"))
 
 
 def test_aux_and_scratch_reservations_drain_before_native_fd_retirement(tmp_path):
