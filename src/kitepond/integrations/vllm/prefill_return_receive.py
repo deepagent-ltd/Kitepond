@@ -51,8 +51,9 @@ class PrefillReturnProofs(HiSparseConnectorWorkerMetadata):
         base = super().aggregate(other)
         incoming = other.fences if isinstance(other, PrefillReturnProofs) else ()
         return PrefillReturnProofs(
-            base.enqueued_transfer_counts,
-            base.completed_transfer_counts,
-            base.completed_host_copy_dst_ids,
-            self.fences + incoming,
+            enqueued_transfer_counts=base.enqueued_transfer_counts,
+            completed_transfer_counts=base.completed_transfer_counts,
+            completed_host_copy_dst_ids=base.completed_host_copy_dst_ids,
+            completed_terminal_transfer_ranks=base.completed_terminal_transfer_ranks,
+            fences=self.fences + incoming,
         )
