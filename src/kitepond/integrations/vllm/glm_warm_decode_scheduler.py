@@ -259,9 +259,23 @@ class GlmDecodeWarmReturns:
         return GlmReturnStatus(tuple(sorted(route.statuses)), tuple(sorted(route.statuses)), route.complete)
 
     def _expire_source(self, request_id: str, lease: TerminalPinLease) -> None:
-        if self._owner.expire(lease):
-            self._sources.pop(request_id, None)
-            self._rpc("kitepond_discard_terminal_frame", lease)
+        if not self._owner.is_expired_unopened(lease):
+            # A source with a read permit follows the existing four-rank
+            # settlement path. Expiry closes it to any new reads.
+            self._owner.expire(lease)
+            return
+        fence = self._capture.terminal_host_prefix
+        if fence is not None and fence.has_pending_writes(lease):
+            return
+        try:
+            retired = self._rpc("kitepond_discard_terminal_frame", lease)
+        except TimeoutError:
+            return
+        if len(retired) != len(_RANKS) or any(type(value) is not bool for value in retired):
+            raise ValueError("Expected four native frame retirement dispositions")
+        if not self._owner.expire(lease):
+            raise RuntimeError("An unopened expired native terminal changed during retirement")
+        self._sources.pop(request_id, None)
 
     def cancel(self, source: GlmPublishedTerminalSource) -> bool:
         self._require_owner()
@@ -289,18 +303,20 @@ class GlmDecodeWarmReturns:
     def tick(self) -> None:
         """Drain active worker receipts on the native loop with bounded cadence."""
         self._require_owner()
-        if not self._sources:
-            return
         now = time.monotonic_ns()
         if now < self._next_poll_ns:
             return
+        expired_unopened = self._owner.expired_unopened_leases()
+        if not self._sources and not expired_unopened:
+            return
         self._next_poll_ns = now + _SETTLE_INTERVAL_NS
-        for req_id, source in tuple(self._sources.items()):
-            route = self._returns.get(req_id)
-            if route is not None and route.registered and not route.complete:
+        for route in tuple(self._returns.values()):
+            if route.registered and not route.complete:
                 self.poll(route.transfer)
-            elif route is None and source.lease.identity.deadline_monotonic_ns <= now:
-                self._expire_source(req_id, source.lease)
+        for lease in expired_unopened:
+            request_id = lease.identity.request_id
+            if request_id not in self._returns:
+                self._expire_source(request_id, lease)
 
 
 class GlmWarmDecodeMixin:
@@ -483,6 +499,23 @@ class GlmWarmDecodeMixin:
             or not authority.retains(offer.grant)
         ):
             raise ValueError("Native warm P target has no active D reservation")
+
+    def get_quiescent_callback(self):
+        inherited = getattr(super(), "get_quiescent_callback", None)
+        registration = inherited() if callable(inherited) else None
+        loop = self._warm_decode_returns
+        if loop is None:
+            return registration
+        if registration is None:
+            return 250_000_000, loop.tick
+        interval_ns, advance_other_stores = registration
+
+        def advance():
+            result = advance_other_stores()
+            loop.tick()
+            return result
+
+        return interval_ns, advance
 
     def schedule(self, *args, **kwargs):
         loop = self._warm_decode_returns

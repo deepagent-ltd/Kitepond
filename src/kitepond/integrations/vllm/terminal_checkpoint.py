@@ -343,6 +343,19 @@ class StockTerminalCheckpoints:
             )
         return hold
 
+    def is_expired_unopened(self, lease: TerminalPinLease) -> bool:
+        hold = self._require_live(lease)
+        return hold.permit is None and lease.identity.deadline_monotonic_ns <= self._clock()
+
+    def expired_unopened_leases(self) -> tuple[TerminalPinLease, ...]:
+        self._require_owner()
+        now = self._clock()
+        return tuple(
+            hold.lease
+            for hold in self._active.values()
+            if hold.permit is None and hold.lease.identity.deadline_monotonic_ns <= now
+        )
+
     def begin_reads(
         self, lease: TerminalPinLease, checkpoint_proof: object
     ) -> TerminalReadPermit:
