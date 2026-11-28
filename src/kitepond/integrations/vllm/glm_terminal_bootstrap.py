@@ -16,9 +16,16 @@ from typing import TYPE_CHECKING
 
 from kitepond.models.glm5next.host_cold_extent import ColdExtentLayout
 from kitepond.models.glm5next.import_recipe import part_role
-from kitepond.models.glm5next.layout import CacheIdentity
+from kitepond.models.glm5next.layout import CacheIdentity, CacheRole
 
-from vllm.v1.kv_cache_interface import HiSparseHotSpec, HiSparseResidentSpec
+from vllm.v1.kv_cache_interface import (
+    HiSparseHotSpec,
+    HiSparseResidentSpec,
+    KVCacheGroupRole,
+    MLAAttentionSpec,
+    SparseCacheRole,
+    UniformTypeKVCacheSpecs,
+)
 
 from .glm_terminal_manifest import (
     GlmTerminalCheckpointVerifier,
@@ -210,6 +217,42 @@ def enroll_native_worker(
     return receipt
 
 
+def _terminal_mla_row_bytes(config, cache, roles) -> int:
+    from .glm_prefill_bootstrap import PRIVATE_MIXED_DECODE, _Profile
+
+    additional = config.additional_config
+    if not isinstance(additional, Mapping) or PRIVATE_MIXED_DECODE not in additional:
+        return 656
+    if _Profile.from_config(config).prefill_dp_owner is None:
+        return 656
+    specs = {
+        name: (
+            group.kv_cache_spec.kv_cache_specs[name]
+            if isinstance(group.kv_cache_spec, UniformTypeKVCacheSpecs)
+            else group.kv_cache_spec
+        )
+        for group in cache.kv_cache_groups
+        if group.host_resident and group.role is KVCacheGroupRole.HISPARSE_SOURCE
+        for name in group.layer_names
+    }
+    mla_roles = tuple(role for role in roles if role.cache_role is CacheRole.MLA)
+    if not mla_roles or set(specs) != {role.layer_name for role in mla_roles}:
+        raise ValueError("Mixed GLM D terminal roles differ from native host cache")
+    for spec in specs.values():
+        if (
+            not isinstance(spec, MLAAttentionSpec)
+            or not spec.dcp_sharded
+            or spec.cache_role is not SparseCacheRole.SPARSE
+            or spec.block_size != 256
+            or spec.tokens_per_state != 1
+            or spec.cache_dtype_str != "fp8_ds_mla"
+            or spec.head_size != 512
+            or spec.state_content_size_bytes != 528
+        ):
+            raise ValueError("Mixed GLM D terminal verifier requires compact528 MLA")
+    return 528
+
+
 class GlmTerminalStartup:
     """Bind the exact four local cache owners once on the scheduler thread."""
 
@@ -364,6 +407,9 @@ class GlmTerminalStartup:
             fence.require_durable,
             roles,
             representation_sha256=identity.representation_sha256,
+            mla_row_bytes=_terminal_mla_row_bytes(
+                self._scheduler.vllm_config, cache, roles
+            ),
         )
         from .glm_cold_scheduler import _Deployment
 

@@ -22,6 +22,7 @@ from vllm.v1.kv_cache_interface import (
     KVCacheGroupRole,
     MambaSpec,
     MLAAttentionSpec,
+    SparseCacheRole,
     UniformTypeKVCacheSpecs,
 )
 
@@ -64,10 +65,43 @@ def _as_row_cache(tensor: torch.Tensor, rows: int, width: int) -> torch.Tensor:
     return tensor
 
 
+def _compact_decode_rows(
+    tensor: torch.Tensor, spec: MLAAttentionSpec, role: CacheRole
+) -> torch.Tensor:
+    # The saved views keep native storage and each layer's page stride.
+    if role is CacheRole.MLA:
+        rows, width, tokens_per_state = _MLA_PAGE_ROWS, 528, 1
+        native_role = SparseCacheRole.SPARSE
+        if spec.cache_dtype_str != "fp8_ds_mla" or spec.head_size != 512:
+            raise ValueError("Mixed GLM D requires packed NoPE MLA")
+    elif role is CacheRole.INDEXER:
+        rows, width, tokens_per_state = _INDEXER_PAGE_ROWS, 132, _POOL_SIZE
+        native_role = SparseCacheRole.INDEXER
+    else:
+        raise ValueError("Mixed GLM D byte pages require MLA or Indexer")
+    if (
+        spec.dtype != torch.uint8
+        or spec.num_heads != 1
+        or spec.tokens_per_state != tokens_per_state
+        or spec.num_states != rows
+        or spec.state_content_size_bytes != width
+        or spec.cache_role is not native_role
+        or tensor.ndim not in (2, 3, 4)
+        or (tensor.ndim == 2 and tensor.shape[0] % rows)
+    ):
+        raise ValueError("Mixed GLM D compact page differs from native manager format")
+    view = _as_row_cache(tensor, rows, width)
+    if view.stride()[-2:] != (width, 1) or view.stride(0) < rows * width:
+        raise ValueError("Mixed GLM D compact byte rows overlap a native page")
+    return view
+
+
 class GlmNativeStateViews:
     """References to the one native rank's initialized cache allocation."""
 
-    def __init__(self, runner: GlmTerminalRunner, rank: int) -> None:
+    def __init__(
+        self, runner: GlmTerminalRunner, rank: int, *, compact_mla: bool = False
+    ) -> None:
         config = runner.kv_cache_config
         if (
             type(rank) is not int
@@ -79,7 +113,15 @@ class GlmNativeStateViews:
             or runner.block_tables.cp_interleave != 4
         ):
             raise ValueError("GLM terminal views require the live DCP4 rank")
+        if type(compact_mla) is not bool:
+            raise ValueError("Compact GLM views require the explicit private profile")
+        if compact_mla:
+            from .glm_prefill_bootstrap import _Profile
+
+            if _Profile.from_config(runner.vllm_config).prefill_dp_owner is None:
+                raise ValueError("Compact GLM views require the private mixed D owner")
         self.rank = rank
+        self.compact_mla = compact_mla
         self._groups = len(config.kv_cache_groups)
         self._layers: dict[str, _NativeLayer] = {}
         self._tail_owners: dict[str, object] = {}
@@ -124,7 +166,11 @@ class GlmNativeStateViews:
                         raise ValueError(
                             "GLM source layer left its registered host pool"
                         )
-                    source = _as_row_cache(tensor, _MLA_PAGE_ROWS, _MLA_ROW_BYTES)
+                    source = (
+                        _compact_decode_rows(tensor, layer_spec, CacheRole.MLA)
+                        if compact_mla
+                        else _as_row_cache(tensor, _MLA_PAGE_ROWS, _MLA_ROW_BYTES)
+                    )
                     if source.shape[0] != config.hisparse_host_num_blocks:
                         raise ValueError("GLM source manager and host view disagree")
                     self._add(group_id, name, model_role, CacheRole.MLA, source)
@@ -143,7 +189,9 @@ class GlmNativeStateViews:
                         name,
                         model_role,
                         CacheRole.INDEXER,
-                        _as_row_cache(layer.kv_cache, _INDEXER_PAGE_ROWS, 132),
+                        _compact_decode_rows(layer.kv_cache, layer_spec, CacheRole.INDEXER)
+                        if compact_mla
+                        else _as_row_cache(layer.kv_cache, _INDEXER_PAGE_ROWS, 132),
                     )
                 elif isinstance(layer_spec, CircularBufferSpec):
                     if (
