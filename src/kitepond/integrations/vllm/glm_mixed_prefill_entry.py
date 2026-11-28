@@ -4,7 +4,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from ipaddress import IPv4Address
 from typing import TYPE_CHECKING
 
@@ -98,7 +98,10 @@ class MixedPrefillRole:
             return ()
         profile = _Profile("prefill", self.p_engine_id, self.p_boot_id,
                            self.d_engine_id, self.d_boot_id, self.decode_host)
-        return tuple(profile.scope_for_rank(rank) for rank in range(4))
+        return tuple(
+            replace(profile.scope_for_rank(rank), prefill_dp_owner=self.prefill_dp_owner)
+            for rank in range(4)
+        )
 
 
 def verify_manager_views(role: MixedPrefillRole, runner, connector) -> None:
