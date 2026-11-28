@@ -142,8 +142,8 @@ class GlmK0PrefillWorker(Worker):
     """Select through vLLM's native Worker class setting on P only."""
 
     def _make_model_runner(self):
-        if not self.use_v2_model_runner:
-            raise ValueError("GLM K0 P requires the native v2 worker")
+        if self.vllm_config.is_mm_encoder_only:
+            raise ValueError("GLM K0 P requires a text model runner")
         return GlmK0PrefillRunner(self.vllm_config, self.device)
 
     def initialize_from_config(self, kv_cache_config):

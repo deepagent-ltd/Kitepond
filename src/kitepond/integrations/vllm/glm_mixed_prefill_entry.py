@@ -146,8 +146,8 @@ class GlmResidentPrefillWorker(Worker):
     """Stage the explicit P worker entry for the mixed owner bridge."""
 
     def _make_model_runner(self):
-        if not self.use_v2_model_runner:
-            raise ValueError("Mixed GLM P requires the native v2 worker")
+        if self.vllm_config.is_mm_encoder_only:
+            raise ValueError("Mixed GLM P requires a text model runner")
         role = MixedPrefillRole.from_config(self.vllm_config)
         self._resident_control_scopes = role.owner_control_scopes()
         self._resident_prefill_role = role

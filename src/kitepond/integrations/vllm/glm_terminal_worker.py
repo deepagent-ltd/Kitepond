@@ -229,8 +229,8 @@ class GlmTerminalWorker(Worker):
     """Use via the native Worker selector on an engine with the early factory."""
 
     def _make_model_runner(self):
-        if not self.use_v2_model_runner:
-            raise ValueError("Kitepond GLM terminal capture requires the v2 Worker")
+        if self.vllm_config.is_mm_encoder_only:
+            raise ValueError("Kitepond GLM terminal capture requires a text model runner")
         return GlmTerminalRunner(self.vllm_config, self.device)
 
     def initialize_from_config(self, kv_cache_config: "KVCacheConfig") -> None:
