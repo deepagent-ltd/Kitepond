@@ -652,7 +652,7 @@ class GlmResidentTpPrefillWorker(Worker):
         return self._connector().reverse_worker.poll(reservation)
 
     def kitepond_retire_mixed_tp_return(self, reservation, publish: bool = False):
-        self._connector().reverse_worker.retire(reservation, publish)
+        return self._connector().reverse_worker.retire(reservation, publish)
 
     def kitepond_cancel_mixed_tp_return(self, reservation):
         self._connector().reverse_worker.cancel(reservation)
