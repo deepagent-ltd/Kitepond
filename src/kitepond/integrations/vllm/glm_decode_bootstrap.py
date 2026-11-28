@@ -140,6 +140,7 @@ class GlmDecodeImportRuntime:
         self._hisparse, mooncake = multi.sub_connectors
         worker = mooncake.connector_worker
         descriptor = views.descriptor
+        mixed_owner = scope.prefill_dp_owner
         if (
             not _digest(model_sha256)
             or not _digest(config_sha256)
@@ -149,6 +150,16 @@ class GlmDecodeImportRuntime:
             or capacity < 1
             or worker.is_kv_consumer
             or worker.is_kv_producer
+            or (
+                mixed_owner is not None
+                and (
+                    not scope.forward_abort
+                    or not p_engine_id.endswith(f"_dp{mixed_owner}")
+                    or not views.compact_mla
+                    or worker.sender_loop is None
+                    or worker.receiver_loop is None
+                )
+            )
             or worker.tp_rank != views.rank
             or scope.rank != views.rank
             or views.rank != descriptor.source_rank
@@ -182,7 +193,7 @@ class GlmDecodeImportRuntime:
             request_id,
             self._model_sha256,
             self._config_sha256,
-            0,
+            self.scope.prefill_dp_owner or 0,
             epoch,
             tokens,
             tokens,
@@ -194,7 +205,8 @@ class GlmDecodeImportRuntime:
         """Match the actual local projection to the authenticated P observation."""
         grant = offer.grant
         if (
-            grant.engine_id != self.worker.engine_id
+            self.scope.prefill_dp_owner is not None
+            or grant.engine_id != self.worker.engine_id
             or grant.boot_id != self.scope.decode_boot_id
             or grant.prefix_tokens
             or grant.readonly_pages
@@ -248,6 +260,7 @@ class GlmDecodeImportRuntime:
         if (
             ticket.prefix_tokens
             or ticket.copy_tail is not None
+            or (self.scope.prefill_dp_owner is not None and ticket.mla_rank_digests is not None)
             or (ticket.engine_id, ticket.boot_id)
             != (self.worker.engine_id, self.scope.decode_boot_id)
         ):
@@ -296,7 +309,7 @@ class GlmDecodeImportRuntime:
                     stream=self._receive_stream,
                     cow_event=fence,
                     seed_imported_tail=self.views.seed_imported_tail,
-                    read_shared_mla=True,
+                    read_shared_mla=self.scope.prefill_dp_owner is None,
                     forward_abort_peer=peer if self.scope.forward_abort else None,
                 )
         except Exception:

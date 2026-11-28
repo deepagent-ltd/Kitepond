@@ -376,7 +376,7 @@ class MooncakeConnector(GlmMooncakeConnector):
             views,
             self.window_scope(),
             profile,
-            p_engine_id=self._profile.p_engine_id,
+            p_engine_id=self._profile.prefill_worker_engine_id,
             model_sha256=host["model_sha256"],
             config_sha256=config_fingerprint(
                 config.model_config.hf_text_config.to_dict()

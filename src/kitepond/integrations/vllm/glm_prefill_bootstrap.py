@@ -9,6 +9,7 @@ import ipaddress
 import json
 import os
 import stat
+from collections import Counter
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
@@ -36,6 +37,7 @@ from .prefill_fence import NativePrefillSaveFence, PrefillWrite
 from .ready_transport import ReadyPublisher, ReadyTicket
 
 _CONFIG = "kitepond_glm_window"
+PRIVATE_MIXED_DECODE = "kitepond_glm_private_mixed_decode"
 _KEYS_FILE = "KITEPOND_GLM_WINDOW_KEYS_FILE"
 _KEYS_SCHEMA = "kitepond.glm-window-keys.v1"
 _MAX_KEY_BYTES = 4096
@@ -50,19 +52,37 @@ class _Profile:
     d_engine_id: str
     d_boot_id: str
     decode_host: str
+    prefill_dp_owner: int | None = None
+
+    @property
+    def prefill_worker_engine_id(self) -> str:
+        if self.prefill_dp_owner is None:
+            return self.p_engine_id
+        return f"{self.p_engine_id}_dp{self.prefill_dp_owner}"
 
     @classmethod
     def from_config(cls, config) -> _Profile:
         options = config.additional_config
         window = options.get(_CONFIG) if isinstance(options, Mapping) else None
         lease = options.get("kitepond") if isinstance(options, Mapping) else None
+        mixed = (
+            options.get(PRIVATE_MIXED_DECODE, False)
+            if isinstance(options, Mapping)
+            else False
+        )
+        profile_fields = {
+            "p_engine_id", "p_boot_id", "d_engine_id", "d_boot_id", "decode_host"
+        }
+        window_fields = profile_fields | (
+            {"prefill_dp_owner", "mixed_bidirectional"} if mixed is True else set()
+        )
         if (
-            not isinstance(window, Mapping)
-            or set(window)
-            != {"p_engine_id", "p_boot_id", "d_engine_id", "d_boot_id", "decode_host"}
+            type(mixed) is not bool
+            or not isinstance(window, Mapping)
+            or set(window) != window_fields
             or any(
-                type(value) is not str or not 0 < len(value) <= 128
-                for value in window.values()
+                type(window[name]) is not str or not 0 < len(window[name]) <= 128
+                for name in profile_fields
             )
             or not isinstance(lease, Mapping)
             or lease.get("mode") != ATTACHMENT_MODE
@@ -74,7 +94,43 @@ class _Profile:
             or config.kv_transfer_config is None
         ):
             raise ValueError("GLM named control requires an exact native role profile")
-        profile = cls(stage=lease["stage"], **window)
+        owner = window.get("prefill_dp_owner")
+        if mixed:
+            parallel = config.parallel_config
+            model, draft = config.model_config, config.speculative_config
+            if (
+                type(owner) is not int
+                or not 0 <= owner < 4
+                or window["mixed_bidirectional"] is not True
+                or lease["stage"] != "decode"
+                or config.kv_transfer_config.kv_role != "kv_both"
+                or (
+                    parallel.tensor_parallel_size,
+                    parallel.pipeline_parallel_size,
+                    parallel.data_parallel_size,
+                    parallel.prefill_context_parallel_size,
+                    parallel.decode_context_parallel_size,
+                    parallel.cp_kv_cache_interleave_size,
+                ) != (4, 1, 1, 1, 4, 4)
+                or not parallel.enable_expert_parallel
+                or config.cache_config.cache_dtype != "fp8_ds_mla"
+                or model.quantization != "modelopt_fp4"
+                or Counter(getattr(model.hf_text_config, "layer_types", ()))
+                != {"linear_attention": 34, "indexed_attention": 11}
+                or draft is None
+                or draft.method != "mtp"
+                or draft.num_speculative_tokens != 3
+                or options.get(SHARED_MLA_CONFIG, False) is not False
+                or options.get("kitepond_glm_native_terminal") is not True
+                or not isinstance(options.get("kitepond_glm_cold_import"), Mapping)
+                or not isinstance(options.get("kitepond_glm_terminal_return"), Mapping)
+                or config.scheduler_config.async_scheduling is not False
+            ):
+                raise ValueError("Mixed GLM named control requires its private TP4/DCP4 D profile")
+        profile = cls(
+            stage=lease["stage"], prefill_dp_owner=owner,
+            **{name: window[name] for name in profile_fields},
+        )
         if not isinstance(
             ipaddress.ip_address(profile.decode_host), ipaddress.IPv4Address
         ):
@@ -94,7 +150,9 @@ class _Profile:
 
     def scope_for_rank(self, rank: int) -> GlmWindowControlScope:
         path = os.environ.get(_KEYS_FILE)
-        if not path or not os.path.isabs(path) or str(rank) not in _RANKS:
+        if (
+            not path or not os.path.isabs(path) or type(rank) is not int or str(rank) not in _RANKS
+        ):
             raise ValueError("GLM named control needs a private rank key file")
         try:
             fd = os.open(
@@ -120,6 +178,10 @@ class _Profile:
                 "d_engine_id": self.d_engine_id,
                 "d_boot_id": self.d_boot_id,
             }
+            if self.prefill_dp_owner is not None:
+                expected["prefill_dp_owner"] = self.prefill_dp_owner
+                if type(document) is not dict or type(document.get("prefill_dp_owner")) is not int:
+                    raise ValueError
             if type(document) is not dict or set(document) != {*expected, "rank_keys"}:
                 raise ValueError
             keys = document.pop("rank_keys")
@@ -135,7 +197,8 @@ class _Profile:
         except (UnicodeError, ValueError, OSError):
             raise ValueError("Invalid private GLM named control credentials") from None
         return GlmWindowControlScope(
-            self.p_boot_id, self.d_boot_id, rank, key, forward_abort=True
+            self.p_boot_id, self.d_boot_id, rank, key, forward_abort=True,
+            prefill_dp_owner=self.prefill_dp_owner,
         )
 
 

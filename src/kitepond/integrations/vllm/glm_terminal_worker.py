@@ -245,9 +245,11 @@ class GlmTerminalWorker(Worker):
             raise ValueError("GLM terminal native views require an explicit boolean")
         if enabled:
             from .glm_native_views import GlmNativeStateViews
+            from .glm_prefill_bootstrap import PRIVATE_MIXED_DECODE
 
             views = GlmNativeStateViews(
-                self.model_runner, get_dcp_group().rank_in_group
+                self.model_runner, get_dcp_group().rank_in_group,
+                compact_mla=options.get(PRIVATE_MIXED_DECODE, False),
             )
             views.bind_tail_writers()
             self._kitepond_native_state_views = views
