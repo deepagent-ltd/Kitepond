@@ -6,11 +6,14 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass, replace
 from importlib.metadata import version
+import re
+from threading import get_ident
 
 from kitepond.core.readiness import ReadyAttempt, _digest
 from kitepond.models.glm5next.fingerprint import config_fingerprint
 from vllm import envs
 from vllm.distributed.kv_transfer import get_kv_transfer_group
+from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import RequestStatus
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
@@ -35,6 +38,7 @@ _PRODUCER = "kitepond_glm_private_mixed_resident_producer"
 _BOUNDARY_METHOD = "kitepond_private_mixed_resident_boundary"
 _PRODUCER_INGRESS = "kitepond_private_mixed_prefill_ingress"
 _MODULE = "kitepond.integrations.vllm.glm_private_mixed_prefill"
+_NATIVE_WARMUP_REQUEST = re.compile(r"_warmup_[0-9]+_")
 _WORKER = f"{_MODULE}.GlmPrivateMixedPrefillWorker"
 _SCHEDULER = f"{_MODULE}.GlmPrivateMixedPrefillScheduler"
 _OWNER_METHODS = (
@@ -123,6 +127,34 @@ class GlmPrivateMixedPrefillWorker(GlmResidentPrefillWorker):
     """A separately selected experimental worker, after its EngineCore grants startup."""
 
     _private_started: _StartedPrefill | None = None
+    _native_boot_warmup_thread: int | None = None
+
+    def compile_or_warm_up_model(self):
+        if self.vllm_config.additional_config.get(_PRODUCER) is not True:
+            return super().compile_or_warm_up_model()
+
+        speculator = self.model_runner.speculator
+        if (
+            self._private_started is not None
+            or not self._resident_pages_bound
+            or self._resident_runner_bridge is not None
+            or self._native_boot_warmup_thread is not None
+            or type(speculator) is not GlmK0MTP
+            or speculator._native_boot_warmup_thread is not None
+            or speculator._serving_dp_dummy
+        ):
+            raise RuntimeError("Expected one native pre-start resident P warmup")
+        self._check_role()
+        # vLLM runs scheduler-shaped JIT warmup before the startup callback.
+        # The warmup owns its synthetic device work and has no admitted K0 route.
+        thread = get_ident()
+        self._native_boot_warmup_thread = thread
+        speculator._native_boot_warmup_thread = thread
+        try:
+            return super().compile_or_warm_up_model()
+        finally:
+            speculator._native_boot_warmup_thread = None
+            self._native_boot_warmup_thread = None
 
     def _make_resident_model_runner(self):
         if self.vllm_config.additional_config.get(_PRODUCER) is True:
@@ -165,10 +197,30 @@ class GlmPrivateMixedPrefillWorker(GlmResidentPrefillWorker):
         self._private_started = _StartedPrefill(worker_id, boot_id, dp_rank, role.is_owner)
         return self._private_started
 
-    def execute_model(self, *args, **kwargs):
-        if self._private_started is None:
-            return super().execute_model(*args, **kwargs)
-        return Worker.execute_model(self, *args, **kwargs)
+    def execute_model(self, scheduler_output: SchedulerOutput):
+        thread = self._native_boot_warmup_thread
+        if thread is not None:
+            if (
+                thread != get_ident()
+                or type(scheduler_output) is not SchedulerOutput
+                or scheduler_output.kv_connector_metadata is not None
+                or scheduler_output.ec_connector_metadata is not None
+                or scheduler_output.aux_output_connector_metadata is not None
+            ):
+                raise RuntimeError("Resident P warmup requires an unowned native synthetic step")
+            request_ids = (
+                set(scheduler_output.num_scheduled_tokens)
+                | {req.req_id for req in scheduler_output.scheduled_new_reqs}
+                | set(scheduler_output.scheduled_cached_reqs.req_ids)
+                | set(scheduler_output.finished_req_ids)
+            )
+            if not request_ids or any(
+                _NATIVE_WARMUP_REQUEST.fullmatch(req) is None for req in request_ids
+            ):
+                raise RuntimeError("Resident P warmup cannot run serving requests")
+        elif self._private_started is None:
+            return super().execute_model(scheduler_output)
+        return Worker.execute_model(self, scheduler_output)
 
     def _private_bridge(self):
         if self._private_started is None or not self._private_started.attached:
