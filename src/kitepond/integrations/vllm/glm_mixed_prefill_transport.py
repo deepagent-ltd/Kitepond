@@ -5,14 +5,19 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass
-from typing import Literal, Protocol
+from concurrent.futures import Future
+from dataclasses import dataclass, replace
+from threading import Event, get_ident
+from typing import TYPE_CHECKING, Literal, Protocol
+
+import torch
 
 from kitepond.integrations.mooncake.live_receive import (
     AbortedRankWindows,
     FencedRankWindows,
     RankWindowAttempt,
     RankWindowSink,
+    mooncake_receive_pool,
     receive_rank_windows,
 )
 from kitepond.integrations.mooncake.named_control import (
@@ -21,8 +26,17 @@ from kitepond.integrations.mooncake.named_control import (
 )
 from kitepond.integrations.mooncake.window import RegisteredWindowPool, manifest_digest
 
+from kitepond.models.glm5next.live_windows import rank_window_records
+
+from .glm_mixed_prefill_lifetime import MixedPrefillOwnerLifetime
 from .glm_mixed_prefill_state_restore import TerminalStatePlan
+from .glm_mixed_return_state import MixedPrefillReservation
 from .terminal_checkpoint import TerminalReadPermit
+
+if TYPE_CHECKING:
+    from vllm.v1.core.sched.output import SchedulerOutput
+
+    from .glm_mixed_prefill_receive import _BoundPrefillRestore
 
 
 class _CopyTarget(Protocol):
@@ -146,3 +160,135 @@ async def receive_mixed_prefill_windows(
     )
     receipt.check(plan, permit)
     return receipt
+
+
+@dataclass
+class _Flight:
+    bound: _BoundPrefillRestore
+    cancel: Event
+    pool: RegisteredWindowPool
+    future: Future[MixedPrefillCompletion] | None = None
+
+
+class NativeMixedPrefillTransport:
+    """Owner-thread bookkeeping for actual resident copies and their scratch."""
+
+    def __init__(
+        self,
+        native,
+        lifetime: MixedPrefillOwnerLifetime,
+        compute_stream: torch.cuda.Stream,
+        scopes: tuple[GlmWindowControlScope, ...],
+        source_bootstrap: str,
+    ) -> None:
+        role = lifetime.role
+        if (
+            not role.is_owner
+            or native.engine_id != role.worker_engine_id
+            or not native.receiver_loop.is_running()
+            or not isinstance(compute_stream, torch.cuda.Stream)
+            or tuple(scope.rank for scope in scopes) != (0, 1, 2, 3)
+            or any(not scope.matches_source(native) or scope.reverse for scope in scopes)
+        ):
+            raise ValueError("Mixed P transport needs its live native owner and compute stream")
+        self._native, self._lifetime = native, lifetime
+        self._compute_stream = compute_stream
+        self._reverse = tuple(replace(scope, reverse=True) for scope in scopes)
+        self._source_bootstrap = source_bootstrap
+        self._thread = get_ident()
+        self._zero: dict[str, tuple[MixedPrefillReservation, torch.cuda.Event]] = {}
+        self._flights: dict[str, _Flight] = {}
+
+    def _check_thread(self) -> None:
+        if get_ident() != self._thread:
+            raise RuntimeError("Mixed P transport must be called by its owner thread")
+
+    def observe_after_native_zero(self, output: SchedulerOutput) -> None:
+        """Called at the native connector step after the runner zeroes pages."""
+        self._check_thread()
+        step = self._lifetime.observe(output)
+        if step is None:
+            return
+        for reservation in step.cancelling:
+            self._zero.pop(reservation.request_id, None)
+            self.cancel(reservation)
+        for reservation in step.initializing:
+            event = torch.cuda.Event()
+            event.record(self._compute_stream)
+            self._zero[reservation.request_id] = reservation, event
+
+    def submit(self, bound: _BoundPrefillRestore, timeout: float) -> None:
+        """Start exactly one previously initialized native destination."""
+        self._check_thread()
+        reservation = bound.plan.reservation
+        req_id = reservation.request_id
+        flight = self._flights.get(req_id)
+        if flight is not None:
+            if (flight.bound.plan, flight.bound.permit) != (bound.plan, bound.permit):
+                raise ValueError("Mixed P already owns another active destination")
+            return
+        zero = self._zero.get(req_id)
+        if zero is None or zero[0] != reservation or not 0 < timeout <= 60:
+            raise ValueError("Mixed P transfer has no exact native zero event")
+        copy_stream = torch.cuda.Stream(device=self._compute_stream.device)
+        pool = mooncake_receive_pool(self._native.engine, 2)
+        try:
+            copy = bound.begin(self._lifetime, copy_stream, zero[1])
+        except BaseException:
+            pool.close()
+            raise
+        records = tuple(
+            rank_window_records(tuple(("final", part) for part in copy.rank_sink(rank).parts))
+            for rank in range(4)
+        )
+        cancel = Event()
+        flight = _Flight(bound, cancel, pool)
+        self._flights[req_id] = flight
+        del self._zero[req_id]
+
+        async def run() -> MixedPrefillCompletion:
+            receipt = await receive_mixed_prefill_windows(
+                self._native,
+                plan=bound.plan, permit=bound.permit, records=records,
+                scopes=self._reverse, source_engine_id=self._lifetime.role.d_engine_id,
+                source_bootstrap=self._source_bootstrap, pool=pool, copy=copy,
+                cancelled=lambda: cancel.is_set() or self._lifetime.cancellation_pending(reservation),
+                timeout=timeout,
+            )
+            pool.close()
+            return receipt
+
+        flight.future = asyncio.run_coroutine_threadsafe(run(), self._native.receiver_loop)
+
+    def cancel(self, reservation: MixedPrefillReservation) -> bool:
+        """Stop admitting new writes without cancelling or releasing in-flight DMA."""
+        self._check_thread()
+        flight = self._flights.get(reservation.request_id)
+        if flight is None:
+            return False
+        if flight.bound.plan.reservation != reservation:
+            raise ValueError("Mixed P cancellation changed its live destination")
+        first = not flight.cancel.is_set()
+        flight.cancel.set()
+        return first
+
+    def poll(self, reservation: MixedPrefillReservation) -> MixedPrefillCompletion | None:
+        self._check_thread()
+        flight = self._flights.get(reservation.request_id)
+        if flight is None:
+            return None
+        if flight.bound.plan.reservation != reservation:
+            raise ValueError("Mixed P poll changed its live destination")
+        future = flight.future
+        return future.result() if future is not None and future.done() else None
+
+    def retire(self, reservation: MixedPrefillReservation, accepted: MixedPrefillCompletion) -> bool:
+        """Drop ownership only on the scheduler's exact fenced-result acknowledgment."""
+        self._check_thread()
+        if reservation.request_id not in self._flights:
+            return False
+        if self.poll(reservation) != accepted or type(accepted) is not MixedPrefillCompletion:
+            raise ValueError("Mixed P retirement lacks the incoming completion acknowledgment")
+        self._lifetime.retire_settled(reservation)
+        del self._flights[reservation.request_id]
+        return True
