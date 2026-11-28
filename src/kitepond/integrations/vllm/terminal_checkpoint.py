@@ -201,6 +201,15 @@ class StockTerminalCheckpoints:
             raise ValueError("Native terminal pin cannot arm this request")
         self._armed[req_id] = (request, identity)
 
+    def disarm(self, identity: TerminalTransferIdentity) -> bool:
+        """Drop an enrolled request before it creates any allocator pin."""
+        self._require_owner()
+        armed = self._armed.get(identity.request_id)
+        if armed is None or armed[1] != identity:
+            return False
+        del self._armed[identity.request_id]
+        return True
+
     def require_available_schedule(self) -> None:
         self._require_owner()
         if self._scheduled is not None:
