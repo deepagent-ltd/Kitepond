@@ -22,7 +22,11 @@ git -C "$root" archive HEAD | tar -x -C "$scratch/source"
 cd "$scratch/source"
 patches=(compat/vllm-v034/*.patch)
 target=$(sed -n '1s/^From \([0-9a-f]\{40\}\) .*/\1/p' "${patches[-1]}")
-test -n "$target"
+if [[ -z "$target" ]]; then
+    # An unformatted compatibility patch has no upstream commit header.
+    # Pin the Git revision of the exact selected patch set instead.
+    target=$(git -C "$root" rev-parse HEAD)
+fi
 
 bash tools/stage_v034_runtime.sh "$upstream" "$scratch/runtime-sources"
 python tools/seal_v034_runtime.py \
