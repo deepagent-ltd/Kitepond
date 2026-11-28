@@ -3,7 +3,7 @@
 
 from dataclasses import asdict
 
-from kitepond.core.readiness import digest_tokens
+from kitepond.models.glm5next.frontier import digest as digest_tokens
 
 from .glm_cold_prefill_admission import ColdPrefillControl
 from .glm_cold_prefill_scheduler import _native_prompt
@@ -67,6 +67,10 @@ class GlmPrivateMixedWarmDecodeControl:
     """Reuse the registered D owner, existing warm namespace and actual host grant."""
 
     worker_methods = ("kitepond_withdraw_unopened_terminal_return",)
+
+    def bind_terminal_settlement(self) -> None:
+        """Enroll as the D lease verifier before opening any native source hops."""
+        self._scheduler.bind_terminal_transport_settlement(self.loop.settlements.verify)
 
     def __init__(self, scheduler, rpc, control, *, p_engine_id, p_dp_owner):
         if (
