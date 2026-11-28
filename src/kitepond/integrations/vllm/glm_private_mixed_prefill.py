@@ -11,7 +11,6 @@ from threading import get_ident
 
 from kitepond.core.readiness import ReadyAttempt, _digest
 from kitepond.models.glm5next.fingerprint import config_fingerprint
-from vllm import envs
 from vllm.distributed.kv_transfer import get_kv_transfer_group
 from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -188,7 +187,6 @@ class GlmPrivateMixedPrefillWorker(GlmResidentPrefillWorker):
                     raise ValueError("Resident K0 source needs the selected native worker and connector")
                 connector.bind_resident_source(
                     self.model_runner, role, self._resident_control_scopes,
-                    timeout=float(envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT),
                 )
                 bridge.enable_resident_producer()
                 self.model_runner.kitepond_k0.bind_warm_import_verifier(

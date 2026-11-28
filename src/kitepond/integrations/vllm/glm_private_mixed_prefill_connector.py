@@ -3,6 +3,8 @@
 
 import asyncio
 
+from vllm import envs
+
 from kitepond.core.readiness import ReadyAttempt
 
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
@@ -18,6 +20,39 @@ class MooncakeConnector(NativeMooncakeConnector):
     _producer_routes = None
     _producer_sources = None
     _producer_runtime = None
+
+    def __init__(self, vllm_config, role, kv_cache_config):
+        super().__init__(vllm_config, role, kv_cache_config)
+        self._resident_source_before_listen = None
+        worker = self.connector_worker
+        if worker is None:
+            return
+
+        from .glm_private_mixed_prefill import _PRODUCER, _private_role
+
+        if vllm_config.additional_config.get(_PRODUCER) is not True:
+            return
+        owner = _private_role(vllm_config)
+        if not owner.is_owner:
+            return
+
+        from .glm_dp_prefill_handoff import GlmDpPrefillSources
+
+        # Native cache registration starts the sender listener. Register the
+        # four endpoints first. They have no published pages until the actual
+        # runner is attached after the native GPU warmup.
+        if worker.engine_id != owner.worker_engine_id:
+            raise ValueError("Resident K0 P has another native transport owner")
+        scopes = owner.owner_control_scopes()
+        self._resident_source_before_listen = (
+            owner,
+            scopes,
+            GlmDpPrefillSources(
+                worker, scopes, owner.decode_host,
+                timeout=float(envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT),
+                mixed_bidirectional=True,
+            ),
+        )
 
     def bind_early_admission(self, owner, *, producer_ready=None):
         if self._early_admission is not None or self.connector_scheduler is None:
@@ -41,28 +76,24 @@ class MooncakeConnector(NativeMooncakeConnector):
                 return ingress.handle
         return super().get_control_handler(namespace)
 
-    def bind_resident_source(self, runner, role, scopes, *, timeout):
-        from .glm_dp_prefill_handoff import GlmDpPrefillSources
-
+    def bind_resident_source(self, runner, role, scopes):
         worker = self.connector_worker
+        staged = self._resident_source_before_listen
         if (
             not role.is_owner
             or self._producer_sources is not None
             or worker is None
             or worker.engine_id != role.worker_engine_id
+            or staged is None
+            or staged[:2] != (role, scopes)
         ):
-            raise ValueError("Resident K0 P requires its native registered owner")
+            raise ValueError("Resident K0 P requires its pre-listener native owner")
         runtime = runner.kitepond_k0
         runtime.bind_resident_authority(role.d_engine_id, role.d_boot_id, runner.device)
-        sources = GlmDpPrefillSources(
-            worker, scopes, role.decode_host, timeout=timeout, mixed_bidirectional=True,
-        )
-        try:
-            sources.bind_runner(runner, runtime)
-        except BaseException:
-            sources.close()
-            raise
+        sources = staged[2]
+        sources.bind_runner(runner, runtime)
         self._producer_sources, self._producer_runtime = sources, runtime
+        self._resident_source_before_listen = None
 
     def resident_boundary(self, attempt):
         if self._producer_sources is None or type(attempt) is not ReadyAttempt:
@@ -88,6 +119,10 @@ class MooncakeConnector(NativeMooncakeConnector):
         return super().get_transfer_results(finished_req_ids)
 
     def shutdown(self):
+        staged = getattr(self, "_resident_source_before_listen", None)
+        if staged is not None:
+            self._resident_source_before_listen = None
+            staged[2].close()
         if self._producer_sources is not None:
             self._producer_sources.close()
             self._producer_sources = None
