@@ -16,11 +16,13 @@ from vllm.v1.worker.gpu_worker import Worker
 
 from kitepond.integrations.mooncake.named_control import GlmWindowControlScope
 
+from .glm_mixed_prefill_lifetime import MixedPrefillOwnerLifetime
 from .glm_prefill_bootstrap import _Profile
 from .hisparse_attachment import ATTACHMENT_MODE
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+    from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
 
@@ -138,6 +140,13 @@ class GlmResidentPrefillWorker(Worker):
         self._check_role()
         super().initialize_from_config(kv_cache_config)
         verify_manager_views(self._resident_prefill_role, self.model_runner, get_kv_transfer_group())
+        role = self._resident_prefill_role
+        self._resident_lifetime = (
+            MixedPrefillOwnerLifetime(
+                role, self.vllm_config.scheduler_config.max_num_seqs, self.model_runner.kv_cache_config,
+            )
+            if role.is_owner else None
+        )
         self._resident_pages_bound = True
 
     def _check_role(self) -> None:
@@ -152,6 +161,12 @@ class GlmResidentPrefillWorker(Worker):
         role = self._resident_prefill_role
         verify_manager_views(role, self.model_runner, get_kv_transfer_group())
         return role if role.is_owner else None
+
+    def observe_resident_lifetime(self, output: SchedulerOutput) -> None:
+        """Validate ownership before staging any resident lifecycle metadata."""
+        if self.kitepond_mixed_prefill_owner_identity() is None:
+            raise ValueError("Mixed P lifecycle belongs to another native replica")
+        self._resident_lifetime.observe(output)
 
     def execute_model(self, *args, **kwargs):
         raise RuntimeError("Mixed GLM P request ownership transfer is unavailable")
