@@ -155,7 +155,8 @@ class ResidentDpTerminalWriters:
 
     def __init__(self, worker, routes, *, prefill_host: str):
         routes = tuple(routes)
-        if (not isinstance(worker, MooncakeConnectorWorker) or not worker.is_kv_producer
+        # Native kv_both workers own a sender loop without setting is_kv_producer.
+        if (not isinstance(worker, MooncakeConnectorWorker) or worker.is_kv_consumer
             or getattr(worker, "sender_loop", None) is None or worker.side_channel_port
             or len(routes) != 4
             or any(type(route) is not GlmWindowControlScope for route in routes)
