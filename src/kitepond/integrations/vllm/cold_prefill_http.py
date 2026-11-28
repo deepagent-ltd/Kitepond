@@ -177,6 +177,7 @@ async def private_control_ingress(
     token_env: str,
     parse_body,
     byte_limit: int = MAX_CONTROL_BYTES,
+    control_factory=ConnectorControlTransport,
 ):
     """Share the narrow loopback-only HTTP transport for explicit control routes."""
     if request.scope["path"] != path:
@@ -240,7 +241,7 @@ async def private_control_ingress(
 
     engine = getattr(request.app.state, "engine_client", None)
     try:
-        control = ConnectorControlTransport(
+        control = control_factory(
             getattr(engine, "engine_core", None), namespace=namespace
         )
     except ConnectorControlUnavailable:
