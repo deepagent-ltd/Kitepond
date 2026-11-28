@@ -18,7 +18,11 @@ from kitepond.models.glm5next.live_windows import rank_window_records
 from .glm_dp_prefill_views import bind_dp_prefill_layers
 from .glm_mixed_prefill_entry import MixedPrefillRole, verify_manager_views
 from .glm_mixed_prefill_lifetime import MixedPrefillOwnerLifetime
-from .glm_mixed_prefill_state_restore import TerminalStatePlan, plan_terminal_state_restore
+from .glm_mixed_prefill_state_restore import (
+    TerminalStatePlan,
+    native_terminal_state_spans,
+    plan_terminal_state_restore,
+)
 from .glm_mixed_return_state import MixedPrefillReservation
 from .glm_terminal_manifest import GlmTerminalCheckpointVerifier, GlmTerminalManifest
 from .terminal_checkpoint import TerminalPinLease, TerminalReadPermit
@@ -37,6 +41,7 @@ class _BoundPrefillRestore:
         lifetime: MixedPrefillOwnerLifetime,
         copy_stream: torch.cuda.Stream,
         native_zero_done: torch.cuda.Event,
+        stop_requested: Callable[[], bool],
     ) -> _PrefillCopy:
         """Start the one live copy after the native zero stream is recorded."""
         reservation = self.plan.reservation
@@ -58,7 +63,7 @@ class _BoundPrefillRestore:
         return _PrefillCopy(
             self._restore,
             copy_stream,
-            lambda: lifetime.cancellation_pending(reservation),
+            stop_requested,
         )
 
 
@@ -79,7 +84,7 @@ class _PrefillCopy:
 
     @property
     def complete(self) -> bool:
-        return self._restore.complete and not self._cancelled()
+        return self._restore.complete
 
 
 @dataclass(frozen=True)
@@ -165,6 +170,8 @@ def bind_native_mixed_prefill_admitted(
         raise ValueError("Mixed P owner RPC changed the verified rank plan")
     verify_manager_views(role, runner, connector)
     cache = runner.kv_cache_config
+    if plan.spans != native_terminal_state_spans(cache, reservation, manifest):
+        raise ValueError("Mixed P owner RPC changed its native terminal state spans")
     groups = {group.group_id: group.block_ids for group in reservation.groups}
     blocks = tuple(groups.get(index, ()) for index in range(len(cache.kv_cache_groups)))
     layers = bind_dp_prefill_layers(runner, role.dp_rank, blocks)

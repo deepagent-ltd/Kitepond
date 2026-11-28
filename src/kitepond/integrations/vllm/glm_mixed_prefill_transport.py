@@ -8,6 +8,7 @@ from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, replace
 from threading import Event, get_ident
+from time import monotonic_ns
 from typing import TYPE_CHECKING, Literal, Protocol
 
 import torch
@@ -151,14 +152,15 @@ async def receive_mixed_prefill_windows(
 
     if len(completed) != 4:
         raise RuntimeError("Mixed P retains pages while a native rank is unsettled") from first_fault
-    if first_fault is None and not cancelled() and not copy.complete:
+    ready = first_fault is None and not cancelled()
+    if ready and not copy.complete:
         raise RuntimeError("Mixed P should not publish an incomplete resident copy")
     receipt = MixedPrefillCompletion(
         reservation.request_id,
         reservation.sha256,
         permit.sha256,
         tuple(completed[rank] for rank in range(4)),
-        first_fault is None and not cancelled() and copy.complete,
+        ready,
     )
     receipt.check(plan, permit)
     return receipt
@@ -234,10 +236,19 @@ class NativeMixedPrefillTransport:
         if (zero is None or zero[0] != reservation
             or type(timeout) not in (int, float) or not 0 < timeout <= 60):
             raise ValueError("Mixed P transfer has no exact native zero event")
+        cancel = Event()
+
+        def stop_requested() -> bool:
+            return (
+                cancel.is_set()
+                or self._lifetime.cancellation_pending(reservation)
+                or monotonic_ns() >= bound.deadline_monotonic_ns
+            )
+
         copy_stream = torch.cuda.Stream(device=self._compute_stream.device)
         pool = mooncake_receive_pool(self._native.engine, 2)
         try:
-            copy = bound.begin(self._lifetime, copy_stream, zero[1])
+            copy = bound.begin(self._lifetime, copy_stream, zero[1], stop_requested)
         except BaseException:
             pool.close()
             raise
@@ -245,7 +256,6 @@ class NativeMixedPrefillTransport:
             rank_window_records(tuple(("final", part) for part in copy.rank_sink(rank).parts))
             for rank in range(4)
         )
-        cancel = Event()
         flight = _Flight(bound, cancel, pool)
         self._flights[req_id] = flight
         del self._zero[req_id]
@@ -256,7 +266,7 @@ class NativeMixedPrefillTransport:
                 plan=bound.plan, permit=bound.permit, records=records,
                 scopes=self._reverse, source_engine_id=self._lifetime.role.d_engine_id,
                 source_bootstrap=self._source_bootstrap, pool=pool, copy=copy,
-                cancelled=lambda: cancel.is_set() or self._lifetime.cancellation_pending(reservation),
+                cancelled=stop_requested,
                 timeout=timeout,
             )
             pool.close()
