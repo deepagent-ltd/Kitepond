@@ -24,3 +24,12 @@ class MixedPrefillReservation:
     @property
     def sha256(self) -> str:
         return manifest_digest(asdict(self))
+
+
+@dataclass(frozen=True)
+class MixedPrefillNeverOpened:
+    """The owning P worker's proof that no native write was started."""
+
+    request_id: str
+    reservation_sha256: str
+    permit_sha256: str
