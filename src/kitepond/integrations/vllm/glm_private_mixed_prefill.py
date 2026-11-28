@@ -33,6 +33,7 @@ from .glm_private_mixed_prefill_connector import MooncakeConnector as EarlyMoonc
 _ENABLED = "kitepond_glm_private_mixed_prefill"
 _PRODUCER = "kitepond_glm_private_mixed_resident_producer"
 _BOUNDARY_METHOD = "kitepond_private_mixed_resident_boundary"
+_PRODUCER_INGRESS = "kitepond_private_mixed_prefill_ingress"
 _MODULE = "kitepond.integrations.vllm.glm_private_mixed_prefill"
 _WORKER = f"{_MODULE}.GlmPrivateMixedPrefillWorker"
 _SCHEDULER = f"{_MODULE}.GlmPrivateMixedPrefillScheduler"
@@ -292,9 +293,23 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
         return results[0]
 
     def add_request(self, request):
-        if self._private_producer:
+        if not self._private_producer:
+            return super().add_request(request)
+        params = request.kv_transfer_params
+        ingress = params.get(_PRODUCER_INGRESS) if type(params) is dict else None
+        if (
+            type(ingress) is not dict
+            or ingress.keys() != {"source", "offer"}
+            or params.keys() != {"transfer_id", _PRODUCER_INGRESS}
+        ):
             raise ValueError("Resident K0 P requires its signed continuation ingress")
-        return super().add_request(request)
+        del params[_PRODUCER_INGRESS]
+        try:
+            return self.add_private_mixed_prefill(request, ingress["source"], ingress["offer"])
+        except BaseException:
+            if request.request_id not in self.requests:
+                params[_PRODUCER_INGRESS] = ingress
+            raise
 
     def add_private_mixed_prefill(self, request, source_wire, offer_wire):
         """Admit one real native Request using the D source and forward grant."""
