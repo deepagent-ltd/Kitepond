@@ -1,25 +1,40 @@
 # SPDX-License-Identifier: Apache-2.0
 """Private warm ingress using the native GLM deployment signing and source owners."""
 
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 
 from kitepond.models.glm5next.frontier import digest as digest_tokens
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.token_buffer import TokenBuffer
 
 from .glm_cold_prefill_admission import ColdPrefillControl, ColdPrefillPrompt
-from .glm_mixed_return_state import MixedPrefillReservation
+from .glm_mixed_prefill_transport import MixedPrefillCompletion
+from .glm_mixed_return_state import MixedPrefillNeverOpened, MixedPrefillReservation
 from .glm_private_mixed_prefill import GlmPrivateMixedPrefillScheduler
 from .glm_terminal_manifest import GlmTerminalCheckpointVerifier
+from .glm_terminal_return import GlmTerminalReturn
 from .glm_warm_control import GlmWarmControl, TERM_PEER_ENROLL, TERM_PEER_LEASE
 from .glm_warm_decode_scheduler import GlmDecodeWarmReturns
+
+
+@dataclass
+class _WarmTransfer:
+    transfer: GlmTerminalReturn
+    timeout: float
+    admitted: bool = False
+    aborted: bool = False
+    completion: MixedPrefillCompletion | MixedPrefillNeverOpened | None = None
 
 
 class GlmPrivateMixedWarmIngress:
     """Validate the real parked P request before passing its approved transfer."""
 
-    def __init__(self, scheduler, control, verifier):
+    def __init__(self, scheduler, control, verifier, *, peer=None):
+        from .glm_private_terminal_peer import LocalTerminalPeerClient
+
         if (
+            (peer is not None and type(peer) is not LocalTerminalPeerClient)
+            or
             type(scheduler) is not GlmPrivateMixedPrefillScheduler
             or type(control) is not ColdPrefillControl
             or type(verifier) is not GlmTerminalCheckpointVerifier
@@ -34,17 +49,43 @@ class GlmPrivateMixedWarmIngress:
             raise ValueError("Mixed P warm ingress is scoped to its current native owner")
         self._scheduler, self._control, self._verifier = scheduler, control, verifier
         self.messages = GlmWarmControl(control, mixed_owner=(role.worker_engine_id, role.dp_rank))
+        self._peer = peer
+        self._transfers: dict[str, _WarmTransfer] = {}
 
     def handle(self, operation, payload):
-        """Expose the real parked allocation through the native P namespace."""
+        """Use the same scoped Core owner for destination, transfer, and retirement."""
         self._scheduler._private_early._require_owner()
+        if type(payload) is not dict:
+            raise ValueError("Invalid private mixed P control payload")
         if (
-            operation != "warm_destination"
-            or type(payload) is not dict or payload.keys() != {"request_id"}
-            or type(payload["request_id"]) is not str or not payload["request_id"]
+            operation == "warm_destination" and payload.keys() == {"request_id"}
+            and type(payload["request_id"]) is str and payload["request_id"]
         ):
+            return self._destination(payload["request_id"])
+        if self._peer is None:
             raise ValueError("Private mixed P only exposes native warm destination lookup")
-        request_id = payload["request_id"]
+        if operation == "warm_submit" and payload.keys() == {"transfer", "timeout"}:
+            transfer = self.messages.open("mixed_transfer", payload["transfer"])
+            return self._submit(transfer, payload["timeout"])
+        if operation not in {"warm_poll", "warm_cancel", "warm_release"} or payload.keys() != {"transfer"}:
+            raise ValueError("Unsupported private mixed P warm control operation")
+        transfer = self.messages.open("mixed_transfer", payload["transfer"], allow_expired=True)
+        request_id = transfer.destination.request_id
+        saved = self._transfers.get(request_id)
+        if saved is None or saved.transfer != transfer:
+            raise ValueError("Private mixed P control differs from the admitted native transfer")
+        if operation == "warm_cancel":
+            if saved.completion is None:
+                self._scheduler.cancel_private_mixed_transfer(request_id)
+            return self._status(saved)
+        if operation == "warm_poll":
+            return self._status(saved)
+        if saved.completion is None or request_id in self._scheduler.requests:
+            raise ValueError("Private mixed P still retains the native request or writer")
+        del self._transfers[request_id]
+        return {"released": True}
+
+    def _destination(self, request_id):
         request = self._scheduler.requests.get(request_id)
         destination = (
             self._scheduler.private_mixed_prefill_reservation(request_id)
@@ -56,6 +97,67 @@ class GlmPrivateMixedWarmIngress:
                 "mixed_destination", destination,
             ),
         }
+
+    def _submit(self, transfer, timeout):
+        if type(timeout) not in (int, float) or not 0 < timeout <= 60:
+            raise ValueError("Private mixed P timeout must be bounded")
+        destination = transfer.destination
+        request_id = destination.request_id
+        previous = self._transfers.get(request_id)
+        if previous is not None:
+            if previous.transfer != transfer or previous.timeout != timeout or not previous.admitted:
+                raise ValueError("Private mixed P already holds a different or unconfirmed transfer")
+            return {"submitted": True}
+        if len(self._transfers) >= self._scheduler.scheduler_config.max_num_seqs:
+            raise BufferError("Private mixed P has no room for another transfer receipt")
+        self._peer.require_open_lease(
+            transfer.lease, transfer.permit, destination_sha256=destination.sha256,
+        )
+        pending = _WarmTransfer(transfer, timeout)
+        self._transfers[request_id] = pending
+        try:
+            # The native scheduler matches the originally signed source and offer
+            # against this live parked request before it arms the worker.
+            self._scheduler.stage_private_mixed_prefill(
+                destination, transfer.lease, transfer.permit, transfer.manifest,
+                self._verifier, timeout,
+            )
+        except Exception:
+            if not self._scheduler.private_mixed_arm_unconfirmed(request_id):
+                del self._transfers[request_id]
+            raise
+        pending.admitted = True
+        return {"submitted": True}
+
+    def observe_abort(self, request_id):
+        self._scheduler._private_early._require_owner()
+        saved = self._transfers.get(request_id)
+        if saved is not None:
+            saved.aborted = True
+
+    def observe_completion(self, proof):
+        self._scheduler._private_early._require_owner()
+        saved = self._transfers.get(proof.request_id)
+        if saved is None:
+            return
+        if (
+            (proof.reservation_sha256, proof.permit_sha256)
+            != (saved.transfer.destination.sha256, saved.transfer.permit.sha256)
+            or saved.completion is not None and saved.completion != proof
+        ):
+            raise ValueError("Private mixed P completion changed the admitted transfer")
+        saved.completion = proof
+
+    def _status(self, saved):
+        proof = saved.completion
+        if type(proof) is MixedPrefillNeverOpened:
+            return {"status": "unopened", "unopened": self.messages.seal("mixed_unopened", proof)}
+        if type(proof) is MixedPrefillCompletion:
+            return {
+                "status": "ready" if proof.ready and not saved.aborted else "aborted",
+                "ranks": [asdict(rank) for rank in proof.ranks],
+            }
+        return {"status": "pending" if saved.admitted else "arm_unconfirmed"}
 
     def stage(self, request_id, source_wire, offer_wire, transfer_wire, timeout):
         transfer = self.messages.open("mixed_transfer", transfer_wire)
@@ -130,6 +232,7 @@ class GlmPrivateMixedWarmDecodeControl:
         if configured_port(scheduler.vllm_config) is not None:
             self._terminal_peer = LocalTerminalPeerIssuer(
                 scheduler._terminal_startup, self.messages, p_engine_id, p_dp_owner,
+                require_destination=self.loop.require_peer_destination,
             )
 
     def require_destination(self, destination):

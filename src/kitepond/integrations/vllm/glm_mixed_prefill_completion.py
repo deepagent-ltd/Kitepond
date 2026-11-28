@@ -60,7 +60,7 @@ class MixedPrefillSchedulerCompletions:
             self._scheduler.requests[request_id], plan, permit,
         )
 
-    def publish(self, proof: MixedPrefillCompletion) -> bool:
+    def publish(self, proof: MixedPrefillCompletion, *, before_publish) -> bool:
         """Publish one completion and release aborted pages only after its fence."""
         self._require_owner()
         if type(proof) is not MixedPrefillCompletion:
@@ -83,10 +83,11 @@ class MixedPrefillSchedulerCompletions:
             for item in saved.plan.reservation.groups
         ):
             raise ValueError("Mixed P completion no longer owns its native blocks")
-        if req.status == RequestStatus.WAITING_FOR_REMOTE_KVS and not proof.ready:
-            scheduler.finish_requests(req.request_id, RequestStatus.FINISHED_ABORTED)
-        elif not req.is_finished() and req.status != RequestStatus.WAITING_FOR_REMOTE_KVS:
+        if not req.is_finished() and req.status is not RequestStatus.WAITING_FOR_REMOTE_KVS:
             raise ValueError("Mixed P request ran before its native completion was published")
+        before_publish(proof)
+        if req.status is RequestStatus.WAITING_FOR_REMOTE_KVS and not proof.ready:
+            Scheduler.finish_requests(scheduler, req.request_id, RequestStatus.FINISHED_ABORTED)
         scheduler._update_from_kv_xfer_finished(
             KVConnectorOutput(finished_recving={req.request_id})
         )
@@ -123,8 +124,15 @@ class MixedPrefillSchedulerCompletions:
         saved.completion = proof
         return True
 
+    def unopened(self, request_id: str) -> MixedPrefillNeverOpened | None:
+        self._require_owner()
+        saved = self._submissions.get(request_id)
+        if saved is not None and type(saved.completion) is MixedPrefillNeverOpened:
+            return saved.completion
+        return None
+
     def consume_worker_output(
-        self, output: KVConnectorOutput | None,
+        self, output: KVConnectorOutput | None, *, before_publish,
     ) -> tuple[KVConnectorOutput | None, tuple[MixedPrefillCompletion, ...]]:
         """Consume receipts, returning only native output safe to dispatch to vLLM."""
         self._require_owner()
@@ -141,8 +149,7 @@ class MixedPrefillSchedulerCompletions:
                 if saved is not None:
                     proof.check(saved.plan, saved.permit)
             for proof in carrier.proofs:
-                if proof.request_id in self._submissions:
-                    self.publish(proof)
+                if self.publish(proof, before_publish=before_publish):
                     accepted.append(proof)
             carrier = None
         return replace(

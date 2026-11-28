@@ -233,6 +233,7 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
         self._private_ack = None
         self._private_rpc = None
         self._private_completions = MixedPrefillSchedulerCompletions(self)
+        self._private_arming = {}
         self._private_queued = {}
         self._private_inflight = {}
         self._private_sequence = 0
@@ -294,7 +295,7 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
                 port, identity, self._private_early._messages,
                 role.worker_engine_id, role.dp_rank,
             )
-            self._install_private_warm_verifier(client.verifier())
+            self._install_private_warm_verifier(client.verifier(), peer=client)
 
     def _require_private_warm_binding(self):
         from .glm_terminal_bootstrap import TerminalStartupIdentity
@@ -316,11 +317,11 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
             self.vllm_config.additional_config["kitepond_glm_host"]["model_sha256"],
         )
 
-    def _install_private_warm_verifier(self, verifier):
+    def _install_private_warm_verifier(self, verifier, *, peer=None):
         from .glm_private_mixed_warm import GlmPrivateMixedWarmIngress
 
         ingress = GlmPrivateMixedWarmIngress(
-            self, self._private_early._control, verifier,
+            self, self._private_early._control, verifier, peer=peer,
         )
         self._private_warm_ingress = ingress
         return ingress
@@ -343,6 +344,8 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
         return results[0]
 
     def add_request(self, request):
+        if request.request_id in self._private_arming:
+            raise ValueError("Private mixed P still holds an unconfirmed worker arm for this request")
         if not self._private_producer:
             return super().add_request(request)
         params = request.kv_transfer_params
@@ -375,6 +378,8 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
         early = self._private_early
         if early is None or self._private_rpc is None:
             raise ValueError("Private mixed P early allocation is not active on this owner")
+        if request.request_id in self._private_arming:
+            raise ValueError("Private mixed P still holds an unconfirmed worker arm for this request")
         early.authorize(request, source_wire, offer_wire)
         return self._enqueue_private_prefill(request)
 
@@ -393,6 +398,11 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
 
     def stage_private_mixed_prefill(self, reservation, lease, permit, manifest, verifier, timeout):
         """Verify on the Core owner thread before sending a CUDA-free worker grant."""
+        if type(timeout) not in (int, float) or not 0 < timeout <= 60:
+            raise ValueError("Private mixed P worker timeout must be bounded")
+        request_id = reservation.request_id
+        if request_id in self._private_arming or request_id in self._private_queued or request_id in self._private_inflight:
+            raise ValueError("Private mixed P worker already holds this request ID")
         plan = plan_terminal_state_restore(
             self._private_role, reservation, self.kv_cache_manager.kv_cache_config,
             lease, permit, manifest, verifier,
@@ -403,25 +413,56 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
         self._private_completions.arm(plan, lease, permit)
         if early is not None:
             early.begin_arm(reservation)
+        self._private_arming[request_id] = reservation
         actual = self._call("kitepond_private_mixed_arm", plan, lease, permit, manifest, timeout)
         if actual != reservation.sha256:
             raise ValueError("Private mixed P worker armed another destination")
-        self._private_queued[reservation.request_id] = reservation
+        self._private_queued[request_id] = self._private_arming.pop(request_id)
         return plan
 
+    def private_mixed_arm_unconfirmed(self, request_id):
+        return request_id in self._private_arming
+
+    def cancel_private_mixed_transfer(self, request_id):
+        if self.private_mixed_arm_unconfirmed(request_id) or request_id in self._private_queued:
+            self.cancel_private_mixed_unopened(request_id)
+        elif request_id in self._private_inflight:
+            self.finish_requests(request_id, RequestStatus.FINISHED_ABORTED)
+        else:
+            raise ValueError("Private mixed P lost its native transfer")
+
     def cancel_private_mixed_unopened(self, request_id):
-        reservation = self._private_queued.get(request_id)
+        reservation = self._private_queued.get(request_id) or self._private_arming.get(request_id)
         if reservation is None:
             return False
-        proof = self._call("kitepond_private_mixed_unopened", reservation)
-        if type(proof) is not MixedPrefillNeverOpened:
-            raise ValueError("Private mixed P worker did not prove there was no write")
-        self._private_completions.publish_unopened(proof)
+        proof = self._private_completions.unopened(request_id)
+        if proof is None:
+            proof = self._call("kitepond_private_mixed_unopened", reservation)
+            if type(proof) is not MixedPrefillNeverOpened:
+                raise ValueError("Private mixed P worker did not prove there was no write")
+            # A lost retirement response must never let this request re-enter schedule.
+            self._private_arming[request_id] = reservation
+            self._private_queued.pop(request_id, None)
+            self._private_completions.publish_unopened(proof)
         if self._call("kitepond_private_mixed_retire_unopened", proof) != proof:
             raise ValueError("Private mixed P worker did not acknowledge unopened retirement")
         self._private_completions.retire(proof)
-        del self._private_queued[request_id]
+        del self._private_arming[request_id]
+        self._record_private_completion(proof)
         return proof
+
+    def has_requests(self):
+        return bool(self._private_inflight) or super().has_requests()
+
+    def _record_private_completion(self, proof):
+        if self._private_warm_ingress is not None:
+            self._private_warm_ingress.observe_completion(proof)
+
+    def _ack_private_completion(self, proof):
+        if proof.request_id not in self._private_inflight:
+            raise ValueError("Private mixed P received a completion before native scheduling")
+        if self._call("kitepond_private_mixed_ack", proof) != proof:
+            raise ValueError("Private mixed P worker did not acknowledge the fenced completion")
 
     def schedule(self, *args, **kwargs):
         if self._private_early is not None:
@@ -444,7 +485,7 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
 
     def finish_requests(self, request_ids, finished_status):
         if (finished_status != RequestStatus.FINISHED_ABORTED
-            or not (self._private_queued or self._private_inflight or self._private_early)):
+            or not (self._private_arming or self._private_queued or self._private_inflight or self._private_early)):
             return super().finish_requests(request_ids, finished_status)
         if request_ids is None:
             ids = list(self.requests)
@@ -456,7 +497,7 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
         for request_id in ids:
             request = self.requests.get(request_id)
             if request is not None and not request.is_finished():
-                if request_id in self._private_queued:
+                if request_id in self._private_queued or request_id in self._private_arming:
                     self.cancel_private_mixed_unopened(request_id)
                     unopened.append(request)
                     continue
@@ -469,6 +510,10 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
                     raise ValueError("Private mixed P worker changed its cancellation destination")
             remaining.append(request_id)
         finished = super().finish_requests(remaining, finished_status)
+        if self._private_warm_ingress is not None:
+            for request in finished:
+                if request.request_id in self._private_inflight:
+                    self._private_warm_ingress.observe_abort(request.request_id)
         for request in no_writer:
             if request.request_id not in self.requests:
                 continue
@@ -489,13 +534,14 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
             set(native.finished_recving or ()) | native.failed_recving
         ):
             raise ValueError("Mixed P received an unsolicited native completion before arm")
-        filtered, receipts = self._private_completions.consume_worker_output(native)
+        filtered, receipts = self._private_completions.consume_worker_output(
+            native, before_publish=self._ack_private_completion,
+        )
         if filtered is not native:
             model_runner_output = replace(model_runner_output, kv_connector_output=filtered)
         result = super().update_from_output(scheduler_output, model_runner_output)
         for proof in receipts:
-            if self._call("kitepond_private_mixed_ack", proof) != proof:
-                raise ValueError("Private mixed P worker did not acknowledge the fenced completion")
             self._private_completions.retire(proof)
             self._private_inflight.pop(proof.request_id, None)
+            self._record_private_completion(proof)
         return result

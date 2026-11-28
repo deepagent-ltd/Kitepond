@@ -18,6 +18,7 @@ from vllm.v1.request import Request, RequestStatus
 
 from kitepond.core.readiness import ReadyAttempt, _digest
 
+from .glm_k0_routes import GlmK0Metadata
 from .glm_mixed_return_state import MixedPrefillReservation
 from .terminal_checkpoint import TerminalCacheGroup, TerminalPinLease, TerminalReadPermit
 
@@ -121,7 +122,7 @@ def _validate_step(
     if (
         not role.is_owner
         or type(output) is not SchedulerOutput
-        or type(output.kv_connector_metadata) is not MooncakeConnectorMetadata
+        or type(output.kv_connector_metadata) not in (MooncakeConnectorMetadata, GlmK0Metadata)
         or type(step) is not MixedPrefillLifetime
         or type(step.sequence) is not int or step.sequence <= 0
         or type(step.initializing) is not tuple or type(step.cancelling) is not tuple

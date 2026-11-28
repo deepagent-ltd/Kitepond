@@ -172,6 +172,18 @@ class GlmDecodeWarmReturns:
             route.registered = True
         return route.transfer
 
+    def require_peer_destination(self, lease, permit, destination_sha256) -> None:
+        """Authorize only the destination registered with the current four D workers."""
+        self._require_owner()
+        route = self._returns.get(lease.identity.request_id)
+        if (
+            route is None or not route.registered or route.complete
+            or type(route.transfer.destination) is not MixedPrefillReservation
+            or (route.transfer.lease, route.transfer.permit) != (lease, permit)
+            or route.transfer.destination.sha256 != destination_sha256
+        ):
+            raise ValueError("Native warm D has not registered this destination and permit")
+
     def poll(self, transfer: GlmTerminalReturn) -> GlmReturnStatus:
         """Advance the real D read lease only via its authenticated rank receipts."""
         self._require_owner()
