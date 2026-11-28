@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
     from .glm_mixed_prefill_receive import _BoundPrefillRestore
+    from .glm_mixed_prefill_runner import MixedPrefillRunnerBridge
     from .glm_mixed_prefill_transport import NativeMixedPrefillTransport
     from .glm_mixed_return_state import MixedPrefillReservation
     from .glm_terminal_manifest import GlmTerminalCheckpointVerifier, GlmTerminalManifest
@@ -141,6 +142,7 @@ class GlmResidentPrefillWorker(Worker):
         self._resident_control_scopes = role.owner_control_scopes()
         self._resident_prefill_role = role
         self._resident_pages_bound = False
+        self._resident_runner_bridge = None
         return super()._make_model_runner()
 
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
@@ -213,6 +215,19 @@ class GlmResidentPrefillWorker(Worker):
             self._resident_control_scopes, route.decode_bootstrap,
         )
         return self._resident_transport
+
+    def bind_mixed_prefill_runner_bridge(self) -> MixedPrefillRunnerBridge:
+        """Opt in privately after native runner initialization and page binding."""
+        from .glm_mixed_prefill_runner import MixedPrefillRunnerBridge
+
+        if self._resident_runner_bridge is not None:
+            raise ValueError("Mixed P already installed its native runner bridge")
+        transport = getattr(self, "_resident_transport", None)
+        if transport is None:
+            transport = self.bind_mixed_prefill_transport()
+        bridge = MixedPrefillRunnerBridge(self.model_runner.kv_connector, transport)
+        self.model_runner.kv_connector = self._resident_runner_bridge = bridge
+        return bridge
 
     def execute_model(self, *args, **kwargs):
         raise RuntimeError("Mixed GLM P request ownership transfer is unavailable")

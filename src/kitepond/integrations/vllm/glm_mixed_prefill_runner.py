@@ -111,8 +111,9 @@ class MixedPrefillRunnerBridge(KVConnector):
             self._armed[request_id].resumed = True
 
     def _after(self, output: KVConnectorOutput | None) -> KVConnectorOutput | None:
-        if output is None or not self._armed:
+        if not self._armed:
             return output
+        native = output or KVConnectorOutput()
         proofs, resumed = [], []
         protected = self._armed.keys()
         for request_id, slot in self._armed.items():
@@ -127,19 +128,19 @@ class MixedPrefillRunnerBridge(KVConnector):
                     raise ValueError("Mixed P runner observed a changed completion")
                 slot.reported = proof
                 proofs.append(proof)
-        if proofs and output.kv_connector_worker_meta is not None:
+        if proofs and native.kv_connector_worker_meta is not None:
             raise ValueError("Mixed P cannot replace other worker metadata")
         result = replace(
-            output,
-            finished_recving=(set(output.finished_recving or ()) - protected) or None,
-            failed_recving=output.failed_recving - protected,
+            native,
+            finished_recving=(set(native.finished_recving or ()) - protected) or None,
+            failed_recving=native.failed_recving - protected,
             kv_connector_worker_meta=(
-                MixedPrefillWorkerProofs(tuple(proofs)) if proofs else output.kv_connector_worker_meta
+                MixedPrefillWorkerProofs(tuple(proofs)) if proofs else native.kv_connector_worker_meta
             ),
         )
         for request_id in resumed:
             del self._armed[request_id]
-        return result
+        return None if result.is_empty() else result
 
     def acknowledge(self, proof: MixedPrefillCompletion) -> bool:
         """Accept the exact scheduler receipt before any resumed P model read."""
@@ -147,7 +148,7 @@ class MixedPrefillRunnerBridge(KVConnector):
         slot = self._armed.get(proof.request_id)
         if slot is None:
             return False
-        if slot.reported != proof:
+        if type(proof) is not MixedPrefillCompletion or slot.reported != proof:
             raise ValueError("Mixed P runner received a foreign scheduler acknowledgment")
         if slot.acknowledged:
             return False

@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Deliver only fully fenced mixed receives into the stock Scheduler."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import get_ident
 
 from vllm.v1.core.sched.scheduler import Scheduler
@@ -9,6 +9,7 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 
 from .glm_mixed_prefill_lifetime import reserve_parked_mixed_prefill
+from .glm_mixed_prefill_runner import MixedPrefillWorkerProofs
 from .glm_mixed_prefill_state_restore import TerminalStatePlan
 from .glm_mixed_prefill_transport import MixedPrefillCompletion
 from .terminal_checkpoint import TerminalPinLease, TerminalReadPermit
@@ -91,6 +92,33 @@ class MixedPrefillSchedulerCompletions:
         )
         saved.completion = proof
         return True
+
+    def consume_worker_output(
+        self, output: KVConnectorOutput | None,
+    ) -> tuple[KVConnectorOutput | None, tuple[MixedPrefillCompletion, ...]]:
+        """Consume receipts, returning only native output safe to dispatch to vLLM."""
+        self._require_owner()
+        if output is None or not self._submissions:
+            return output, ()
+        protected = set(self._submissions)
+        carrier = output.kv_connector_worker_meta
+        accepted = []
+        if type(carrier) is MixedPrefillWorkerProofs:
+            for proof in carrier.proofs:
+                saved = self._submissions.get(proof.request_id)
+                if saved is not None:
+                    proof.check(saved.plan, saved.permit)
+            for proof in carrier.proofs:
+                if proof.request_id in self._submissions:
+                    self.publish(proof)
+                    accepted.append(proof)
+            carrier = None
+        return replace(
+            output,
+            finished_recving=(set(output.finished_recving or ()) - protected) or None,
+            failed_recving=output.failed_recving - protected,
+            kv_connector_worker_meta=carrier,
+        ), tuple(accepted)
 
     def retire(self, proof: MixedPrefillCompletion) -> bool:
         """Discard the routing entry after the worker has acknowledged receipt."""
