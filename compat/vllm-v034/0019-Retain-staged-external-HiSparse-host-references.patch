@@ -1,0 +1,111 @@
+From 7583247051da30a36c837e60bf7b9ba954483f8c Mon Sep 17 00:00:00 2001
+From: deepagent-ai <deepagent-ai@deepagent.ltd>
+Date: Sat, 28 Nov 2026 13:58:56 +0000
+Subject: [PATCH] Escrow external HiSparse refs in the native source manager
+
+---
+ vllm/v1/core/single_type_kv_cache_manager.py | 60 +++++++++++++++++++-
+ 1 file changed, 59 insertions(+), 1 deletion(-)
+
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index a7c972c..6d16619 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -4,6 +4,7 @@ import itertools
+ from abc import ABC, abstractmethod
+ from collections import defaultdict
+ from collections.abc import Sequence
++from dataclasses import dataclass
+ from typing import TYPE_CHECKING, ClassVar
+ 
+ from vllm.distributed.kv_events import MEDIUM_CPU
+@@ -2225,6 +2226,13 @@ class SinkFullAttentionManager(FullAttentionManager):
+         assert sink_len is not None and sink_len > 0 and sink_len % self.block_size == 0
+ 
+ 
++@dataclass
++class _AttachedHostBlocks:
++    blocks: tuple[KVCacheBlock, ...]
++    allow_growth: bool
++    consumed: int = 0
++
++
+ class HiSparseSourceManager(FullAttentionManager):
+     """Host-tier manager with a private pool; publishes hashes once durable.
+ 
+@@ -2236,6 +2244,10 @@ class HiSparseSourceManager(FullAttentionManager):
+     # The host tier keeps prefixes the device groups have already lost.
+     retains_longer_hit = True
+ 
++    def __init__(self, *args, **kwargs) -> None:
++        super().__init__(*args, **kwargs)
++        self._attached_host_blocks: dict[str, _AttachedHostBlocks] = {}
++
+     @property
+     def records_new_block_ids(self) -> bool:
+         return False
+@@ -2262,6 +2274,48 @@ class HiSparseSourceManager(FullAttentionManager):
+         )
+         self._null_block = self.block_pool.null_block
+ 
++    def _stage_external_host_blocks(
++        self,
++        request_id: str,
++        blocks: tuple[KVCacheBlock, ...],
++        *,
++        allow_growth: bool,
++    ) -> None:
++        """Take a reference per block which the caller already owns."""
++        if (
++            type(request_id) is not str
++            or not request_id
++            or type(allow_growth) is not bool
++            or request_id in self._attached_host_blocks
++            or self.req_to_blocks.get(request_id)
++            or request_id in self.num_cached_block
++            or request_id in self._partial_hit_reqs
++            or type(blocks) is not tuple
++            or not blocks
++            or any(
++                type(block) is not KVCacheBlock
++                or not callable(block.pool)
++                or block.pool() is not self.block_pool
++                or block.is_null
++                or block.block_id <= 0
++                or block.ref_cnt <= 0
++                for block in blocks
++            )
++            or len({block.block_id for block in blocks}) != len(blocks)
++            or (
++                allow_growth
++                and any(
++                    block.block_id >= self.block_pool.num_gpu_blocks
++                    or self.block_pool.blocks[block.block_id] is not block
++                    for block in blocks
++                )
++            )
++        ):
++            raise ValueError("Invalid or already attached HiSparse host blocks")
++        self._attached_host_blocks[request_id] = _AttachedHostBlocks(
++            blocks, allow_growth
++        )
++
+     def take_pending_cow_copies(self) -> list[tuple[KVCacheBlock, KVCacheBlock]]:
+         """Host copies never reach the worker's generic block-copy path."""
+         return []
+@@ -2376,7 +2430,11 @@ class HiSparseSourceManager(FullAttentionManager):
+     def pop_blocks_for_free(self, request_id: str) -> list[KVCacheBlock]:
+         assert self.coordinator is not None
+         self.coordinator.free(request_id)
+-        return super().pop_blocks_for_free(request_id)
++        used = super().pop_blocks_for_free(request_id)
++        attached = self._attached_host_blocks.pop(request_id, None)
++        if attached is not None:
++            used.extend(attached.blocks[attached.consumed :])
++        return used
+ 
+ 
+ class _HiSparseAuxiliaryManager(SingleTypeKVCacheManager):
+-- 
+2.43.0
+
