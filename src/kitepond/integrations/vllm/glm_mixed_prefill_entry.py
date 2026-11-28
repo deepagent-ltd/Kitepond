@@ -1,0 +1,157 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Validate the resident GLM P replica against native vLLM page ownership."""
+
+from __future__ import annotations
+
+from collections import Counter
+from dataclasses import dataclass
+from ipaddress import IPv4Address
+from typing import TYPE_CHECKING
+
+from vllm.distributed.kv_transfer import get_kv_transfer_group
+from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
+    MooncakeConnector,
+)
+from vllm.v1.worker.gpu_worker import Worker
+
+from kitepond.integrations.mooncake.named_control import GlmWindowControlScope
+
+from .glm_prefill_bootstrap import _Profile
+from .hisparse_attachment import ATTACHMENT_MODE
+
+if TYPE_CHECKING:
+    from vllm.config import VllmConfig
+    from vllm.v1.kv_cache_interface import KVCacheConfig
+
+
+_WINDOW = "kitepond_glm_window"
+_FIELDS = {"p_engine_id", "p_boot_id", "d_engine_id", "d_boot_id", "decode_host",
+           "prefill_dp_owner", "mixed_bidirectional"}
+
+
+@dataclass(frozen=True)
+class MixedPrefillRole:
+    """The boot-scoped front-end identity and its designated native P replica."""
+
+    p_engine_id: str
+    p_boot_id: str
+    d_engine_id: str
+    d_boot_id: str
+    decode_host: str
+    prefill_dp_owner: int
+    dp_rank: int
+
+    @property
+    def worker_engine_id(self) -> str:
+        return f"{self.p_engine_id}_dp{self.dp_rank}"
+
+    @property
+    def is_owner(self) -> bool:
+        return self.dp_rank == self.prefill_dp_owner
+
+    @classmethod
+    def from_config(cls, config: VllmConfig) -> MixedPrefillRole:
+        options = config.additional_config
+        window = options.get(_WINDOW)
+        attachment = options.get("kitepond")
+        p = config.parallel_config
+        transfer = config.kv_transfer_config
+        model = config.model_config
+        speculative = config.speculative_config
+        topology = (p.tensor_parallel_size, p.data_parallel_size, p.pipeline_parallel_size,
+                    p.prefill_context_parallel_size, p.decode_context_parallel_size)
+        if (not isinstance(window, dict) or set(window) != _FIELDS
+            or window["mixed_bidirectional"] is not True
+            or any(type(window[name]) is not str or not 0 < len(window[name]) <= 128
+                   for name in _FIELDS - {"prefill_dp_owner", "mixed_bidirectional"})
+            or type(window["prefill_dp_owner"]) is not int or not 0 <= window["prefill_dp_owner"] < 4
+            or type(p.data_parallel_index) is not int or not 0 <= p.data_parallel_index < 4
+            or window["p_boot_id"] == window["d_boot_id"] or window["p_engine_id"] == window["d_engine_id"]
+            or not isinstance(attachment, dict)
+            or (attachment.get("mode"), attachment.get("stage"), attachment.get("authority_engine_id"),
+                attachment.get("boot_id"))
+                != (ATTACHMENT_MODE, "prefill", window["d_engine_id"], window["d_boot_id"])
+            or topology != (1, 4, 1, 1, 1) or not p.enable_expert_parallel
+            or (p.local_engines_only and p.data_parallel_rank_local != p.data_parallel_index)
+            or config.scheduler_config.async_scheduling is not False or config.max_concurrent_batches != 1
+            or transfer is None or transfer.kv_connector != "MooncakeConnector"
+            or transfer.kv_connector_module_path is not None or transfer.kv_role != "kv_both"
+            or config.cache_config.enable_extensible_kv_cache
+            or config.cache_config.cache_dtype != "fp8_ds_mla"
+            or model.quantization != "modelopt_fp4"
+            or Counter(getattr(model.hf_text_config, "layer_types", ())) != {
+                "linear_attention": 34, "indexed_attention": 11}
+            or speculative is None or speculative.method != "mtp"
+            or speculative.num_speculative_tokens != 3):
+            raise ValueError("Mixed GLM P requires the qualified DP4 resident role")
+        IPv4Address(window["decode_host"])
+        role = cls(**{name: value for name, value in window.items() if name != "mixed_bidirectional"},
+                   dp_rank=p.data_parallel_index)
+        if transfer.engine_id != role.worker_engine_id:
+            raise ValueError("Mixed GLM P engine is outside its assigned native replica")
+        return role
+
+    def owner_control_scopes(self) -> tuple[GlmWindowControlScope, ...]:
+        if not self.is_owner:
+            return ()
+        profile = _Profile("prefill", self.p_engine_id, self.p_boot_id,
+                           self.d_engine_id, self.d_boot_id, self.decode_host)
+        return tuple(profile.scope_for_rank(rank) for rank in range(4))
+
+
+def verify_manager_views(role: MixedPrefillRole, runner, connector) -> None:
+    """Consume only the same manager mapping registered by native Mooncake."""
+    if type(connector) is not MooncakeConnector or connector.connector_worker is None:
+        raise ValueError("Mixed GLM P requires its initialized native Mooncake worker")
+    native = connector.connector_worker
+    active = getattr(runner, "kv_connector", None)
+    cache = getattr(runner, "kv_cache_config", None)
+    views = getattr(runner, "kv_caches_by_layer", None)
+    registered_cache = native.kv_cache_config
+    if (getattr(active, "kv_connector", None) is not connector
+        or native.dp_rank != role.dp_rank or native.engine_id != role.worker_engine_id
+        or native.is_kv_producer or native.is_kv_consumer
+        or cache is None or cache.host_group_ids or registered_cache.host_group_ids
+        or cache.num_blocks != registered_cache.num_blocks
+        or cache.transfer_group_index_by_layer != registered_cache.transfer_group_index_by_layer
+        or not isinstance(views, dict) or views is not native.device_kv_caches
+        or not cache.transfer_group_index_by_layer
+        or not cache.transfer_group_index_by_layer.keys() <= views.keys()):
+        raise ValueError("Mixed GLM P did not bind its own resident native manager pages")
+
+
+class GlmResidentPrefillWorker(Worker):
+    """Stage the explicit P worker entry for the mixed owner bridge."""
+
+    def _make_model_runner(self):
+        if not self.use_v2_model_runner:
+            raise ValueError("Mixed GLM P requires the native v2 worker")
+        role = MixedPrefillRole.from_config(self.vllm_config)
+        self._resident_control_scopes = role.owner_control_scopes()
+        self._resident_prefill_role = role
+        self._resident_pages_bound = False
+        return super()._make_model_runner()
+
+    def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:
+        if self._resident_pages_bound:
+            raise ValueError("Mixed GLM P native pages are already initialized")
+        self._check_role()
+        super().initialize_from_config(kv_cache_config)
+        verify_manager_views(self._resident_prefill_role, self.model_runner, get_kv_transfer_group())
+        self._resident_pages_bound = True
+
+    def _check_role(self) -> None:
+        role = MixedPrefillRole.from_config(self.vllm_config)
+        if role != self._resident_prefill_role or role.owner_control_scopes() != self._resident_control_scopes:
+            raise ValueError("Mixed GLM P cannot use a stale native replica or boot")
+
+    def kitepond_mixed_prefill_owner_identity(self) -> MixedPrefillRole | None:
+        if not self._resident_pages_bound:
+            raise ValueError("Mixed GLM P owner has not bound native manager pages")
+        self._check_role()
+        role = self._resident_prefill_role
+        verify_manager_views(role, self.model_runner, get_kv_transfer_group())
+        return role if role.is_owner else None
+
+    def execute_model(self, *args, **kwargs):
+        raise RuntimeError("Mixed GLM P request ownership transfer is unavailable")
