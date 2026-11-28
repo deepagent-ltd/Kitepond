@@ -9,8 +9,11 @@ from time import monotonic_ns
 
 import torch
 
+from kitepond.integrations.mooncake.live_receive import RankWindowAttempt
+from kitepond.integrations.mooncake.window import manifest_digest
 from kitepond.models.glm5next.dp_prefill_restore import DpPrefillRestore
 from kitepond.models.glm5next.layout import Glm5NextPDLayout
+from kitepond.models.glm5next.live_windows import rank_window_records
 
 from .glm_dp_prefill_views import bind_dp_prefill_layers
 from .glm_mixed_prefill_entry import MixedPrefillRole, verify_manager_views
@@ -117,15 +120,54 @@ def bind_native_mixed_prefill_restore(
     verifier: GlmTerminalCheckpointVerifier,
 ) -> _BoundPrefillRestore:
     """Resolve one signed donor against the actual resident worker cache."""
-    if role != MixedPrefillRole.from_config(runner.vllm_config):
+    plan = plan_terminal_state_restore(
+        role, reservation, runner.kv_cache_config, lease, permit, manifest, verifier,
+    )
+    return bind_native_mixed_prefill_admitted(role, runner, connector, plan, lease, permit, manifest)
+
+
+def bind_native_mixed_prefill_admitted(
+    role: MixedPrefillRole,
+    runner,
+    connector,
+    plan: TerminalStatePlan,
+    lease: TerminalPinLease,
+    permit: TerminalReadPermit,
+    manifest: GlmTerminalManifest,
+) -> _BoundPrefillRestore:
+    """Bind the exact grant carried on the private owner EngineCore RPC."""
+    reservation = plan.reservation
+    source = lease.identity
+    if (
+        role != MixedPrefillRole.from_config(runner.vllm_config)
+        or not role.is_owner
+        or (reservation.engine_id, reservation.boot_id, reservation.owner)
+        != (role.worker_engine_id, role.p_boot_id, role.dp_rank)
+        or (source.source_engine_id, source.source_boot_id) != (role.d_engine_id, role.d_boot_id)
+        or reservation.source_lease_sha256 != lease.sha256
+        or permit.lease_sha256 != lease.sha256
+        or permit.manifest_sha256 != manifest.sha256
+        or manifest.lease_sha256 != lease.sha256
+        or reservation.boundary != lease.requested_common_tokens
+        or reservation.forward_attempt.epoch != source.epoch + 1
+        or monotonic_ns() >= source.deadline_monotonic_ns
+    ):
         raise ValueError("Mixed P terminal restore belongs to another owner or boot")
+    expected = tuple(
+        RankWindowAttempt(
+            reservation.request_id, source.transfer_id, source.epoch, rank, source.source_boot_id,
+            permit.sha256, reservation.sha256,
+            manifest_digest(rank_window_records(tuple(("final", part) for part in signed.checkpoint.plan.parts))),
+        )
+        for rank, signed in enumerate(manifest.ranks)
+    )
+    if len(expected) != 4 or plan.attempts != expected:
+        raise ValueError("Mixed P owner RPC changed the verified rank plan")
     verify_manager_views(role, runner, connector)
     cache = runner.kv_cache_config
-    plan = plan_terminal_state_restore(role, reservation, cache, lease, permit, manifest, verifier)
     groups = {group.group_id: group.block_ids for group in reservation.groups}
     blocks = tuple(groups.get(index, ()) for index in range(len(cache.kv_cache_groups)))
     layers = bind_dp_prefill_layers(runner, role.dp_rank, blocks)
-    source = lease.identity
     boundary = lease.requested_common_tokens
     layout = Glm5NextPDLayout(
         reservation.request_id, source.model_fingerprint, source.config_fingerprint,
