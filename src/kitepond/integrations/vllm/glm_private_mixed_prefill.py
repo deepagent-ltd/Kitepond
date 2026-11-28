@@ -34,14 +34,15 @@ _OWNER_METHODS = (
 
 def configure_private_mixed_prefill(config):
     """Select the two exact factory classes before spawning the isolated P engine."""
+    window = config.additional_config.get("kitepond_glm_window")
     if (
         version("vllm") != "0.34.0"
         or not callable(getattr(Scheduler, "get_worker_startup_callback", None))
         or not callable(getattr(Scheduler, "get_owner_worker_control_registration", None))
         or config.additional_config.get(_ENABLED) is not None
-        or config.parallel_config.worker_cls != "auto"
+        or config.parallel_config.worker_cls not in ("auto", "vllm.v1.worker.gpu_worker.Worker")
         or config.scheduler_config.scheduler_cls is not None
-        or config.additional_config.get("kitepond_glm_window", {}).get("mixed_bidirectional") is not True
+        or not isinstance(window, dict) or window.get("mixed_bidirectional") is not True
     ):
         raise ValueError("Private GLM P needs the exact idle vLLM 0.34 compatibility factories")
     config = deepcopy(config)
