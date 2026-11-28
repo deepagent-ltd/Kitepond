@@ -179,10 +179,13 @@ index 0000000000000000000000000000000000000000..31e64d45562dcbde23b5866dc53bad10
 +        assert notifications == ["failed"]
 +        assert not executor.futures_queue
 diff --git a/vllm/v1/executor/multiproc_executor.py b/vllm/v1/executor/multiproc_executor.py
-index af8d8bf3dc6309a886fc98ec276cad7cffd43c7b..acc695aff317b6effd0a814edaa0f0e159f56e2c 100644
+index af8d8bf3dc6309a886fc98ec276cad7cffd43c7b..51a09ae8a6bb840ab586546edb56ee3ba330cc6c 100644
 --- a/vllm/v1/executor/multiproc_executor.py
 +++ b/vllm/v1/executor/multiproc_executor.py
-@@ -151,6 +151,7 @@ class MultiprocExecutor(Executor):
+@@ -149,8 +149,10 @@
+ class MultiprocExecutor(Executor):
+     supports_pp: bool = True
++    supports_timed_collective_rpc: bool = True
  
      def __init__(self, vllm_config: VllmConfig, monitor_workers: bool = True):
          self.monitor_workers = monitor_workers
@@ -190,7 +193,7 @@ index af8d8bf3dc6309a886fc98ec276cad7cffd43c7b..acc695aff317b6effd0a814edaa0f0e1
          super().__init__(vllm_config)
  
      def _init_executor(self) -> None:
-@@ -399,7 +400,7 @@ class MultiprocExecutor(Executor):
+@@ -399,7 +401,7 @@ class MultiprocExecutor(Executor):
              if not _self or getattr(_self, "shutting_down", False):
                  logger.debug("MultiprocWorkerMonitor: shutdown already initiated")
                  return
@@ -199,7 +202,7 @@ index af8d8bf3dc6309a886fc98ec276cad7cffd43c7b..acc695aff317b6effd0a814edaa0f0e1
              proc = next(h.proc for h in workers if h.proc.sentinel == died[0])
              logger.error(
                  "Worker proc %s died unexpectedly (exit code: %s), "
-@@ -408,9 +409,7 @@ class MultiprocExecutor(Executor):
+@@ -408,9 +410,7 @@ class MultiprocExecutor(Executor):
                  proc.exitcode,
              )
              _self.shutdown()
@@ -209,7 +212,7 @@ index af8d8bf3dc6309a886fc98ec276cad7cffd43c7b..acc695aff317b6effd0a814edaa0f0e1
                  callback()
  
          if not inline:
-@@ -421,11 +420,21 @@ class MultiprocExecutor(Executor):
+@@ -421,11 +421,21 @@ class MultiprocExecutor(Executor):
  
          monitor_workers()
  
@@ -235,7 +238,7 @@ index af8d8bf3dc6309a886fc98ec276cad7cffd43c7b..acc695aff317b6effd0a814edaa0f0e1
  
      def execute_model(  # type: ignore[override]
          self, scheduler_output: SchedulerOutput, non_block: bool = False
-@@ -481,11 +490,11 @@ class MultiprocExecutor(Executor):
+@@ -481,11 +491,11 @@ class MultiprocExecutor(Executor):
      ) -> Any:
          """Returns single result if unique_reply_rank and/or an output
          aggregator is provided, otherwise list."""
@@ -249,7 +252,7 @@ index af8d8bf3dc6309a886fc98ec276cad7cffd43c7b..acc695aff317b6effd0a814edaa0f0e1
  
          deadline = None if timeout is None else time.monotonic() + timeout
          kwargs = kwargs or {}
-@@ -520,6 +529,8 @@ class MultiprocExecutor(Executor):
+@@ -520,6 +530,8 @@ class MultiprocExecutor(Executor):
              response_mqs = (response_mqs[output_rank],)
  
          def get_response():
@@ -258,7 +261,7 @@ index af8d8bf3dc6309a886fc98ec276cad7cffd43c7b..acc695aff317b6effd0a814edaa0f0e1
              responses = []
              has_failure = False
  
-@@ -530,6 +541,14 @@ class MultiprocExecutor(Executor):
+@@ -530,6 +542,14 @@ class MultiprocExecutor(Executor):
                  try:
                      status, result = mq.dequeue(timeout=dequeue_timeout)
                  except TimeoutError as e:
@@ -273,7 +276,7 @@ index af8d8bf3dc6309a886fc98ec276cad7cffd43c7b..acc695aff317b6effd0a814edaa0f0e1
                      raise TimeoutError(f"RPC call to {method} timed out.") from e
  
                  if status == WorkerProc.ResponseStatus.FAILURE_WITH_KV_OUTPUT:
-@@ -574,6 +593,8 @@ class MultiprocExecutor(Executor):
+@@ -574,6 +594,8 @@ class MultiprocExecutor(Executor):
              return responses[0] if output_rank is not None else responses
  
          def wait_for_response(pending: Sized, deadline: float) -> None:
@@ -282,7 +285,7 @@ index af8d8bf3dc6309a886fc98ec276cad7cffd43c7b..acc695aff317b6effd0a814edaa0f0e1
              for mq in response_mqs:
                  if not mq.readable():
                      mq.spin_until_readable(pending, deadline)
-@@ -583,7 +604,8 @@ class MultiprocExecutor(Executor):
+@@ -583,7 +605,8 @@ class MultiprocExecutor(Executor):
              self.futures_queue,
              get_response=get_response,
              aggregate=aggregate,
