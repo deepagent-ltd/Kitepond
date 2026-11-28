@@ -194,6 +194,24 @@ def _prepare_serve(args: argparse.Namespace) -> None:
                 '{"method":"mtp","num_speculative_tokens":3}'
             )
 
+    if model.kind in (CheckpointKind.FLASH_FP8, CheckpointKind.FLASH_NVFP4):
+        if mode == (8, 1, 8) and (args.max_num_seqs or 0) > 16:
+            graph = args.compilation_config
+            if not isinstance(graph, dict):
+                graph = vars(graph)
+            decode_sizes = graph.get("decode_cudagraph_capture_request_sizes")
+            legacy_sizes = (
+                args.cudagraph_capture_sizes or graph.get("cudagraph_capture_sizes")
+            )
+            explicit_c32 = (
+                32 in decode_sizes if decode_sizes is not None else 128 in (legacy_sizes or ())
+            )
+            if args.max_num_seqs != 32 or not explicit_c32:
+                raise ValueError(
+                    "Flash DCP8 admits either up to 16 sequences or explicit "
+                    "C32 with a 32-request decode graph (128 legacy graph tokens)."
+                )
+
     _, dp, dcp = mode
     _require(args, enable_expert_parallel=True, data_parallel_size_local=dp)
     _require(args, kv_cache_dtype="fp8_ds_mla" if dcp == 8 else "fp8")

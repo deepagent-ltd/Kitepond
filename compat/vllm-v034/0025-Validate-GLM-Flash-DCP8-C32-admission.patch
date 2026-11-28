@@ -1,0 +1,155 @@
+diff --git a/vllm/v1/hisparse/dcp_layout.py b/vllm/v1/hisparse/dcp_layout.py
+--- a/vllm/v1/hisparse/dcp_layout.py
++++ b/vllm/v1/hisparse/dcp_layout.py
+@@ -25,8 +25,9 @@
+ )
+ from vllm.v1.worker.cp_utils import check_attention_cp_compatibility
+ 
+ if TYPE_CHECKING:
++    from vllm.v1.core.kv_cache_manager import KVCacheManager
+     from vllm.v1.kv_cache_interface import KVCacheConfig
+     from vllm.v1.kv_cache_layout import KVCacheLayout
+     from vllm.v1.worker.gpu.model_runner import GPUModelRunner
+ 
+@@ -406,9 +407,10 @@
+         or config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_AND_PIECEWISE
+         or model is None
+         or model.enforce_eager
+         or model.max_model_len > 131072
+-        or config.scheduler_config.max_num_seqs > 16
++        or (config.scheduler_config.max_num_seqs > 16
++            and not _is_glm_flash_dcp8_c32(config))
+         or config.scheduler_config.max_num_batched_tokens > 2048
+         or spec is None
+         or spec.method != "mtp"
+         or spec.custom_method is not None
+@@ -435,8 +437,111 @@
+             "standard fixed three-token MTP from the same checkpoint's single "
+             "draft layer with draft TP8/DCP8, and at most 131072 context tokens, "
+             "16 sequences, and 2048 batched tokens."
+         )
++
++
++def _is_glm_flash_dcp8_c32(config: VllmConfig) -> bool:
++    model = config.model_config
++    return (
++        config.attention_config.enable_glm_flash_dcp8_mtp3
++        and config.attention_config.hisparse_config is not None
++        and config.parallel_config.decode_context_parallel_size == 8
++        and model is not None
++        and model.quantization in ("fp8", "modelopt_fp4")
++        and config.scheduler_config.max_num_seqs == 32
++    )
++
++
++def validate_glm_flash_c32_cache(
++    config: VllmConfig,
++    manager: "KVCacheManager",
++) -> dict[str, int] | None:
++    """Check startup geometry for the qualified 8K/1K C32 workload."""
++    if not _is_glm_flash_dcp8_c32(config):
++        return None
++
++    from vllm.config.compilation import (
++        decode_cudagraph_capture_max_tokens,
++        decode_cudagraph_capture_shapes,
++    )
++
++    graph = config.compilation_config
++    query_width = config.uniform_decode_query_len
++    shapes = decode_cudagraph_capture_shapes(
++        graph.decode_cudagraph_capture_request_sizes,
++        config.get_decode_cudagraph_query_lens(query_width),
++        decode_cudagraph_capture_max_tokens(graph),
++    )
++    prompt_tokens = 8192
++    total_tokens = prompt_tokens + 1024
++    end_tokens = total_tokens + config.num_lookahead_tokens
++    if (
++        query_width != 4
++        or (32, 4) not in shapes
++        or 32 not in config.get_draft_decode_cudagraph_request_sizes()
++        or not config.scheduler_config.scheduler_reserve_full_isl
++        or config.model_config.max_model_len < end_tokens
++    ):
++        raise ValueError(
++            "Flash DCP8 C32 requires native FULL128, a 32-request draft graph, "
++            "and full-ISL admission for the 8K/1K cohort."
++        )
++
++    from vllm.v1.hisparse.coordinator import ACTIVE_TAIL_PAGES, get_hisparse_coordinator
++
++    # Apply the real scheduler's cold full-ISL reservation. Use a separate
++    # steady-state floor once durable pages can be unpinned for the hot region.
++    coordinator = manager.coordinator
++    cold = dict(
++        request_id="",
++        new_computed_blocks=manager.empty_kv_cache_blocks.blocks,
++        num_encoder_tokens=0,
++        total_computed_tokens=0,
++        num_local_computed_tokens=0,
++        prefill_end=prompt_tokens,
++    )
++    admission = coordinator.get_num_blocks_to_allocate(
++        num_tokens=prompt_tokens, num_tokens_main_model=prompt_tokens,
++        apply_admission_cap=True, **cold,
++    )
++    until_decode = coordinator.get_num_blocks_to_allocate(
++        num_tokens=end_tokens, num_tokens_main_model=total_tokens, **cold,
++    )
++    sparse_coordinator = get_hisparse_coordinator(manager)
++    hot_blocks = sum(
++        group.blocks_per_request for group in sparse_coordinator.hot_managers
++    )
++    releasable = sum(
++        max(0, cdiv(end_tokens, group.block_size) - ACTIVE_TAIL_PAGES)
++        for group in sparse_coordinator.resident_managers
++    )
++    cold_device = 32 * admission + hot_blocks
++    steady_device = 32 * (until_decode - releasable + hot_blocks)
++    available = manager.block_pool.get_num_free_blocks()
++    required = max(cold_device, steady_device) + manager.watermark_blocks
++
++    # Host managers have independent pools. Their block size is already
++    # DCP-resolved here, so use logical tokens and actual free host pages.
++    source = sparse_coordinator.host_manager
++    assert source is not None
++    host_available = source.block_pool.get_num_free_blocks()
++    host_required = 32 * cdiv(end_tokens, source.block_size)
++    if available < required or host_available < host_required:
++        raise ValueError(
++            "Flash DCP8 C32 cannot admit the 8K/1K cohort: "
++            f"device blocks {available}/{required}, host blocks "
++            f"{host_available}/{host_required} available/required."
++        )
++    return {
++        "device_available": available,
++        "device_required": required,
++        "cold_device_blocks": cold_device,
++        "steady_device_blocks": steady_device,
++        "host_available": host_available,
++        "host_required": host_required,
++    }
++
+ 
+ 
+ def validate_dcp8_rank_agreement(
+     group: GroupCoordinator,
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -381,8 +381,14 @@
+         )
+         # Bind after construction so connectors can access the cache manager.
+         if self.connector is not None:
+             self.connector.bind_kv_cache_manager(self.kv_cache_manager)
++        if vllm_config.attention_config.enable_glm_flash_dcp8_mtp3:
++            from vllm.v1.hisparse.dcp_layout import validate_glm_flash_c32_cache
++
++            capacity = validate_glm_flash_c32_cache(vllm_config, self.kv_cache_manager)
++            if capacity is not None:
++                logger.info("Flash FP8 DCP8 C32 startup KV admission: %s", capacity)
+ 
+         self.use_pp = self.parallel_config.pipeline_parallel_size > 1
+         self._pending_encoder_input_ids: dict[str, set[int]] = {}
+         # Scheduler iteration counter. Drives the PP+async decode-throttle
