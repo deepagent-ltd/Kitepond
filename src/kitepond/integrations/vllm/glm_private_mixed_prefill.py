@@ -9,6 +9,7 @@ from importlib.metadata import version
 
 from vllm.distributed.kv_transfer import get_kv_transfer_group
 from vllm.v1.core.sched.scheduler import Scheduler
+from vllm.v1.request import RequestStatus
 from vllm.v1.worker.gpu_worker import Worker
 
 from .glm_mixed_prefill_completion import MixedPrefillSchedulerCompletions
@@ -26,6 +27,7 @@ _OWNER_METHODS = (
     "kitepond_private_mixed_arm",
     "kitepond_private_mixed_ack",
     "kitepond_private_mixed_unopened",
+    "kitepond_private_mixed_cancel_started",
     "kitepond_private_mixed_retire_unopened",
 )
 
@@ -111,6 +113,11 @@ class GlmPrivateMixedPrefillWorker(GlmResidentPrefillWorker):
         bridge.acknowledge(proof)
         return proof
 
+    def kitepond_private_mixed_cancel_started(self, reservation):
+        _, bridge = self._private_bridge()
+        bridge.cancel_started(reservation)
+        return reservation.sha256
+
     def kitepond_private_mixed_unopened(self, reservation):
         _, bridge = self._private_bridge()
         return bridge.cancel_unopened(reservation)
@@ -131,6 +138,7 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
         self._private_rpc = None
         self._private_completions = MixedPrefillSchedulerCompletions(self)
         self._private_queued = {}
+        self._private_inflight = {}
         self._private_sequence = 0
 
     def get_worker_startup_callback(self):
@@ -196,8 +204,35 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
                     self._private_sequence, initializing=tuple(self._private_queued.values()),
                 ),
             )
+            self._private_inflight.update(self._private_queued)
             self._private_queued.clear()
         return output
+
+    def finish_requests(self, request_ids, finished_status):
+        if (finished_status != RequestStatus.FINISHED_ABORTED
+            or not (self._private_queued or self._private_inflight)):
+            return super().finish_requests(request_ids, finished_status)
+        if request_ids is None:
+            ids = list(self.requests)
+        elif isinstance(request_ids, str):
+            ids = [request_ids]
+        else:
+            ids = list(dict.fromkeys(request_ids))
+        unopened, remaining = [], []
+        for request_id in ids:
+            request = self.requests.get(request_id)
+            if request is not None and not request.is_finished():
+                if request_id in self._private_queued:
+                    self.cancel_private_mixed_unopened(request_id)
+                    unopened.append(request)
+                    continue
+                reservation = self._private_inflight.get(request_id)
+                if reservation is not None and self._call(
+                    "kitepond_private_mixed_cancel_started", reservation,
+                ) != reservation.sha256:
+                    raise ValueError("Private mixed P worker changed its cancellation destination")
+            remaining.append(request_id)
+        return unopened + super().finish_requests(remaining, finished_status)
 
     def update_from_output(self, scheduler_output, model_runner_output):
         native = model_runner_output.kv_connector_output
@@ -209,4 +244,5 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
             if self._call("kitepond_private_mixed_ack", proof) != proof:
                 raise ValueError("Private mixed P worker did not acknowledge the fenced completion")
             self._private_completions.retire(proof)
+            self._private_inflight.pop(proof.request_id, None)
         return result

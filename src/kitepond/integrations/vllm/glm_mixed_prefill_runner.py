@@ -156,6 +156,14 @@ class MixedPrefillRunnerBridge(KVConnector):
             del self._armed[request_id]
         return None if output is None and result.is_empty() else result
 
+    def cancel_started(self, reservation: MixedPrefillReservation) -> None:
+        self._require_owner()
+        slot = self._armed.get(reservation.request_id)
+        if slot is None or not slot.started or slot.bound.plan.reservation != reservation:
+            raise ValueError("Mixed P request has no started admitted restore")
+        self._transport.cancel(reservation)
+        slot.cancelled = True
+
     def cancel_unopened(self, reservation: MixedPrefillReservation) -> MixedPrefillNeverOpened:
         self._require_owner()
         slot = self._armed.get(reservation.request_id)
