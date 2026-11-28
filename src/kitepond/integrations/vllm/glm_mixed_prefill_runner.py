@@ -15,6 +15,7 @@ from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector, KVConnector
 from .glm_mixed_prefill_entry import MixedPrefillRole
 from .glm_mixed_prefill_receive import _BoundPrefillRestore
 from .glm_mixed_prefill_transport import MixedPrefillCompletion, NativeMixedPrefillTransport
+from .glm_mixed_return_state import MixedPrefillReservation
 
 
 @dataclass(frozen=True)
@@ -32,6 +33,13 @@ class MixedPrefillWorkerProofs(KVConnectorWorkerMetadata):
         return MixedPrefillWorkerProofs(tuple(proofs.values()))
 
 
+@dataclass(frozen=True)
+class MixedPrefillNeverOpened:
+    request_id: str
+    reservation_sha256: str
+    permit_sha256: str
+
+
 @dataclass
 class _ArmedRestore:
     bound: _BoundPrefillRestore
@@ -41,6 +49,7 @@ class _ArmedRestore:
     acknowledged: bool = False
     cancelled: bool = False
     resumed: bool = False
+    unopened: MixedPrefillNeverOpened | None = None
 
 
 class MixedPrefillRunnerBridge(KVConnector):
@@ -80,7 +89,7 @@ class MixedPrefillRunnerBridge(KVConnector):
             raise ValueError("Mixed P runner cannot arm a foreign owner or boot")
         existing = self._armed.get(reservation.request_id)
         if existing is not None:
-            if (existing.bound.plan, existing.bound.permit, existing.timeout) != (
+            if existing.unopened is not None or (existing.bound.plan, existing.bound.permit, existing.timeout) != (
                 bound.plan, bound.permit, timeout,
             ):
                 raise ValueError("Mixed P runner already holds another admitted restore")
@@ -107,7 +116,7 @@ class MixedPrefillRunnerBridge(KVConnector):
                     del self._armed[reservation.request_id]
             for reservation in step.initializing:
                 slot = self._armed.get(reservation.request_id)
-                if slot is None or slot.started or slot.bound.plan.reservation != reservation:
+                if slot is None or slot.started or slot.cancelled or slot.bound.plan.reservation != reservation:
                     raise ValueError("Mixed P initialized a destination without its native permit")
                 self._transport.submit(slot.bound, slot.timeout)
                 slot.started = True
@@ -146,6 +155,29 @@ class MixedPrefillRunnerBridge(KVConnector):
         for request_id in resumed:
             del self._armed[request_id]
         return None if output is None and result.is_empty() else result
+
+    def cancel_unopened(self, reservation: MixedPrefillReservation) -> MixedPrefillNeverOpened:
+        self._require_owner()
+        slot = self._armed.get(reservation.request_id)
+        if slot is None or slot.started or slot.bound.plan.reservation != reservation:
+            raise ValueError("Mixed P request has no unopened admitted restore")
+        if slot.unopened is None:
+            self._transport.seal_unopened(reservation)
+            slot.cancelled = True
+            slot.unopened = MixedPrefillNeverOpened(
+                reservation.request_id, reservation.sha256, slot.bound.permit.sha256,
+            )
+        return slot.unopened
+
+    def retire_unopened(self, proof: MixedPrefillNeverOpened) -> bool:
+        self._require_owner()
+        slot = self._armed.get(proof.request_id)
+        if slot is None:
+            return False
+        if type(proof) is not MixedPrefillNeverOpened or slot.unopened != proof:
+            raise ValueError("Mixed P unopened retirement changed its worker proof")
+        del self._armed[proof.request_id]
+        return True
 
     def acknowledge(self, proof: MixedPrefillCompletion) -> bool:
         """Accept the exact scheduler receipt before any resumed P model read."""

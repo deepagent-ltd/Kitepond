@@ -258,3 +258,12 @@ class MixedPrefillOwnerLifetime:
             if saved is None or saved.reservation != reservation or not saved.claimed:
                 raise ValueError("Mixed P cannot retire an unclaimed native reservation")
             del self._held[reservation.request_id]
+
+    def retire_unopened(self, reservation: MixedPrefillReservation) -> None:
+        with self._lock:
+            saved = self._held.get(reservation.request_id)
+            if saved is None:
+                return
+            if saved.reservation != reservation or saved.claimed:
+                raise ValueError("Mixed P cannot release a started native writer")
+            del self._held[reservation.request_id]

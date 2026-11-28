@@ -9,7 +9,7 @@ from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.request import Request, RequestStatus
 
 from .glm_mixed_prefill_lifetime import reserve_parked_mixed_prefill
-from .glm_mixed_prefill_runner import MixedPrefillWorkerProofs
+from .glm_mixed_prefill_runner import MixedPrefillNeverOpened, MixedPrefillWorkerProofs
 from .glm_mixed_prefill_state_restore import TerminalStatePlan
 from .glm_mixed_prefill_transport import MixedPrefillCompletion
 from .terminal_checkpoint import TerminalPinLease, TerminalReadPermit
@@ -20,7 +20,7 @@ class _Submission:
     request: Request
     plan: TerminalStatePlan
     permit: TerminalReadPermit
-    completion: MixedPrefillCompletion | None = None
+    completion: MixedPrefillCompletion | MixedPrefillNeverOpened | None = None
 
 
 class MixedPrefillSchedulerCompletions:
@@ -93,6 +93,36 @@ class MixedPrefillSchedulerCompletions:
         saved.completion = proof
         return True
 
+    def publish_unopened(self, proof: MixedPrefillNeverOpened) -> bool:
+        """Release through the real scheduler after the exact worker never-opened proof."""
+        self._require_owner()
+        saved = self._submissions.get(proof.request_id)
+        if saved is None:
+            return False
+        if (
+            type(proof) is not MixedPrefillNeverOpened
+            or (proof.reservation_sha256, proof.permit_sha256)
+            != (saved.plan.reservation.sha256, saved.permit.sha256)
+        ):
+            raise ValueError("Mixed P unopened proof changed its native reservation")
+        if saved.completion is not None:
+            if saved.completion != proof:
+                raise ValueError("Mixed P unopened proof conflicts with a native result")
+            return False
+        req = saved.request
+        scheduler = self._scheduler
+        if scheduler.requests.get(req.request_id) is not req or req.status != RequestStatus.WAITING_FOR_REMOTE_KVS:
+            raise ValueError("Mixed P unopened request is not the retained parked request")
+        groups = scheduler.kv_cache_manager.get_block_ids(req.request_id)
+        if any(tuple(groups[group.group_id]) != group.block_ids for group in saved.plan.reservation.groups):
+            raise ValueError("Mixed P unopened request changed its reserved pages")
+        scheduler.finish_requests(req.request_id, RequestStatus.FINISHED_ABORTED)
+        scheduler._update_from_kv_xfer_finished(
+            KVConnectorOutput(finished_recving={req.request_id})
+        )
+        saved.completion = proof
+        return True
+
     def consume_worker_output(
         self, output: KVConnectorOutput | None,
     ) -> tuple[KVConnectorOutput | None, tuple[MixedPrefillCompletion, ...]]:
@@ -123,7 +153,7 @@ class MixedPrefillSchedulerCompletions:
             kv_connector_worker_meta=carrier,
         ), tuple(accepted)
 
-    def retire(self, proof: MixedPrefillCompletion) -> bool:
+    def retire(self, proof: MixedPrefillCompletion | MixedPrefillNeverOpened) -> bool:
         """Discard the routing entry after the worker has acknowledged receipt."""
         self._require_owner()
         saved = self._submissions.get(proof.request_id)
