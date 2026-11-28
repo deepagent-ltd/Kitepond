@@ -5,6 +5,7 @@
 from dataclasses import asdict, dataclass
 
 from kitepond.core.readiness import ReadyAttempt
+from kitepond.integrations.mooncake.live_receive import RankWindowAttempt
 from kitepond.integrations.mooncake.window import manifest_digest
 
 from .terminal_checkpoint import TerminalCacheGroup
@@ -33,3 +34,11 @@ class MixedPrefillNeverOpened:
     request_id: str
     reservation_sha256: str
     permit_sha256: str
+
+
+@dataclass(frozen=True)
+class DecodeTerminalRankUnopened:
+    """A local D rank closed before registering any writer to the P destination."""
+
+    attempt: RankWindowAttempt
+    receiver: MixedPrefillNeverOpened
