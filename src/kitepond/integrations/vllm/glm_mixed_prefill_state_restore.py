@@ -47,6 +47,23 @@ class TerminalStatePlan:
     spans: tuple[TerminalStateSpan, ...]
 
 
+_MIXED_TARGET_KPOOL = frozenset(
+    f"language_model.model.layers.{layer}.self_attn.indexer.tail_cache"
+    for layer in range(3, 44, 4)
+)
+_MIXED_DRAFT_KPOOL = "model.layers.45.self_attn.indexer.tail_cache"
+
+
+def _mixed_kpool_model_role(layer: str) -> str:
+    # The EngineCore cache plan keeps a single representative spec for this
+    # mixed CircularBufferSpec group. Use the qualified native layer identities.
+    if layer in _MIXED_TARGET_KPOOL:
+        return "target"
+    if layer == _MIXED_DRAFT_KPOOL:
+        return "draft"
+    raise ValueError("Mixed P terminal destination has a foreign native KPool layer")
+
+
 def _destinations(cache: KVCacheConfig, reservation: MixedPrefillReservation) -> dict:
     actual = {group.group_id: group for group in reservation.groups}
     if len(actual) != len(reservation.groups) or actual.keys() != set(cache.transfer_group_ids):
@@ -68,17 +85,18 @@ def _destinations(cache: KVCacheConfig, reservation: MixedPrefillReservation) ->
                     or spec.dtypes != (torch.bfloat16, torch.float32)):
                     raise ValueError("Mixed P terminal destination lost its exact native KDA geometry")
                 targets = ((CacheRole.KDA_CONV, conv), (CacheRole.KDA_RECURRENT, recurrent))
+                model_role = "target"
             elif isinstance(spec, CircularBufferSpec):
                 if (spec.block_size, spec.num_kv_heads, spec.head_size, spec.dtype, spec.dcp_sharded) != (
                     8, 2, 128, torch.bfloat16, False,
                 ):
                     raise ValueError("Mixed P terminal destination lost its replicated KPool geometry")
                 targets = ((CacheRole.KPOOL_TAIL, (2, 8, 128)),)
+                model_role = _mixed_kpool_model_role(layer)
             else:
                 continue
             if not group.block_ids or not 0 < group.block_ids[0] < cache.num_blocks:
                 raise ValueError("Mixed P terminal destination lacks its physical K0 slot")
-            model_role = "draft" if spec.is_draft else "target"
             for kind, shape in targets:
                 key = part_role(CacheIdentity(layer, kind, model_role))
                 if key in destinations:
