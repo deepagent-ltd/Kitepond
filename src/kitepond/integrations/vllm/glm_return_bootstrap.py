@@ -34,9 +34,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiCo
 
 from .glm_decode_bootstrap import GlmColdImportProfile, GlmDecodeImportRuntime
 from .glm_prefill_bootstrap import MooncakeConnector as GlmMooncakeConnector
+from .glm_mixed_return_state import MixedPrefillReservation
 from .glm_terminal_return import (
     GlmNativeTerminalReturnWindows,
     GlmTerminalReturn,
+    matches_terminal_destination,
     open_fenced_terminal_rank_writer,
 )
 
@@ -126,7 +128,11 @@ class GlmDecodeTerminalSources:
             type(transfer) is not GlmTerminalReturn
             or transfer.destination.boot_id != self.scope.source_boot_id
             or transfer.lease.identity.source_boot_id != self.scope.decode_boot_id
-            or transfer.destination.grant.engine_id != self.worker.engine_id
+            or transfer.lease.identity.source_engine_id != self.worker.engine_id
+            or not matches_terminal_destination(transfer.lease, transfer.destination)
+            or (type(transfer.destination) is MixedPrefillReservation)
+            != (self.scope.prefill_dp_owner is not None)
+            or (self.scope.prefill_dp_owner is not None and transfer.destination.owner != self.scope.prefill_dp_owner)
         ):
             raise ValueError("GLM reverse registration belongs to another deployment")
         attempt = transfer.attempt(self.scope.rank)

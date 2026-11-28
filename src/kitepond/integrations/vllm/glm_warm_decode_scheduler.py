@@ -10,12 +10,14 @@ from dataclasses import asdict, dataclass, field
 from threading import get_ident
 from typing import TYPE_CHECKING
 
+from .glm_mixed_return_state import MixedPrefillReservation
 from .glm_return_bootstrap import DecodeTerminalRankResult
 from .glm_terminal_manifest import GlmTerminalManifest, SignedTerminalRank
 from .glm_terminal_return import (
     GlmTerminalReturn,
     PrefillTerminalReservation,
     TerminalReturnSettlements,
+    matches_terminal_destination,
 )
 from .terminal_checkpoint import TerminalPinLease, TerminalTransferIdentity
 
@@ -61,7 +63,7 @@ class GlmDecodeWarmReturns:
         self,
         scheduler,
         worker_rpc: SynchronousStepRPC,
-        require_destination: Callable[[PrefillTerminalReservation], None],
+        require_destination: Callable[[PrefillTerminalReservation | MixedPrefillReservation], None],
     ) -> None:
         owner = scheduler._terminal_checkpoints
         capture = scheduler._terminal_capture
@@ -139,7 +141,7 @@ class GlmDecodeWarmReturns:
     def prepare(
         self,
         source: GlmPublishedTerminalSource,
-        destination: PrefillTerminalReservation,
+        destination: PrefillTerminalReservation | MixedPrefillReservation,
     ) -> GlmTerminalReturn:
         """Reserve one verified D lease for the exact allocated P request."""
         self._require_owner()
@@ -147,19 +149,12 @@ class GlmDecodeWarmReturns:
             raise ValueError("Native warm transfer needs its published terminal source")
         req_id = source.lease.identity.request_id
         current = self._sources.get(req_id)
-        if current != source or type(destination) is not PrefillTerminalReservation:
+        if current != source or not matches_terminal_destination(source.lease, destination):
             raise ValueError("Native warm transfer changed the published source")
         assert current is not None
         route = self._returns.get(req_id)
         if route is None:
             self._destination(destination)
-            identity = current.lease.identity
-            if (
-                destination.grant.engine_id,
-                destination.grant.boot_id,
-                destination.grant.epoch,
-            ) != (identity.source_engine_id, identity.source_boot_id, identity.epoch):
-                raise ValueError("Native warm target belongs to another D authority")
             permit = self._owner.begin_reads(current.lease, current.manifest)
             transfer = self.settlements.prepare(
                 current.lease, permit, current.manifest, destination
@@ -394,6 +389,8 @@ class GlmWarmDecodeMixin:
     def _require_warm_destination(
         self, destination: PrefillTerminalReservation
     ) -> None:
+        if type(destination) is not PrefillTerminalReservation:
+            raise ValueError("Native warm D mixed routing is not enabled")
         offers = getattr(self, "_cold_decode_offered", {})
         authority = getattr(self, "_cold_decode_authority", None)
         offer = offers.get(destination.request_id)
