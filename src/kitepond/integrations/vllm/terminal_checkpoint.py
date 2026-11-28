@@ -11,7 +11,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from kitepond.integrations.vllm.checkpoint import CheckpointReadReceipt
@@ -142,6 +142,7 @@ class StockTerminalCheckpoints:
         verify_settlement: Callable[[TerminalReadPermit, CheckpointReadReceipt], None]
         | None = None,
         clock: Callable[[], int] = time.monotonic_ns,
+        source_retention_ns: int | None = None,
     ) -> None:
         if type(max_leases) is not int or max_leases <= 0:
             raise ValueError("Terminal pin capacity must be a positive integer")
@@ -149,6 +150,11 @@ class StockTerminalCheckpoints:
             isinstance(v, str) and v for v in (source_engine_id, source_boot_id)
         ):
             raise ValueError("Native terminal ownership needs a local engine and boot")
+        if source_retention_ns is not None and (
+            type(source_retention_ns) is not int or source_retention_ns <= 0
+        ):
+            raise ValueError("Terminal source retention must be a positive duration")
+        self._source_retention_ns = source_retention_ns
         self._identity = (source_engine_id, source_boot_id)
         self._manager = manager
         self._max_leases = max_leases
@@ -238,9 +244,10 @@ class StockTerminalCheckpoints:
         if request is not armed[0]:
             raise ValueError("Native terminal completion changed the request object")
         identity = armed[1]
+        now = self._clock()
         if (
             request.status not in _TERMINAL
-            or identity.deadline_monotonic_ns <= self._clock()
+            or identity.deadline_monotonic_ns <= now
         ):
             del self._armed[req_id]
             return None
@@ -260,6 +267,12 @@ class StockTerminalCheckpoints:
             raise ValueError("Terminal request lacks its actual finished model step")
 
         groups, refs = self._native_groups(req_id)
+        if self._source_retention_ns is not None:
+            # Set the transfer deadline before the owner or workers
+            # prove the lease digest. The earlier one bounded generation.
+            identity = replace(
+                identity, deadline_monotonic_ns=now + self._source_retention_ns
+            )
         lease = TerminalPinLease(
             identity=identity,
             step_index=scheduled[1],
