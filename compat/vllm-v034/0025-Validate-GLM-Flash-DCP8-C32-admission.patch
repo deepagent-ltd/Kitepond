@@ -33,12 +33,12 @@ diff --git a/vllm/v1/hisparse/dcp_layout.py b/vllm/v1/hisparse/dcp_layout.py
 +def _is_glm_flash_dcp8_c32(config: VllmConfig) -> bool:
 +    model = config.model_config
 +    return (
-+        config.attention_config.enable_glm_flash_dcp8_mtp3
++        config.scheduler_config.max_num_seqs == 32
++        and config.attention_config.enable_glm_flash_dcp8_mtp3
 +        and config.attention_config.hisparse_config is not None
 +        and config.parallel_config.decode_context_parallel_size == 8
 +        and model is not None
 +        and model.quantization in ("fp8", "modelopt_fp4")
-+        and config.scheduler_config.max_num_seqs == 32
 +    )
 +
 +
