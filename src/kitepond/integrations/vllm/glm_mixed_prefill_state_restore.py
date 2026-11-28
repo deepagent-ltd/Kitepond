@@ -114,13 +114,32 @@ def plan_terminal_state_restore(
         or permit.manifest_sha256 != verifier.verify(lease, manifest)
     ):
         raise ValueError("Mixed P terminal restore lacks the exact native owner and signed source")
+    attempts = tuple(
+        RankWindowAttempt(
+            reservation.request_id, origin.transfer_id, origin.epoch,
+            signed.checkpoint.rank, origin.source_boot_id, permit.sha256,
+            reservation.sha256, manifest_digest(rank_window_records(
+                tuple(("final", part) for part in signed.checkpoint.plan.parts)
+            )),
+        )
+        for signed in manifest.ranks
+    )
+    return TerminalStatePlan(
+        reservation, attempts, native_terminal_state_spans(cache, reservation, manifest),
+    )
+
+
+def native_terminal_state_spans(
+    cache: KVCacheConfig,
+    reservation: MixedPrefillReservation,
+    manifest: GlmTerminalManifest,
+) -> tuple[TerminalStateSpan, ...]:
+    """Derive protected state pages from a verified donor and the local cache."""
     destinations = _destinations(cache, reservation)
-    attempts, spans = [], []
+    spans = []
     for signed in manifest.ranks:
-        rank = signed.checkpoint.rank
-        parts = signed.checkpoint.plan.parts
         seen = set()
-        for part in parts:
+        for part in signed.checkpoint.plan.parts:
             identity = validate_part(part)
             if identity.cache_role not in STATE_FORMATS:
                 continue
@@ -130,12 +149,7 @@ def plan_terminal_state_restore(
             spans.append(TerminalStateSpan(part, *destinations[part.role]))
         if seen != destinations.keys():
             raise ValueError("Mixed P terminal payload has incomplete native state coverage")
-        windows = rank_window_records(tuple(("final", part) for part in parts))
-        attempts.append(RankWindowAttempt(
-            reservation.request_id, origin.transfer_id, origin.epoch, rank, origin.source_boot_id,
-            permit.sha256, reservation.sha256, manifest_digest(windows),
-        ))
-    return TerminalStatePlan(reservation, tuple(attempts), tuple(spans))
+    return tuple(spans)
 
 
 @dataclass(frozen=True)
