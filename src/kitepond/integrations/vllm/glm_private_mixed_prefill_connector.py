@@ -1,18 +1,132 @@
 # SPDX-License-Identifier: Apache-2.0
 """Private adapter for the native P allocation callbacks."""
 
+import asyncio
+
+from kitepond.core.readiness import ReadyAttempt
+
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
     MooncakeConnector as NativeMooncakeConnector,
 )
+from vllm.v1.request import RequestStatus
+
+from .glm_k0_routes import GlmK0SchedulerRoutes
 
 
 class MooncakeConnector(NativeMooncakeConnector):
     _early_admission = None
+    _producer_routes = None
+    _producer_sources = None
+    _producer_runtime = None
 
-    def bind_early_admission(self, owner):
+    def bind_early_admission(self, owner, *, producer_ready=None):
         if self._early_admission is not None or self.connector_scheduler is None:
             raise ValueError("Mixed P early allocation requires its native scheduler connector")
         self._early_admission = owner
+        if producer_ready is not None:
+            self._producer_routes = GlmK0SchedulerRoutes()
+            self._producer_ready = producer_ready
+
+    def bind_resident_source(self, runner, role, scopes, *, timeout):
+        from .glm_dp_prefill_handoff import GlmDpPrefillSources
+
+        worker = self.connector_worker
+        if (
+            not role.is_owner
+            or self._producer_sources is not None
+            or worker is None
+            or worker.engine_id != role.worker_engine_id
+        ):
+            raise ValueError("Resident K0 P requires its native registered owner")
+        runtime = runner.kitepond_k0
+        runtime.bind_resident_authority(role.d_engine_id, role.d_boot_id, runner.device)
+        sources = GlmDpPrefillSources(
+            worker, scopes, role.decode_host, timeout=timeout, mixed_bidirectional=True,
+        )
+        try:
+            sources.bind_runner(runner, runtime)
+        except BaseException:
+            sources.close()
+            raise
+        self._producer_sources, self._producer_runtime = sources, runtime
+
+    def resident_boundary(self, attempt):
+        if self._producer_sources is None or type(attempt) is not ReadyAttempt:
+            raise ValueError("Resident K0 P has no matching native producer attempt")
+        return self._producer_sources.completed_boundary(attempt)
+
+    def start_load_kv(self, forward_context, **kwargs):
+        if self._producer_runtime is not None:
+            self._producer_runtime.bind_step(self._get_connector_metadata())
+        return super().start_load_kv(forward_context, **kwargs)
+
+    def wait_for_save(self):
+        super().wait_for_save()
+        if self._producer_sources is not None:
+            self._producer_sources.collect()
+
+    def get_transfer_results(self, finished_req_ids):
+        sources = self._producer_sources
+        if sources is not None and sources.has_fences():
+            asyncio.run_coroutine_threadsafe(
+                sources.discard_retired(), self.connector_worker.sender_loop,
+            ).result()
+        return super().get_transfer_results(finished_req_ids)
+
+    def shutdown(self):
+        if self._producer_sources is not None:
+            self._producer_sources.close()
+            self._producer_sources = None
+            self.connector_worker.shutdown()
+        super().shutdown()
+
+    def on_new_request(self, request):
+        routes = self._producer_routes
+        if routes is None:
+            return super().on_new_request(request)
+        route = self._early_admission.producer_route(request)
+        routes.stage(request, route)
+        try:
+            super().on_new_request(request)
+            route.verify_truncation(request)
+        except BaseException:
+            routes.retire(request)
+            raise
+
+    def admitted_producer_prompt(self, request):
+        routes = self._producer_routes
+        if routes is None:
+            return None
+        return self._early_admission.original_producer_prompt(
+            request, routes.require(request),
+        )
+
+    def build_connector_meta(self, scheduler_output):
+        native = super().build_connector_meta(scheduler_output)
+        if self._producer_routes is None:
+            return native
+        return self._producer_routes.build(scheduler_output, native)
+
+    def request_finished_all_groups(self, request, block_ids):
+        routes = self._producer_routes
+        if routes is None:
+            return super().request_finished_all_groups(request, block_ids)
+        route = routes.require(request)
+        try:
+            if request.status is not RequestStatus.FINISHED_LENGTH_CAPPED:
+                return super().request_finished_all_groups(request, block_ids)
+            receipt = self._producer_ready(request, route.ticket.attempt)
+            if receipt is None:
+                # Use the same disposition as native producer abort.
+                self.connector_scheduler._reqs_need_send.pop(request.request_id, None)
+                self.connector_scheduler._reqs_not_processed.add(route.ticket.attempt.transfer_id)
+                return False, None
+            held, params = super().request_finished_all_groups(request, block_ids)
+            if not held:
+                return held, params
+            return True, {**(params or {}), "kitepond_resident_prefill_ready": receipt}
+        finally:
+            routes.retire(request)
 
     def may_load_async(self, request):
         owner = self._early_admission

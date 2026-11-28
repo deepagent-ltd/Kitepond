@@ -153,6 +153,9 @@ class GlmResidentPrefillWorker(Worker):
         self._resident_prefill_role = role
         self._resident_pages_bound = False
         self._resident_runner_bridge = None
+        return self._make_resident_model_runner()
+
+    def _make_resident_model_runner(self):
         return super()._make_model_runner()
 
     def initialize_from_config(self, kv_cache_config: KVCacheConfig) -> None:

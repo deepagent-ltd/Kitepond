@@ -153,6 +153,55 @@ class EarlyMixedPrefillAdmission:
                 self._scheduler, request_id, state.source.lease, state.offer.attempt,
             )
 
+    def producer_route(self, request):
+        from secrets import token_hex
+
+        from .glm_k0_routes import GlmK0Route
+        from .ready_transport import ReadyTicket
+
+        state = self._find(request)
+        if state is None or state.deadline <= monotonic_ns():
+            raise ValueError("Resident K0 P requires its fresh signed reservation")
+        params = request.kv_transfer_params
+        params["do_remote_decode"] = True
+        try:
+            return GlmK0Route.from_native_request(
+                request, state.offer.grant, ReadyTicket(state.offer.attempt, token_hex(16)),
+                imported_tokens=state.source.lease.requested_common_tokens,
+            )
+        except BaseException:
+            del params["do_remote_decode"]
+            raise
+
+    def original_producer_prompt(self, request, route):
+        state = self._find(request)
+        if (
+            state is None
+            or state.offer.attempt != route.ticket.attempt
+            or state.deadline <= monotonic_ns()
+        ):
+            raise ValueError("Resident K0 P producer lost its signed prompt")
+        route.verify_truncation(request)
+        return state.offer.prompt
+
+    def producer_ready(self, request, attempt, boundary, owner):
+        state = self._find(request)
+        if state is None or state.deadline <= monotonic_ns():
+            return None
+        if (
+            not state.arm_started or state.reservation is None
+            or state.offer.attempt != attempt
+            or type(boundary) is not int or boundary != state.offer.imported_tokens
+            or type(owner) is not int or owner != state.reservation.owner
+        ):
+            raise ValueError("Resident P READY lacks its exact producer boundary")
+        from dataclasses import asdict
+
+        return {
+            "attempt": asdict(attempt), "owner": owner, "valid_tokens": boundary,
+            "mac": self._control.resident_ready_mac(state.offer, owner, boundary),
+        }
+
     def reservation(self, request_id):
         self._require_owner()
         state = self._requests.get(request_id)

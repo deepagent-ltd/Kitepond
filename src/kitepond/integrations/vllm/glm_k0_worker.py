@@ -29,6 +29,7 @@ class GlmK0MTP(MTPSpeculator):
     def __init__(self, config, device, runtime: GlmK0PrefillRuntime):
         super().__init__(config, device)
         self._kitepond_k0 = runtime
+        self._serving_dp_dummy = False
 
     def propose(
         self,
@@ -51,6 +52,10 @@ class GlmK0MTP(MTPSpeculator):
         is_profile=False,
         num_speculative_tokens=None,
     ):
+        if getattr(self, "_serving_dp_dummy", False):
+            if not dummy_run or is_profile:
+                raise RuntimeError("Expected a native serving DP dummy on resident K0 P")
+            num_speculative_tokens = 0
         active = not (dummy_run or is_profile) and has_kv_transfer_group()
         if active:
             if num_speculative_tokens != 0 or mm_inputs is not None:
