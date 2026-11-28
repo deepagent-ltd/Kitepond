@@ -116,7 +116,7 @@ class MixedPrefillSchedulerCompletions:
         groups = scheduler.kv_cache_manager.get_block_ids(req.request_id)
         if any(tuple(groups[group.group_id]) != group.block_ids for group in saved.plan.reservation.groups):
             raise ValueError("Mixed P unopened request changed its reserved pages")
-        scheduler.finish_requests(req.request_id, RequestStatus.FINISHED_ABORTED)
+        Scheduler.finish_requests(scheduler, req.request_id, RequestStatus.FINISHED_ABORTED)
         scheduler._update_from_kv_xfer_finished(
             KVConnectorOutput(finished_recving={req.request_id})
         )
