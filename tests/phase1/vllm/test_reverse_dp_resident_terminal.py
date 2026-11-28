@@ -131,7 +131,8 @@ def test_reverse_uses_native_four_lane_bind_and_discovery(monkeypatch):
         replace(boot_scope, prefill_dp_owner=0)
 
 
-def _scheduler(tmp_path, *, local_rank=2, use_hisparse_group=False):
+def _scheduler(tmp_path, *, local_rank=2, use_hisparse_group=False,
+               scheduler_type=StockTerminalCheckpointScheduler):
     (tmp_path / "config.json").write_text(json.dumps({
         "model_type": "mixtral",
         "architectures": ["MixtralForCausalLM"],
@@ -176,7 +177,7 @@ def _scheduler(tmp_path, *, local_rank=2, use_hisparse_group=False):
     cache = KVCacheConfig(num_blocks=32, kv_cache_tensors=[], kv_cache_groups=groups)
     config.cache_config.num_gpu_blocks = cache.num_blocks
     register_all_kvcache_specs(config)
-    return StockTerminalCheckpointScheduler(
+    return scheduler_type(
         vllm_config=config, kv_cache_config=cache,
         structured_output_manager=StructuredOutputManager(config), log_stats=False,
         block_size=16,
