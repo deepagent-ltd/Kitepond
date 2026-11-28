@@ -98,10 +98,12 @@ class MixedPrefillSchedulerCompletions:
     ) -> tuple[KVConnectorOutput | None, tuple[MixedPrefillCompletion, ...]]:
         """Consume receipts, returning only native output safe to dispatch to vLLM."""
         self._require_owner()
-        if output is None or not self._submissions:
+        if output is None:
             return output, ()
         protected = set(self._submissions)
         carrier = output.kv_connector_worker_meta
+        if not protected and type(carrier) is not MixedPrefillWorkerProofs:
+            return output, ()
         accepted = []
         if type(carrier) is MixedPrefillWorkerProofs:
             for proof in carrier.proofs:
@@ -115,6 +117,7 @@ class MixedPrefillSchedulerCompletions:
             carrier = None
         return replace(
             output,
+            finished_sending=(set(output.finished_sending or ()) - protected) or None,
             finished_recving=(set(output.finished_recving or ()) - protected) or None,
             failed_recving=output.failed_recving - protected,
             kv_connector_worker_meta=carrier,

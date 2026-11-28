@@ -12,6 +12,7 @@ from vllm.v1.core.sched.output import SchedulerOutput
 from vllm.v1.outputs import KVConnectorOutput
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector, KVConnector
 
+from .glm_mixed_prefill_entry import MixedPrefillRole
 from .glm_mixed_prefill_receive import _BoundPrefillRestore
 from .glm_mixed_prefill_transport import MixedPrefillCompletion, NativeMixedPrefillTransport
 
@@ -53,7 +54,10 @@ class MixedPrefillRunnerBridge(KVConnector):
             or native._pending_load_kwargs is not None
         ):
             raise ValueError("Mixed P requires the idle native vLLM 0.34 runner connector")
-        if native.kv_connector.connector_worker is not transport._native:
+        if (
+            native.kv_connector.connector_worker is not transport._native
+            or MixedPrefillRole.from_config(native.vllm_config) != transport._lifetime.role
+        ):
             raise ValueError("Mixed P bridge changed the registered native worker")
         self.kv_connector = native.kv_connector
         self._active, self._transport = native, transport
@@ -132,6 +136,7 @@ class MixedPrefillRunnerBridge(KVConnector):
             raise ValueError("Mixed P cannot replace other worker metadata")
         result = replace(
             native,
+            finished_sending=(set(native.finished_sending or ()) - (protected - set(resumed))) or None,
             finished_recving=(set(native.finished_recving or ()) - protected) or None,
             failed_recving=native.failed_recving - protected,
             kv_connector_worker_meta=(
@@ -140,7 +145,7 @@ class MixedPrefillRunnerBridge(KVConnector):
         )
         for request_id in resumed:
             del self._armed[request_id]
-        return None if result.is_empty() else result
+        return None if output is None and result.is_empty() else result
 
     def acknowledge(self, proof: MixedPrefillCompletion) -> bool:
         """Accept the exact scheduler receipt before any resumed P model read."""
