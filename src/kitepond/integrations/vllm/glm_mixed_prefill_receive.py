@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass
+from time import monotonic_ns
 
 import torch
 
@@ -25,6 +26,7 @@ class _BoundPrefillRestore:
     plan: TerminalStatePlan
     permit: TerminalReadPermit
     device: torch.device
+    deadline_monotonic_ns: int
     _restore: DpPrefillRestore
 
     def begin(
@@ -46,6 +48,8 @@ class _BoundPrefillRestore:
             != (reservation.engine_id, reservation.boot_id, reservation.owner)
         ):
             raise ValueError("Mixed P requires its live owner CUDA copy and zero fence")
+        if monotonic_ns() >= self.deadline_monotonic_ns:
+            raise ValueError("Mixed P source lease expired before the native copy began")
         copy_stream.wait_event(native_zero_done)
         lifetime.claim_metadata(reservation, self.permit)
         return _PrefillCopy(
@@ -133,4 +137,4 @@ def bind_native_mixed_prefill_restore(
         for rank, signed in enumerate(manifest.ranks)
     ):
         raise ValueError("Mixed P signed rank recipe differs from the actual resident views")
-    return _BoundPrefillRestore(plan, permit, runner.device, restore)
+    return _BoundPrefillRestore(plan, permit, runner.device, source.deadline_monotonic_ns, restore)
