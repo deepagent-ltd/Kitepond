@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 import torch
+from kitepond.integrations.vllm.borrowed_host import BorrowedHostMetadata
 from kitepond.integrations.vllm.compat import inspect_engine
 from kitepond.integrations.vllm.connector import KitepondConnector, RegistrationMetadata
 from kitepond.integrations.vllm.hisparse_binding import (
@@ -444,12 +445,18 @@ class StockRegistrationTest(unittest.TestCase):
         a = get_hisparse_coordinator(manager_a)
         self.assertIs(owner.pool, a.get_host_block_pool())
         self.assertNotEqual(owner.pool, manager_a.block_pool)
-        with self.assertRaisesRegex(RuntimeError, "host pool provider"):
-            bind_prefill_host(manager_b, engine_id="D", boot_id="test-epoch")
+        borrowed = bind_prefill_host(manager_b, engine_id="D", boot_id="test-epoch")
         b = get_hisparse_coordinator(manager_b)
         self.assertIs(type(a.host_manager), HiSparseSourceManager)
         self.assertIs(type(b.host_manager), HiSparseSourceManager)
-        self.assertIsNot(a.host_manager.block_pool, b.host_manager.block_pool)
+        self.assertIsInstance(borrowed, BorrowedHostMetadata)
+        self.assertIs(b.host_manager.block_pool, borrowed)
+        self.assertIsNot(a.host_manager.block_pool, borrowed)
+        self.assertEqual(borrowed.get_num_free_blocks(), 0)
+        with self.assertRaisesRegex(RuntimeError, "only install D-owned"):
+            borrowed.get_new_blocks(1)
+        with self.assertRaisesRegex(ValueError, "already bound"):
+            bind_prefill_host(manager_a, engine_id="D", boot_id="test-epoch")
         self.assertEqual(a.host_manager.block_pool.get_num_free_blocks(), 15)
         self.assertFalse(hasattr(a.host_manager, "bind_borrowed_authority"))
         with self.assertRaisesRegex(AssertionError, "Conflicting manager registration"):
@@ -463,6 +470,9 @@ class StockRegistrationTest(unittest.TestCase):
         self.addCleanup(drop_hisparse_host_pool, config_b)
         self.assertIs(get_hisparse_host_pool(config_a, cache), pool_a)
         self.assertIsNot(pool_a, pool_b)
+        drop_hisparse_host_pool(config_a)
+        self.assertIs(get_hisparse_host_pool(config_b, cache), pool_b)
+        self.assertIsNot(get_hisparse_host_pool(config_a, cache), pool_a)
         self.assertIsNone(pool_a.backing)
         self.assertFalse(hasattr(pool_a, "bind_authority_region"))
 
