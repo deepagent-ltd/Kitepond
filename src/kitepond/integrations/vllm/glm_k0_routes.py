@@ -62,7 +62,8 @@ class GlmK0Route:
             request.request_id != grant.request_id
             or request.max_tokens != 1
             or request.num_computed_tokens
-            or request.get_skip_reading_prefix_cache()
+            or request.sampling_params is None
+            or request.skip_reading_external_kv
             or not tokens
             or not 2 <= len(tokens) == request.num_prompt_tokens <= 1048576
             or type(imported_tokens) is not int
@@ -80,7 +81,7 @@ class GlmK0Route:
             ticket,
             len(tokens),
             tokens[-1],
-            _prompt_digest(tokens),
+            _prompt_digest(list(tokens)),
             imported_tokens,
         )
 
@@ -125,6 +126,7 @@ class GlmK0Metadata(MooncakeConnectorMetadata):
         self.reqs_to_recv = native.reqs_to_recv
         self.reqs_to_send = native.reqs_to_send
         self.reqs_not_processed = native.reqs_not_processed
+        self.lease_heartbeats = native.lease_heartbeats
         self.chunks: tuple[GlmK0Chunk, ...] = chunks
         self.retired: frozenset[str] = retired
 
