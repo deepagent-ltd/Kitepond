@@ -312,6 +312,17 @@ class GlmWarmDecodeMixin:
         ):
             return parent
 
+        from .glm_prefill_bootstrap import PRIVATE_MIXED_DECODE, _Profile
+
+        mixed = None
+        profile = None
+        if PRIVATE_MIXED_DECODE in additional:
+            profile = _Profile.from_config(self.vllm_config)
+            if profile.prefill_dp_owner is not None:
+                from .glm_private_mixed_warm import GlmPrivateMixedWarmDecodeControl
+
+                mixed = GlmPrivateMixedWarmDecodeControl
+
         def bind(rpc):
             if parent is not None:
                 parent[1](rpc)
@@ -322,14 +333,31 @@ class GlmWarmDecodeMixin:
                 raise ValueError(
                     "Native warm D requires its existing authenticated admission"
                 )
-            loop = GlmDecodeWarmReturns(self, rpc, self._require_warm_destination)
-            self.bind_terminal_transport_settlement(loop.settlements.verify)
-            self._warm_decode_returns = loop
-            self._warm_decode_control = GlmWarmControl(deployment.control)
+            if mixed is not None:
+                if (
+                    deployment.control.p_boot_id != profile.p_boot_id
+                    or deployment.control.d_identity != (profile.d_engine_id, profile.d_boot_id)
+                ):
+                    raise ValueError("Mixed D warm control changed its native startup boots")
+                adapter = mixed(
+                    self, rpc, deployment.control,
+                    p_engine_id=profile.prefill_worker_engine_id,
+                    p_dp_owner=profile.prefill_dp_owner,
+                )
+                adapter.bind_terminal_settlement()
+                self._warm_decode_mixed = adapter
+                self._warm_decode_returns = adapter.loop
+                self._warm_decode_control = adapter.messages
+            else:
+                loop = GlmDecodeWarmReturns(self, rpc, self._require_warm_destination)
+                self.bind_terminal_transport_settlement(loop.settlements.verify)
+                self._warm_decode_returns = loop
+                self._warm_decode_control = GlmWarmControl(deployment.control)
             self._warm_decode_intents = {}
             self._cold_decode_owner.bind_control(NAMESPACE, self._warm_d_handler)
 
-        return ((*(() if parent is None else parent[0]), *_D_CONTROL), bind)
+        extra = () if mixed is None else mixed.worker_methods
+        return ((*(() if parent is None else parent[0]), *_D_CONTROL, *extra), bind)
 
     def _warm_d_handler(self, operation, payload):
         loop = self.native_glm_warm_returns
@@ -379,6 +407,14 @@ class GlmWarmDecodeMixin:
                 loop.arm(identity)
             self._warm_decode_intents[identity.request_id] = identity
             return {"armed": True}
+        mixed = getattr(self, "_warm_decode_mixed", None)
+        source_cancel = operation == "warm_cancel" and payload.keys() == {"source"}
+        if mixed is not None and not source_cancel:
+            result = mixed.handle(operation, payload)
+            if operation == "warm_release" and result == {"released": True}:
+                transfer = messages.open("mixed_transfer", payload["transfer"], allow_expired=True)
+                self._warm_decode_intents.pop(transfer.lease.identity.request_id, None)
+            return result
         if operation == "warm_prepare" and payload.keys() == {"source", "destination"}:
             source = messages.open("source", payload["source"])
             destination = messages.open("destination", payload["destination"])
