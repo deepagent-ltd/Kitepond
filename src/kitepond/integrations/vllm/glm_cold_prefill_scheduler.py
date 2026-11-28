@@ -384,15 +384,23 @@ class GlmColdDecodeAdmissionMixin:
         )
         return None if proof is None else proof.rank_digests
 
+    def _expire_unstaged_resident_offer(self, request_id, offer) -> bool:
+        if (
+            request_id in self._cold_decode_staged
+            or not self._cold_decode_admission.expire_resident_offer(offer)
+        ):
+            return False
+        self._cold_decode_verified.discard(request_id)
+        del self._cold_decode_offered[request_id]
+        return True
+
     def _cold_decode_handler(self, operation, payload):
         if operation == SETTLEMENT_OPERATION and not payload:
             return observe_glm_owner_settlement(self, self._cold_decode_owner)
         admission = self._cold_decode_admission
         if operation == "status" and not payload:
             for request_id, offer in tuple(self._cold_decode_offered.items()):
-                if request_id not in self._cold_decode_staged and admission.expire_resident_offer(offer):
-                    self._cold_decode_verified.discard(request_id)
-                    del self._cold_decode_offered[request_id]
+                self._expire_unstaged_resident_offer(request_id, offer)
             return {
                 "stage": "decode",
                 "max_pending": self._cold_decode_config.max_pending,
@@ -421,6 +429,8 @@ class GlmColdDecodeAdmissionMixin:
                 or attempt.request_id in self._cold_decode_staged
             ):
                 raise ValueError("Resident READY has no current issued D reservation")
+            if self._expire_unstaged_resident_offer(attempt.request_id, offer):
+                raise ValueError("Resident READY offer expired before confirmation")
             admission.verify_resident_ready(
                 offer, payload["owner"], payload["valid_tokens"], payload["mac"],
             )
@@ -480,6 +490,8 @@ class GlmColdDecodeAdmissionMixin:
                 raise ValueError(
                     "Native D request does not match its authenticated prefill"
                 )
+            if self._expire_unstaged_resident_offer(request.request_id, offer):
+                raise ValueError("Resident P offer expired before native D admission")
             self._cold_decode_owner.stage_host_grant(
                 request,
                 offer.grant,

@@ -333,6 +333,8 @@ class GlmDpPrefillHandoff:
         return True
 
     def _settle(self, rank: int, committed: bool) -> None:
+        if type(rank) is not int or rank not in self._plans or type(committed) is not bool:
+            raise ValueError("Mixed GLM settlement has an unknown rank or disposition")
         if self._settled.setdefault(rank, committed) != committed:
             raise ValueError("Mixed GLM rank changed its settlement")
         if not self._released and self._settled.keys() == self._plans.keys():
