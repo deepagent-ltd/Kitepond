@@ -9,9 +9,16 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 from time import monotonic_ns
 
+import torch
+
 from kitepond.integrations.mooncake.window import manifest_digest
 from vllm.v1.worker.gpu_worker import Worker
 
+from .glm_resident_dp_kpool import (
+    NativeKpoolRows,
+    ResidentKpoolWitness,
+    ResidentTerminalMTP,
+)
 from .glm_terminal_manifest import _accepted_row
 from .glm_terminal_worker import GlmTerminalRunner, NativeTerminalRows
 from .terminal_checkpoint import (
@@ -95,6 +102,7 @@ class ResidentDpAcceptedFrame:
     imported: int
     rows: NativeTerminalRows
     visible: tuple[int, ...]
+    kpool_stamps: tuple[NativeKpoolRows, ...] | None = None
 
     def __post_init__(self):
         if (
@@ -117,6 +125,13 @@ class ResidentDpAcceptedFrame:
                 "Resident DP frame changed its accepted native prefix or selectors"
             )
         _accepted_row(self.lease, self.rows)
+        if self.kpool_stamps is not None and (
+            type(self.kpool_stamps) is not tuple
+            or len(self.kpool_stamps) != 12
+            or any(type(row) is not NativeKpoolRows for row in self.kpool_stamps)
+            or len({row.layer for row in self.kpool_stamps}) != 12
+        ):
+            raise ValueError("Resident DP frame omitted native KPool write witnesses")
 
 
 class GlmSelectedDpTerminalRunner(GlmTerminalRunner):
@@ -124,12 +139,40 @@ class GlmSelectedDpTerminalRunner(GlmTerminalRunner):
     _supports_terminal_topology = staticmethod(_selected)
     _armed_frame: tuple[TerminalTransferIdentity, int] | None = None
 
+    def _make_speculator(self):
+        return ResidentTerminalMTP(
+            self.vllm_config,
+            self.device,
+            self._observe_draft,
+            self._needs_resident_draft_mask,
+        )
+
+    def _needs_resident_draft_mask(self):
+        witness = getattr(self, "_resident_kpool", None)
+        return self._active_batch and witness is not None and witness.can_capture
+
+    def bind_resident_kpool(self):
+        if hasattr(self, "_resident_kpool") or not isinstance(
+            self.speculator, ResidentTerminalMTP
+        ):
+            raise RuntimeError(
+                "Resident terminal requires an unbound graph-stable draft mask"
+            )
+        if self.extensible_kv_cache is not None:
+            raise ValueError("Resident terminal needs fixed native KV tail addresses")
+        self._resident_kpool = ResidentKpoolWitness(
+            self, self.speculator.kpool_valid_query_rows
+        )
+
     def arm_resident_frame(self, identity, imported):
         _check_identity(self.vllm_config, identity, imported, monotonic_ns())
         if self._armed_frame is not None:
             raise BufferError(
                 "Resident DP terminal worker already has an armed request"
             )
+        witness = getattr(self, "_resident_kpool", None)
+        if witness is not None:
+            witness.begin(identity)
         self._armed_frame = (identity, imported)
         return True
 
@@ -137,8 +180,27 @@ class GlmSelectedDpTerminalRunner(GlmTerminalRunner):
         if self._armed_frame is None or self._armed_frame[0] != identity:
             return False
         self._armed_frame = None
+        witness = getattr(self, "_resident_kpool", None)
+        if witness is not None:
+            witness.drop(identity)
         self.drop_imported_frontier(identity.request_id)
         return True
+
+    def execute_model(
+        self,
+        scheduler_output,
+        intermediate_tensors=None,
+        dummy_run=False,
+        *args,
+        **kwargs,
+    ):
+        witness = getattr(self, "_resident_kpool", None)
+        if witness is not None and not dummy_run and self._armed_frame is not None:
+            with torch.cuda.stream(self.main_stream):
+                witness.before_step(scheduler_output)
+        return super().execute_model(
+            scheduler_output, intermediate_tensors, dummy_run, *args, **kwargs
+        )
 
     def sample_tokens(self, grammar_output):
         step = self.execute_model_state
@@ -161,7 +223,12 @@ class GlmSelectedDpTerminalRunner(GlmTerminalRunner):
                 self.start_imported_frontier(
                     key, imported, int(batch.idx_mapping_np[idx])
                 )
-        return super().sample_tokens(grammar_output)
+        try:
+            return super().sample_tokens(grammar_output)
+        finally:
+            if self.speculator._kpool_rows_scoped:
+                with torch.cuda.stream(self.main_stream):
+                    self.speculator.reset_kpool_rows()
 
     def take_resident_frame(self, lease, imported):
         if self._armed_frame != (lease.identity, imported):
@@ -171,7 +238,11 @@ class GlmSelectedDpTerminalRunner(GlmTerminalRunner):
             rows, visible = self.read_terminal_observation(
                 lease.identity.request_id, lease, imported
             )
-            return ResidentDpAcceptedFrame(lease, imported, rows, tuple(visible))
+            witness = getattr(self, "_resident_kpool", None)
+            stamps = None if witness is None else witness.record_accepted(lease)
+            return ResidentDpAcceptedFrame(
+                lease, imported, rows, tuple(visible), stamps
+            )
         finally:
             self.drop_resident_frame(lease.identity)
 
@@ -183,6 +254,11 @@ class GlmSelectedDpTerminalWorker(Worker):
         if _selected(self.vllm_config):
             return GlmSelectedDpTerminalRunner(self.vllm_config, self.device)
         return super()._make_model_runner()
+
+    def initialize_from_config(self, kv_cache_config):
+        super().initialize_from_config(kv_cache_config)
+        if isinstance(self.model_runner, GlmSelectedDpTerminalRunner):
+            self.model_runner.bind_resident_kpool()
 
     def _resident_runner(self):
         if not isinstance(self.model_runner, GlmSelectedDpTerminalRunner):
