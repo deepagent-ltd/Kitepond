@@ -35,7 +35,11 @@ from vllm.v1.request import RequestStatus
 
 from .borrowed_host import BorrowedHostMetadata
 from .checkpoint import CheckpointReadReceipt
-from .glm_mixed_return_state import MixedPrefillReservation
+from .glm_mixed_return_state import (
+    DecodeTerminalRankUnopened,
+    MixedPrefillNeverOpened,
+    MixedPrefillReservation,
+)
 from .glm_live_receive import _NativeGlmSink
 from .glm_terminal_manifest import GlmTerminalManifest
 from .hisparse_attachment import HiSparseConnector

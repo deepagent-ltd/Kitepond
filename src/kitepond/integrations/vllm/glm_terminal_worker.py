@@ -438,6 +438,12 @@ class GlmTerminalWorker(Worker):
         owner = current_decode_terminal_sources()
         return owner.call(owner.result(transfer.attempt(owner.scope.rank)))
 
+    def kitepond_withdraw_unopened_terminal_return(self, transfer, proof):
+        from .glm_return_bootstrap import current_decode_terminal_sources
+
+        sources = current_decode_terminal_sources()
+        return sources.call(sources.withdraw_unopened(transfer, proof))
+
     def kitepond_retire_terminal_return(self, transfer) -> None:
         """Remove the route after the owner has consumed its fenced receipt."""
         from .glm_return_bootstrap import current_decode_terminal_sources

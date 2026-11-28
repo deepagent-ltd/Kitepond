@@ -10,7 +10,9 @@ from dataclasses import asdict, dataclass, field
 from threading import get_ident
 from typing import TYPE_CHECKING
 
-from .glm_mixed_return_state import MixedPrefillReservation
+from .glm_mixed_return_state import (
+    DecodeTerminalRankUnopened, MixedPrefillNeverOpened, MixedPrefillReservation,
+)
 from .glm_return_bootstrap import DecodeTerminalRankResult
 from .glm_terminal_manifest import GlmTerminalManifest, SignedTerminalRank
 from .glm_terminal_return import (
@@ -211,6 +213,38 @@ class GlmDecodeWarmReturns:
             ),
             route.complete,
         )
+
+    def withdraw_unopened(
+        self, transfer: GlmTerminalReturn, proof: MixedPrefillNeverOpened,
+    ) -> GlmReturnStatus:
+        """Close the source quorum through the actual four D workers."""
+        self._require_owner()
+        route = self._returns.get(transfer.lease.identity.request_id)
+        destination = transfer.destination
+        if (
+            route is None or route.transfer != transfer or not route.registered
+            or type(destination) is not MixedPrefillReservation
+            or type(proof) is not MixedPrefillNeverOpened
+            or proof != MixedPrefillNeverOpened(
+                destination.request_id, destination.sha256, transfer.permit.sha256,
+            )
+            or any(status != "abort_settled" for status in route.statuses.values())
+        ):
+            raise ValueError("Native warm D cannot withdraw an unproven writer")
+        if not route.complete:
+            results = self._rpc("kitepond_withdraw_unopened_terminal_return", route.transfer, proof)
+            if (
+                len(results) != 4
+                or any(type(item) is not DecodeTerminalRankUnopened for item in results)
+                or {item.attempt.rank for item in results} != _RANKS
+                or any(item.receiver != proof or item.attempt != transfer.attempt(item.attempt.rank) for item in results)
+            ):
+                raise ValueError("Native warm D unopened quorum changed a source rank")
+            for item in results:
+                if item.attempt.rank not in route.statuses:
+                    route.complete = self.settlements.accept_native_unopened_result(route.transfer, item)
+                    route.statuses[item.attempt.rank] = "abort_settled"
+        return GlmReturnStatus(tuple(sorted(route.statuses)), tuple(sorted(route.statuses)), route.complete)
 
     def _expire_source(self, request_id: str, lease: TerminalPinLease) -> None:
         if self._owner.expire(lease):
