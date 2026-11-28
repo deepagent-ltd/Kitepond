@@ -189,7 +189,6 @@ def active_manifest(capture):
     step = scheduler.schedule()
     output = ModelRunnerOutput(
         req_ids=[request.request_id],
-        req_id_to_index={request.request_id: 0},
         sampled_token_ids=[[tokens[-1]]],
     )
     scheduler.update_from_output(step, output)

@@ -292,7 +292,6 @@ def test_verified_rank_views_bind_in_place_and_roundtrip_through_fsl2(
             step,
             ModelRunnerOutput(
                 req_ids=[request.request_id],
-                req_id_to_index={request.request_id: 0},
                 sampled_token_ids=[[tokens[-1]]],
             ),
         )
