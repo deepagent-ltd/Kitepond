@@ -4,10 +4,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from ipaddress import IPv4Address
-import json
 from time import monotonic_ns
 
 from kitepond.core.readiness import _digest
@@ -17,7 +17,10 @@ from kitepond.integrations.mooncake.live_receive import (
     RankWindowAttempt,
     mooncake_receive_pool,
 )
-from kitepond.integrations.mooncake.named_control import GlmWindowControlHandler, GlmWindowControlScope
+from kitepond.integrations.mooncake.named_control import (
+    GlmWindowControlHandler,
+    GlmWindowControlScope,
+)
 from kitepond.integrations.mooncake.window import RegisteredWindowPool, manifest_digest
 from kitepond.models.glm5next.dp_prefill_source import DpPrefillSource
 from kitepond.models.glm5next.live_windows import GlmRankWindowPlan
@@ -26,7 +29,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
 )
 
 from .checkpoint import CheckpointReadReceipt
-from .terminal_checkpoint import StockTerminalCheckpointScheduler, TerminalPinLease, TerminalReadPermit
+from .terminal_checkpoint import (
+    StockTerminalCheckpointScheduler,
+    TerminalPinLease,
+    TerminalReadPermit,
+)
 
 _RANKS = tuple(range(4))
 
@@ -50,10 +57,12 @@ class ResidentDpTerminalMaterial:
     lease: TerminalPinLease
     plans: tuple[GlmRankWindowPlan, ...]
     checkpoint_json: bytes = field(repr=False)
+    wait_ready: Callable[[], None] | None = field(default=None, repr=False, compare=False)
 
     def __post_init__(self):
         if (type(self.lease) is not TerminalPinLease or type(self.plans) is not tuple
             or len(self.plans) != 4 or type(self.checkpoint_json) is not bytes
+            or (self.wait_ready is not None and not callable(self.wait_ready))
             or any(type(plan) is not GlmRankWindowPlan
                    or not isinstance(plan.final, DpPrefillSource) for plan in self.plans)):
             raise ValueError("Resident terminal requires four accepted native plans")
@@ -107,6 +116,15 @@ class ResidentDpTerminalRetirement:
     dispositions: tuple[FencedRankWindows, ...]
 
 
+@dataclass(frozen=True)
+class ResidentDpUnopenedRead:
+    read: ResidentDpTerminalRead
+    lease_sha256: str
+    source_engine: str
+    source_boot: str
+    dp_owner: int
+
+
 @dataclass
 class _Read:
     material: ResidentDpTerminalMaterial
@@ -137,7 +155,7 @@ class ResidentDpTerminalWriters:
 
     def __init__(self, worker, routes, *, prefill_host: str):
         routes = tuple(routes)
-        if (not isinstance(worker, MooncakeConnectorWorker) or worker.is_kv_consumer
+        if (not isinstance(worker, MooncakeConnectorWorker) or not worker.is_kv_producer
             or getattr(worker, "sender_loop", None) is None or worker.side_channel_port
             or len(routes) != 4
             or any(type(route) is not GlmWindowControlScope for route in routes)
@@ -152,6 +170,7 @@ class ResidentDpTerminalWriters:
         self.worker, self.routes = worker, routes
         self._active: _Read | None = None
         self._retired: ResidentDpTerminalRetirement | None = None
+        self._withdrawn: dict[str, tuple[int, ResidentDpUnopenedRead]] = {}
         self._handlers = tuple(_Handler(self, route) for route in routes)
 
     def _loop(self):
@@ -168,11 +187,16 @@ class ResidentDpTerminalWriters:
         identity = lease.identity
         if ((identity.source_engine_id, identity.source_boot_id) !=
                 (self.worker.engine_id, self.routes[0].decode_boot_id)
+            or lease.sha256 in self._withdrawn
             or permit.lease_sha256 != lease.sha256 or permit.manifest_sha256 != material.verify_checkpoint_document()
             or material.plans[0].final.layout.producer_owner != self.worker.dp_rank
             or (self._retired is not None and self._retired.read.permit.sha256 == permit.sha256)
             or monotonic_ns() >= identity.deadline_monotonic_ns):
             raise ValueError("Resident DP material is stale or belongs to another native owner")
+        if material.wait_ready is not None:
+            material.wait_ready()
+        if monotonic_ns() >= identity.deadline_monotonic_ns:
+            raise ValueError("Resident DP source expired before its producer event")
         attempts = tuple(RankWindowAttempt(
             identity.request_id, identity.transfer_id, identity.epoch, rank, identity.source_boot_id,
             permit.sha256, digest, manifest_digest(plan.manifest())
@@ -181,6 +205,32 @@ class ResidentDpTerminalWriters:
             scope.check_attempt(attempt)
         self._active = _Read(material, read, attempts, mooncake_receive_pool(self.worker.engine, 2))
         return attempts
+
+    async def withdraw_unopened(self, lease, read) -> ResidentDpUnopenedRead:
+        """Close one authorized permit before any native rank could fetch."""
+        self._loop()
+        if type(lease) is not TerminalPinLease or type(read) is not ResidentDpTerminalRead:
+            raise TypeError("Expected exact original native lease and read")
+        if (
+            self._active is not None
+            or (self._retired is not None and self._retired.read.permit == read.permit)
+            or read.permit.lease_sha256 != lease.sha256
+            or (lease.identity.source_engine_id, lease.identity.source_boot_id)
+            != (self.worker.engine_id, self.routes[0].decode_boot_id)
+        ):
+            raise ValueError("Resident DP cannot withdraw a published or foreign source")
+        prior = self._withdrawn.get(lease.sha256)
+        now = monotonic_ns()
+        self._withdrawn = {key: value for key, value in self._withdrawn.items()
+                           if value[0] > now or key == lease.sha256}
+        result = ResidentDpUnopenedRead(
+            read, lease.sha256, self.worker.engine_id, self.routes[0].decode_boot_id,
+            self.worker.dp_rank,
+        )
+        if prior is not None and prior[1] != result:
+            raise ValueError("Resident DP withdrawal changed the original permit")
+        self._withdrawn[lease.sha256] = (lease.identity.deadline_monotonic_ns, result)
+        return result
 
     def require_active(self, attempt):
         self._loop()
@@ -258,15 +308,34 @@ class ResidentDpTerminalOwner:
         verify_checkpoint: Callable, clock: Callable[[], int] = monotonic_ns,
     ):
         if not isinstance(scheduler, StockTerminalCheckpointScheduler) or not callable(verify_checkpoint):
-            raise ValueError("Expected actual resident GLM terminal scheduler and verifier")
+            raise TypeError("Expected actual resident GLM terminal scheduler and verifier")
         self._receipts: dict[tuple[str, int], CheckpointReadReceipt] = {}
         self.owner = scheduler.bind_terminal_checkpoints(
             source_boot_id=source_boot_id, resident_dp_owner=dp_owner,
             verify_checkpoint=verify_checkpoint, verify_settlement=self._verify, clock=clock)
 
+        self._route = (scheduler.vllm_config.kv_transfer_config.engine_id, source_boot_id, dp_owner)
+
     def _verify(self, permit, receipt):
         if self._receipts.get((permit.sha256, receipt.local_rank)) != receipt:
             raise ValueError("Resident DP allocator lacks its exact writer disposition")
+
+    def settle_unopened(self, lease, *, read, worker_proof):
+        """Release only after the elected worker seals its never-opened permit."""
+        hold = self.owner._require_live(lease)
+        if (
+            type(read) is not ResidentDpTerminalRead
+            or type(worker_proof) is not ResidentDpUnopenedRead
+            or hold.permit is not read.permit
+            or hold.settlements
+            or worker_proof.read != read
+            or worker_proof.lease_sha256 != lease.sha256
+            or (worker_proof.source_engine, worker_proof.source_boot, worker_proof.dp_owner)
+            != self._route
+        ):
+            raise ValueError("Resident DP cannot release without the original unopened worker proof")
+        self.owner._release(hold)
+        return True
 
     def settle(self, lease, *, read, attempts, worker_retirement):
         self.owner._require_owner()
