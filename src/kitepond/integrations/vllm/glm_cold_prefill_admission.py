@@ -198,6 +198,26 @@ class ColdPrefillControl:
             )
         return collector.arm(offer.attempt, regions, offer.imported_tokens)
 
+    def resident_ready_mac(
+        self, offer: ColdPrefillOffer, owner: int, tokens: int
+    ) -> str:
+        self._require_scope(offer)
+        if (
+            type(owner) is not int
+            or not 0 <= owner < 4
+            or type(tokens) is not int
+            or tokens != offer.imported_tokens
+        ):
+            raise ValueError("Resident P READY changed its admitted owner or boundary")
+        return self._mac(
+            "ready",
+            {
+                "offer": asdict(offer),
+                "resident_source": owner,
+                "valid_tokens": tokens,
+            },
+        )
+
     def ready_mac(
         self, offer: ColdPrefillOffer, receipts: tuple[ReadyReceipt, ...]
     ) -> str:
@@ -236,6 +256,7 @@ class ColdPrefillAdmission:
         context_limit: int,
         max_pending: int,
         arm_timeout_seconds: float,
+        resident_prefill_owner: int | None = None,
         clock: Callable[[], int] = monotonic_ns,
     ) -> None:
         if (
@@ -247,6 +268,10 @@ class ColdPrefillAdmission:
             or type(arm_timeout_seconds) not in (int, float)
             or not math.isfinite(arm_timeout_seconds)
             or not 0 < arm_timeout_seconds <= 60
+            or (
+                resident_prefill_owner is not None
+                and (type(resident_prefill_owner) is not int or not 0 <= resident_prefill_owner < 4)
+            )
             or not callable(clock)
         ):
             raise ValueError(
@@ -256,6 +281,7 @@ class ColdPrefillAdmission:
         self._control = control
         self._limit = context_limit
         self._pending = max_pending
+        self._resident_prefill_owner = resident_prefill_owner
         self._arm_ns = int(arm_timeout_seconds * 1_000_000_000)
         if self._arm_ns < 1:
             raise ValueError("Cold prefill needs a positive arm deadline")
@@ -296,7 +322,8 @@ class ColdPrefillAdmission:
             result = ColdPrefillOffer(
                 prompt, grant, self._control.p_boot_id, self._clock() + self._arm_ns
             )
-            self._authority.dispatch(grant)
+            if self._resident_prefill_owner is None:
+                self._authority.dispatch(grant)
         except Exception:
             self._authority.cancel(grant)
             raise
@@ -308,7 +335,8 @@ class ColdPrefillAdmission:
     ) -> NativeHostGrant:
         self._require_offer(offer)
         if (
-            offer.prompt.request_id in self._aborts
+            self._resident_prefill_owner is not None
+            or offer.prompt.request_id in self._aborts
             or not _digest(mac)
             or not compare_digest(self._control.ready_mac(offer, receipts), mac)
         ):
@@ -319,6 +347,37 @@ class ColdPrefillAdmission:
                 HostRankSettlement(offer.grant.sha256, receipt.rank, "ready", 0, 0),
             )
         return offer.grant
+
+    def verify_resident_ready(
+        self, offer: ColdPrefillOffer, owner: int, tokens: int, mac: str
+    ) -> None:
+        self._require_offer(offer)
+        if (
+            self._resident_prefill_owner is None
+            or type(owner) is not int
+            or owner != self._resident_prefill_owner
+            or self._clock() >= offer.arm_deadline_ns
+            or offer.prompt.request_id in self._aborts
+            or not _digest(mac)
+            or not compare_digest(
+                self._control.resident_ready_mac(offer, owner, tokens), mac
+            )
+        ):
+            raise ValueError("Resident P READY is not authenticated for this DP owner")
+
+    def expire_resident_offer(self, offer: ColdPrefillOffer) -> bool:
+        self._require_offer(offer)
+        if (
+            self._resident_prefill_owner is None
+            or self._clock() < offer.arm_deadline_ns
+        ):
+            return False
+        if not self._authority.cancel(offer.grant):
+            raise RuntimeError("Resident P dispatch unexpectedly borrowed D host pages")
+        request_id = offer.prompt.request_id
+        del self._offers[request_id]
+        self._aborts.pop(request_id, None)
+        return True
 
     def _require_offer(self, offer: ColdPrefillOffer) -> None:
         self._authority._require_owner()

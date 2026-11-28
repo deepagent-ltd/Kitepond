@@ -81,6 +81,7 @@ class _StagedGrant:
     decoded: bool = False
     binding: DecodeImportBinding | None = None
     detached_cold: bool = False
+    unpublished_prefill: bool = False
     mla_rank_digests: tuple[str, ...] | None = None
 
 
@@ -207,6 +208,7 @@ class HiSparseConnector(NativeHiSparseConnector):
         *,
         imported_tokens: int = 0,
         detached_cold: bool = False,
+        unpublished_prefill: bool = False,
         mla_rank_digests: tuple[str, ...] | None = None,
     ) -> None:
         """Queue one trusted lease against the exact native Request object."""
@@ -222,6 +224,16 @@ class HiSparseConnector(NativeHiSparseConnector):
             or (grant.engine_id, grant.boot_id) != (self._engine_id, self._boot_id)
             or type(imported_tokens) is not int
             or type(detached_cold) is not bool
+            or type(unpublished_prefill) is not bool
+            or (
+                unpublished_prefill and (
+                    self.stage != "decode"
+                    or detached_cold
+                    or grant.prefix_tokens
+                    or not imported_tokens
+                    or mla_rank_digests is not None
+                )
+            )
             or (detached_cold and (self.stage != "decode" or grant.prefix_tokens))
             or (
                 mla_rank_digests is not None
@@ -238,7 +250,7 @@ class HiSparseConnector(NativeHiSparseConnector):
         if self.stage == "prefill":
             if imported_tokens or grant.prefix_tokens or request.max_tokens != 1:
                 raise ValueError("Prefill attachment probe requires a cold grant")
-        elif request.skip_reading_prefix_cache or not (
+        elif request.skip_reading_external_kv or not (
             0 < imported_tokens < request.num_prompt_tokens
             and imported_tokens <= grant.reservation_tokens
         ):
@@ -248,6 +260,7 @@ class HiSparseConnector(NativeHiSparseConnector):
             grant,
             imported_tokens,
             detached_cold=detached_cold,
+            unpublished_prefill=unpublished_prefill,
             mla_rank_digests=mla_rank_digests,
         )
 
@@ -261,7 +274,7 @@ class HiSparseConnector(NativeHiSparseConnector):
             or self.prefill_return_boot is None
             or type(imported_tokens) is not int
             or not 0 < imported_tokens < request.num_prompt_tokens
-            or request.skip_reading_prefix_cache
+            or request.skip_reading_external_kv
             or grant.reservation_tokens < request.num_tokens
             or grant.readonly_pages
             or grant.copy_tail is not None
@@ -327,7 +340,10 @@ class HiSparseConnector(NativeHiSparseConnector):
             if self.stage == "prefill":
                 attach_prefill_grant(self._manager, self._borrowed, state.grant)
             else:
-                attach_decode_grant(self._manager, self.authority, state.grant)
+                attach_decode_grant(
+                    self._manager, self.authority, state.grant,
+                    unpublished=state.unpublished_prefill,
+                )
             state.attached = True
         return state.imported_tokens, bool(state.imported_tokens)
 

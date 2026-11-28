@@ -67,12 +67,17 @@ def attach_prefill_grant(manager, view: BorrowedHostMetadata, grant: NativeHostG
 
 
 def attach_decode_grant(
-    manager, authority: NativeHostAuthority, grant: NativeHostGrant
+    manager,
+    authority: NativeHostAuthority,
+    grant: NativeHostGrant,
+    *,
+    unpublished=False,
 ):
-    """Transfer settled grant refs to native D without publishing readiness."""
+    """Transfer grant refs to native D without publishing readiness."""
     attach = _native_attacher(manager, authority.pool)
 
     def attach_with_growth(request_id, blocks):
         attach(request_id, blocks, allow_growth=True)
 
-    authority.adopt(grant, attach=attach_with_growth)
+    adopt = authority.adopt_unpublished if unpublished else authority.adopt
+    adopt(grant, attach=attach_with_growth)
