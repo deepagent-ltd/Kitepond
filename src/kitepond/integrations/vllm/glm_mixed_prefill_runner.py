@@ -207,7 +207,7 @@ class MixedPrefillRunnerBridge(KVConnector):
         self._require_owner()
         slot = self._armed.get(proof.request_id)
         if slot is None:
-            return False
+            raise ValueError("Mixed P runner lost the fenced transfer before acknowledgment")
         if type(proof) is not MixedPrefillCompletion or slot.reported != proof:
             raise ValueError("Mixed P runner received a foreign scheduler acknowledgment")
         if slot.acknowledged:

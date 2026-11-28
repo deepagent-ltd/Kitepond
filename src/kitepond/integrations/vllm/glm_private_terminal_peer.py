@@ -83,13 +83,14 @@ class _PeerWire:
 
 
 class LocalTerminalPeerIssuer:
-    def __init__(self, startup, messages, p_engine_id, owner):
+    def __init__(self, startup, messages, p_engine_id, owner, *, require_destination=None):
         if type(startup) is not GlmTerminalStartup:
             raise ValueError("Private terminal peer issuer requires the native D startup")
         identity, reports, rows = startup.local_peer_enrollment()
         if rows != 528:
             raise ValueError("Private mixed terminal peer requires native compact528 MLA")
         self._startup = startup
+        self._require_destination = require_destination
         self._wire = _PeerWire(messages, identity, p_engine_id, owner)
         self._reports = {"rank_reports": [
             {"proof": report.signed_message(), "signature": report.signature} for report in reports
@@ -102,7 +103,10 @@ class LocalTerminalPeerIssuer:
             answer = self._reports
         elif (
             operation == TERM_PEER_LEASE
-            and query.keys() == {"request_id", "lease_sha256"}
+            and query.keys() in (
+                {"request_id", "lease_sha256"},
+                {"request_id", "lease_sha256", "destination_sha256"},
+            )
             and type(query["request_id"]) is str and query["request_id"]
             and _digest(query["lease_sha256"])
         ):
@@ -113,6 +117,12 @@ class LocalTerminalPeerIssuer:
                 "permit_sha256": permit.sha256,
                 "manifest_sha256": permit.manifest_sha256,
             }
+            if "destination_sha256" in query:
+                destination = query["destination_sha256"]
+                if not _digest(destination) or self._require_destination is None:
+                    raise ValueError("Private terminal peer requires the live destination authority")
+                self._require_destination(lease, permit, destination)
+                answer["destination_sha256"] = destination
         else:
             raise ValueError("Invalid private terminal peer operation")
         return self._wire.seal(operation, "response", challenge, answer)
@@ -194,7 +204,7 @@ class LocalTerminalPeerClient:
             representation_sha256=self._identity.representation_sha256, mla_row_bytes=528,
         )
 
-    def require_open_lease(self, lease, permit=None):
+    def require_open_lease(self, lease, permit=None, *, destination_sha256=None):
         identity = lease.identity
         if (
             (identity.source_engine_id, identity.source_boot_id)
@@ -202,11 +212,17 @@ class LocalTerminalPeerClient:
             or identity.deadline_monotonic_ns <= monotonic_ns()
         ):
             raise ValueError("Private terminal peer lease is stale or scoped to another boot")
-        report = self._call(TERM_PEER_LEASE, {
-            "request_id": identity.request_id, "lease_sha256": lease.sha256,
-        })
+        query = {"request_id": identity.request_id, "lease_sha256": lease.sha256}
+        expected = {"lease_sha256", "deadline_monotonic_ns", "permit_sha256", "manifest_sha256"}
+        if destination_sha256 is not None:
+            if permit is None or not _digest(destination_sha256):
+                raise ValueError("Private terminal peer requires the exact permit and destination")
+            query["destination_sha256"] = destination_sha256
+            expected.add("destination_sha256")
+        report = self._call(TERM_PEER_LEASE, query)
         if (
-            report.keys() != {"lease_sha256", "deadline_monotonic_ns", "permit_sha256", "manifest_sha256"}
+            report.keys() != expected
+            or report.get("destination_sha256") != destination_sha256
             or report["lease_sha256"] != lease.sha256
             or report["deadline_monotonic_ns"] != identity.deadline_monotonic_ns
             or identity.deadline_monotonic_ns <= monotonic_ns()
