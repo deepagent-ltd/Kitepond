@@ -10,9 +10,11 @@ from .borrowed_host import BorrowedHostMetadata
 from .host_authority import NativeHostAuthority, NativeHostGrant
 
 
-def bind_decode_host(manager, *, engine_id: str, boot_id: str) -> NativeHostAuthority:
+def bind_decode_host(
+    manager, *, engine_id: str, boot_id: str, import_step_tokens: int | None = None
+) -> NativeHostAuthority:
     """Use the exact native host pool already bound to this D manager."""
-    coordinator = get_hisparse_coordinator(manager)
+    coordinator = get_hisparse_coordinator(manager, import_step_tokens=import_step_tokens)
     pool = coordinator.get_host_block_pool()
     if pool is None or pool is manager.block_pool or coordinator.host_manager is None:
         raise ValueError("Decoder has no independent native HiSparse host pool")
@@ -24,7 +26,9 @@ def bind_decode_host(manager, *, engine_id: str, boot_id: str) -> NativeHostAuth
     )
 
 
-def bind_prefill_host(manager, *, engine_id: str, boot_id: str) -> BorrowedHostMetadata:
+def bind_prefill_host(
+    manager, *, engine_id: str, boot_id: str, import_step_tokens: int | None = None
+) -> BorrowedHostMetadata:
     """Select P's metadata pool before any native HiSparse admission."""
     if "host_pool_provider" not in signature(get_hisparse_coordinator).parameters:
         raise RuntimeError("vLLM has no scheduler HiSparse host pool provider")
@@ -37,7 +41,9 @@ def bind_prefill_host(manager, *, engine_id: str, boot_id: str) -> BorrowedHostM
             hash_block_size=device_event_owner.hash_block_size,
         )
 
-    coordinator = get_hisparse_coordinator(manager, host_pool_provider=provider)
+    coordinator = get_hisparse_coordinator(
+        manager, import_step_tokens=import_step_tokens, host_pool_provider=provider
+    )
     borrowed = coordinator.get_host_block_pool()
     if not isinstance(borrowed, BorrowedHostMetadata):
         raise RuntimeError("Native P host manager did not bind the borrowed authority")

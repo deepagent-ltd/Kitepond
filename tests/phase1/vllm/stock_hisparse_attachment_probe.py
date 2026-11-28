@@ -19,7 +19,14 @@ from kitepond.integrations.vllm.host_authority import (
 )
 from kitepond.integrations.vllm.profile import UnsupportedKitepondProfile
 
-from vllm.config import CacheConfig, KVTransferConfig, ModelConfig, VllmConfig
+from vllm.config import (
+    CacheConfig,
+    KVTransferConfig,
+    ModelConfig,
+    ParallelConfig,
+    SpeculativeConfig,
+    VllmConfig,
+)
 from vllm.config.scheduler import SchedulerConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
@@ -76,6 +83,7 @@ def create_scheduler(tmp_path):
         force_async=False,
         extra_config=None,
         scheduler_cls=None,
+        speculative_tokens=0,
     ):
         model = ModelConfig(
             model=str(tmp_path),
@@ -107,8 +115,21 @@ def create_scheduler(tmp_path):
             )
         else:
             transfer = KVTransferConfig(**attachment, engine_id=identity)
+        parallel = ParallelConfig()
+        speculative = (
+            SpeculativeConfig(
+                method="ngram",
+                num_speculative_tokens=speculative_tokens,
+                target_model_config=model,
+                target_parallel_config=parallel,
+            )
+            if speculative_tokens
+            else None
+        )
         config = VllmConfig(
             model_config=model,
+            parallel_config=parallel,
+            speculative_config=speculative,
             cache_config=CacheConfig(block_size=BLOCK, enable_prefix_caching=False),
             scheduler_config=SchedulerConfig(
                 max_model_len=128,

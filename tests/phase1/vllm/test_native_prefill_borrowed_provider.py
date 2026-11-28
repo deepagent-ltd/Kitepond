@@ -10,6 +10,7 @@ from kitepond.integrations.vllm.borrowed_host import BorrowedHostMetadata
 from kitepond.integrations.vllm.host_authority import NativeHostAuthority
 
 from vllm.v1.core.block_pool import BlockPool
+from vllm.v1.core.kv_cache_manager import KVCacheManager
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 
 create_scheduler = stock_attachment.create_scheduler
@@ -82,3 +83,34 @@ def test_stock_and_installed_prefill_pools_cannot_be_rebound(capture, create_sch
             get_hisparse_coordinator(manager, host_pool_provider=illegal_provider)
         assert get_hisparse_coordinator(manager) is original
         assert original.get_host_block_pool() is pool
+
+
+@pytest.mark.parametrize("stage", ["prefill", "decode"])
+def test_native_initial_bind_keeps_configured_speculative_import_reserve(create_scheduler, stage):
+    scheduler = create_scheduler(stage, speculative_tokens=3)
+    native = scheduler.connector.connector_scheduler
+    assert native.import_step_tokens >= 4
+    coordinator = get_hisparse_coordinator(scheduler.kv_cache_manager)
+    assert coordinator is native.coordinator
+    assert coordinator.import_step_tokens == native.import_step_tokens
+
+
+def test_failed_explicit_provider_leaves_native_cache_manager_bindable(capture):
+    scheduler, _, _, _ = capture()
+    stock = scheduler.kv_cache_manager
+    manager = KVCacheManager(
+        stock.kv_cache_config,
+        max_model_len=stock.max_model_len,
+        scheduler_block_size=stock_terminal.BLOCK,
+        hash_block_size=stock_terminal.BLOCK,
+        enable_caching=False,
+    )
+    groups = manager.coordinator.single_type_managers
+    with pytest.raises(ValueError, match="invalid block pool"):
+        get_hisparse_coordinator(
+            manager, host_pool_provider=lambda capacity, device_owner: device_owner
+        )
+    assert all(getattr(group, "coordinator", None) is None for group in groups)
+    new = get_hisparse_coordinator(manager)
+    assert new.get_host_block_pool() is not manager.block_pool
+    assert not isinstance(new.get_host_block_pool(), BorrowedHostMetadata)
