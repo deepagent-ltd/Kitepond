@@ -11,7 +11,6 @@ from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
     FlashInferMLASparseMetadata,
 )
 from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
-from vllm.v1.hisparse import runtime
 from vllm.v1.hisparse.runtime import (
     HiSparseCacheHandle,
     HiSparseRuntime,
@@ -72,6 +71,7 @@ class CpuResolverRuntime(HiSparseRuntime):
         *,
         resident,
         req_id_per_token,
+        num_valid_rows,
         block_table,
         topk_indices,
         block_size,
@@ -79,17 +79,21 @@ class CpuResolverRuntime(HiSparseRuntime):
         shared_rows,
         attention_indices_out,
         valid_counts_out,
+        dcp_decode,
     ):
+        assert dcp_decode is None
         assert resident.view is not None and resident.view.block_size == block_size
         assert not return_valid_counts
         assert attention_indices_out is None and valid_counts_out is None
+        request_ids = req_id_per_token.clone()
+        request_ids[int(num_valid_rows.item()):] = -1
         self.resolutions.append(
-            (req_id_per_token.tolist(), block_table, topk_indices.clone())
+            (request_ids.tolist(), block_table, topk_indices.clone())
         )
         result = self.index_group.shared_topk.physical_topk_indices[shared_rows]
         result.fill_(-1)
         moves = {}
-        for row, request in enumerate(req_id_per_token.tolist()):
+        for row, request in enumerate(request_ids.tolist()):
             if request < 0:
                 continue
             state = self.request_state_indices[request].item()
@@ -122,7 +126,7 @@ class CpuResolverRuntime(HiSparseRuntime):
 @pytest.fixture
 def index_group(monkeypatch):
     stream = CpuStream()
-    monkeypatch.setattr(runtime, "current_stream", lambda: stream)
+    monkeypatch.setattr(torch.accelerator, "current_stream", lambda: stream)
     group = SimpleNamespace(
         copy_stream=stream,
         logical_topk_ready=None,
