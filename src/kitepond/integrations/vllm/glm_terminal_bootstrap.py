@@ -260,8 +260,25 @@ class GlmTerminalStartup:
         self._scheduler = scheduler
         self._thread = get_ident()
         self._verify_transport = None
+        self._local_prefill_peer: tuple[int, TerminalStartupIdentity] | None = None
         self._cold_regions: NativeGlmColdRegions | None = None
         self._cold_signers: tuple[TerminalRankSigner, ...] = ()
+
+    def require_local_prefill_verifier(
+        self, identity: TerminalStartupIdentity,
+    ) -> GlmTerminalCheckpointVerifier:
+        """Expose an already enrolled D verifier only to a local owner thread."""
+        self._require_owner()
+        capture = self._scheduler._terminal_capture
+        if (
+            type(identity) is not TerminalStartupIdentity
+            or self._local_prefill_peer != (os.getpid(), identity)
+            or capture is None
+            or type(capture.verifier) is not GlmTerminalCheckpointVerifier
+            or type(capture.terminal_host_prefix) is not NativeTerminalHostPrefix
+        ):
+            raise ValueError("Mixed P requires the enrolled native D boot and representation")
+        return capture.verifier
 
     def require_cold_regions(self) -> NativeGlmColdRegions:
         self._require_owner()
@@ -439,6 +456,7 @@ class GlmTerminalStartup:
             if cold_regions is not None:
                 cold_regions.close()
             raise
+        self._local_prefill_peer = os.getpid(), identity
         self._cold_regions = cold_regions
         if cold_regions is not None:
             self._cold_signers = tuple(

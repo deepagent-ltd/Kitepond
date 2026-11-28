@@ -27,6 +27,20 @@ class MooncakeConnector(NativeMooncakeConnector):
             self._producer_routes = GlmK0SchedulerRoutes()
             self._producer_ready = producer_ready
 
+    def get_control_handler(self, namespace):
+        from .glm_warm_control import NAMESPACE
+
+        owner = self._early_admission
+        if namespace == NAMESPACE and owner is not None:
+            owner._require_owner()
+            scheduler = owner._scheduler
+            if scheduler.connector is not self or self.connector_scheduler is None:
+                raise ValueError("Mixed P warm ingress belongs to its native scheduler")
+            ingress = scheduler._private_warm_ingress
+            if ingress is not None:
+                return ingress.handle
+        return super().get_control_handler(namespace)
+
     def bind_resident_source(self, runner, role, scopes, *, timeout):
         from .glm_dp_prefill_handoff import GlmDpPrefillSources
 

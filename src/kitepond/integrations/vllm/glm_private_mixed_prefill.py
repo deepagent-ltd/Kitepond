@@ -237,6 +237,7 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
         self._private_inflight = {}
         self._private_sequence = 0
         self._private_early = None
+        self._private_warm_ingress = None
         self._private_producer = vllm_config.additional_config.get(_PRODUCER) is True
         if self._private_producer and vllm_config.additional_config.get(PRIVATE_EARLY_ALLOCATION) is not True:
             raise ValueError("Resident K0 producer requires private early allocation")
@@ -283,6 +284,35 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
         if self._private_rpc is not None or self._private_ack is None or not self._private_ack.attached:
             raise ValueError("Private mixed P worker controls require its completed startup")
         self._private_rpc = rpc
+
+    def bind_private_mixed_warm_ingress(self, decode_startup):
+        """Bind current D enrollment on the actual P Core owner thread."""
+        from .glm_private_mixed_warm import GlmPrivateMixedWarmIngress
+        from .glm_terminal_bootstrap import GlmTerminalStartup, TerminalStartupIdentity
+
+        if (
+            not self._private_producer
+            or self._private_early is None
+            or self._private_rpc is None
+            or self._private_ack is None
+            or not self._private_ack.attached
+            or self._private_warm_ingress is not None
+            or type(self.connector) is not EarlyMooncakeConnector
+            or type(decode_startup) is not GlmTerminalStartup
+        ):
+            raise ValueError("Private mixed P warm binding needs the enrolled native owners")
+        self._private_early._require_owner()
+        role = self._private_role
+        identity = TerminalStartupIdentity(
+            role.d_engine_id, role.d_boot_id,
+            self.vllm_config.additional_config["kitepond_glm_host"]["model_sha256"],
+        )
+        verifier = decode_startup.require_local_prefill_verifier(identity)
+        ingress = GlmPrivateMixedWarmIngress(
+            self, self._private_early._control, verifier,
+        )
+        self._private_warm_ingress = ingress
+        return ingress
 
     def _call(self, method, *args):
         if self._private_rpc is None:
