@@ -4,6 +4,7 @@
 
 from collections import Counter
 from collections.abc import Iterable, Sequence
+from weakref import ref
 
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
@@ -50,8 +51,9 @@ class BorrowedHostMetadata(BlockPool):
         ):
             raise ValueError("P received invalid or overlapping host grant pages")
         blocks = []
+        owner = ref(self)
         for p in ordered:
-            block = self._views.setdefault(p, KVCacheBlock(p, pool=self))
+            block = self._views.setdefault(p, KVCacheBlock(p, pool=owner))
             block.ref_cnt += 1
             blocks.append(block)
         self._grants[grant.request_id] = grant
