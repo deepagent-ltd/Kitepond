@@ -1,0 +1,252 @@
+From 0f1c6b233aabbd8ad401545e9a63372401e087f0 Mon Sep 17 00:00:00 2001
+From: deepagent-ai <deepagent-ai@deepagent.ltd>
+Date: Sat, 28 Nov 2026 14:02:44 +0000
+Subject: [PATCH] Attach verified external HiSparse pages at native request
+ admission
+
+---
+ vllm/v1/core/single_type_kv_cache_manager.py | 141 ++++++++++++++++---
+ vllm/v1/hisparse/coordinator.py              |  40 ++++++
+ 2 files changed, 159 insertions(+), 22 deletions(-)
+
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index 6d16619..0121936 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -2316,6 +2316,74 @@ class HiSparseSourceManager(FullAttentionManager):
+             blocks, allow_growth
+         )
+ 
++    def _consume_attached_blocks(
++        self, request_id: str, num_tokens: int
++    ) -> list[KVCacheBlock]:
++        attached = self._attached_host_blocks[request_id]
++        row = self.req_to_blocks[request_id]
++        required = cdiv(num_tokens, self.block_size)
++        available = len(attached.blocks)
++        if not attached.allow_growth and required > available:
++            raise ValueError("HiSparse request exceeds its attached host reservation")
++        end = min(available, attached.consumed + max(0, required - len(row)))
++        added = attached.blocks[attached.consumed : end]
++        row.extend(added)
++        attached.consumed = end
++        return list(added)
++
++    def _num_held_host_blocks(self, request_id: str) -> int:
++        held = len(self.req_to_blocks.get(request_id, ()))
++        attached = self._attached_host_blocks.get(request_id)
++        if attached is not None:
++            held += len(attached.blocks) - attached.consumed
++        return held
++
++    def _check_attached_prefix(
++        self,
++        attached: _AttachedHostBlocks,
++        new_computed_blocks: Sequence[KVCacheBlock],
++        num_local_computed_tokens: int,
++        total_computed_tokens: int,
++    ) -> None:
++        pages = cdiv(num_local_computed_tokens, self.block_size)
++        if (
++            num_local_computed_tokens % self.block_size
++            or total_computed_tokens > len(attached.blocks) * self.block_size
++            or len(new_computed_blocks) != pages
++            or any(
++                block is not owned
++                for block, owned in zip(new_computed_blocks, attached.blocks)
++            )
++        ):
++            raise ValueError(
++                "HiSparse prefix differs from the attached host reservation"
++            )
++
++    def add_local_computed_blocks(
++        self,
++        request_id: str,
++        new_computed_blocks: Sequence[KVCacheBlock],
++        num_local_computed_tokens: int,
++        num_external_computed_tokens: int,
++    ) -> None:
++        attached = self._attached_host_blocks.get(request_id)
++        if attached is None:
++            super().add_local_computed_blocks(
++                request_id,
++                new_computed_blocks,
++                num_local_computed_tokens,
++                num_external_computed_tokens,
++            )
++            return
++        self._check_attached_prefix(
++            attached,
++            new_computed_blocks,
++            num_local_computed_tokens,
++            num_local_computed_tokens + num_external_computed_tokens,
++        )
++        self._consume_attached_blocks(request_id, num_local_computed_tokens)
++        self.num_cached_block[request_id] = len(new_computed_blocks)
++
+     def take_pending_cow_copies(self) -> list[tuple[KVCacheBlock, KVCacheBlock]]:
+         """Host copies never reach the worker's generic block-copy path."""
+         return []
+@@ -2338,19 +2406,35 @@ class HiSparseSourceManager(FullAttentionManager):
+         prefill_end: int = 0,
+     ) -> int:
+         assert self.coordinator is not None
++        attached = self._attached_host_blocks.get(request_id)
++        if attached is not None and request_id not in self.num_cached_block:
++            self._check_attached_prefix(
++                attached,
++                new_computed_blocks,
++                num_local_computed_tokens,
++                total_computed_tokens,
++            )
+         available = self.block_pool.get_num_free_blocks()
+         if apply_admission_cap and total_computed_tokens > num_local_computed_tokens:
+             num_tokens += self.coordinator.import_step_tokens
+             available -= self.coordinator.reserved_import_pages
+             self.coordinator.size_import(request_id, cdiv(num_tokens, self.block_size))
+-        required = super().get_num_blocks_to_allocate(
+-            request_id,
+-            num_tokens,
+-            new_computed_blocks,
+-            total_computed_tokens,
+-            num_local_computed_tokens,
+-            num_tokens_main_model,
+-        )
++        if attached is None:
++            required = super().get_num_blocks_to_allocate(
++                request_id,
++                num_tokens,
++                new_computed_blocks,
++                total_computed_tokens,
++                num_local_computed_tokens,
++                num_tokens_main_model,
++            )
++        else:
++            owned = self._num_held_host_blocks(request_id)
++            required = max(0, cdiv(num_tokens, self.block_size) - owned)
++            if required and not attached.allow_growth:
++                assert self.coordinator is not None
++                assert self.coordinator.gpu_pool is not None
++                return self.coordinator.gpu_pool.num_gpu_blocks + 1
+         # Host blocks come from a private pool, so they never count against
+         # the GPU pool. Use the same admission sentinel as Mamba instead.
+         if required > available:
+@@ -2370,29 +2454,42 @@ class HiSparseSourceManager(FullAttentionManager):
+         # The connector writes these pages; only a successful receive makes
+         # them readable, not advancing the request's computed-token count.
+         assert self.coordinator is not None
+-        self.coordinator.record_pending_host_import(
+-            request_id, num_local_computed_tokens + num_external_computed_tokens
+-        )
+-        super().allocate_external_computed_blocks(
+-            request_id,
+-            num_local_computed_tokens,
+-            num_external_computed_tokens,
+-            record_for_zeroing,
+-        )
++        total = num_local_computed_tokens + num_external_computed_tokens
++        attached = request_id in self._attached_host_blocks
++        if attached:
++            self._consume_attached_blocks(request_id, total)
++        self.coordinator.record_pending_host_import(request_id, total)
++        if not attached:
++            super().allocate_external_computed_blocks(
++                request_id,
++                num_local_computed_tokens,
++                num_external_computed_tokens,
++                record_for_zeroing,
++            )
+         self.coordinator.update_import_reservation(
+-            request_id, len(self.req_to_blocks[request_id])
++            request_id, self._num_held_host_blocks(request_id)
+         )
+ 
+     def allocate_new_blocks(
+         self, request_id: str, num_tokens: int, num_tokens_main_model: int
+     ) -> list[KVCacheBlock]:
+-        new_blocks = super().allocate_new_blocks(
+-            request_id, num_tokens, num_tokens_main_model
+-        )
++        attached = self._attached_host_blocks.get(request_id)
++        if attached is None:
++            new_blocks = super().allocate_new_blocks(
++                request_id, num_tokens, num_tokens_main_model
++            )
++        else:
++            new_blocks = self._consume_attached_blocks(request_id, num_tokens)
++            if attached.allow_growth:
++                new_blocks.extend(
++                    super().allocate_new_blocks(
++                        request_id, num_tokens, num_tokens_main_model
++                    )
++                )
+         if new_blocks:
+             assert self.coordinator is not None
+             self.coordinator.update_import_reservation(
+-                request_id, len(self.req_to_blocks[request_id])
++                request_id, self._num_held_host_blocks(request_id)
+             )
+         return new_blocks
+ 
+diff --git a/vllm/v1/hisparse/coordinator.py b/vllm/v1/hisparse/coordinator.py
+index ee261e1..3c68c1a 100644
+--- a/vllm/v1/hisparse/coordinator.py
++++ b/vllm/v1/hisparse/coordinator.py
+@@ -113,6 +113,7 @@ class HiSparseCoordinator:
+         self.max_model_len = max_model_len
+         self.terminal_writer_ranks: frozenset[int] = frozenset()
+         groups = kv_cache_config.kv_cache_groups
++        self.managers = managers
+ 
+         resident_managers: list[HiSparseResidentManager] = []
+         hot_managers: list[HiSparseHotManager] = []
+@@ -605,6 +606,45 @@ class HiSparseCoordinator:
+         if state.ready_prefix_pages >= publication.num_pages:
+             state.publication = None
+ 
++    def attach_external_host_blocks(
++        self,
++        request_id: str,
++        blocks: tuple[KVCacheBlock, ...],
++        *,
++        allow_growth: bool = False,
++    ) -> None:
++        """Attach a trusted grant before admission, without changing its refs.
++
++        A connector may pass a borrowed metadata grant before P admission or
++        its owned D reservation. An attached row does not make a received prefix
++        readable. Native admission consumes the row as needed and request cleanup
++        releases both used and unused refs. Failed validation leaves the
++        references with the caller. External readiness follows the normal
++        host import completion lifecycle.
++        """
++        if (
++            type(request_id) is not str
++            or not request_id
++            or self.host_manager is None
++            or self.gpu_pool is None
++            or request_id in self.request_states
++            or request_id in self._pending_imports
++            or request_id in self._resident_requests
++            or any(
++                request_id in manager.req_to_blocks
++                or request_id in manager.num_cached_block
++                for manager in self.managers
++            )
++            or any(
++                transfer.page[0] == request_id
++                for transfer in self.pending_spills.values()
++            )
++        ):
++            raise ValueError("HiSparse host attachment requires an idle request")
++        self.host_manager._stage_external_host_blocks(
++            request_id, blocks, allow_growth=allow_growth
++        )
++
+     def record_pending_host_import(self, request_id: str, num_tokens: int) -> None:
+         """Note a prefix an external load is populating in host pages."""
+         self._resident_requests.discard(request_id)
+-- 
+2.43.0
+
