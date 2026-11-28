@@ -37,6 +37,7 @@ from kitepond.integrations.vllm.glm_return_bootstrap import (
 from kitepond.integrations.vllm.glm_terminal_return import (
     GlmNativeTerminalReturnWindows,
 )
+from kitepond.integrations.vllm.glm_warm_control import NAMESPACE
 from kitepond.integrations.vllm.glm_warm_decode_scheduler import GlmDecodeWarmReturns
 from kitepond.integrations.vllm.glm_warm_prefill_scheduler import (
     WARM_ADMISSION_PARAM,
@@ -68,6 +69,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
 from vllm.sampling_params import SamplingParams
+from vllm.v1.engine.core import EngineCore
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -101,6 +103,7 @@ class CpuMooncakeMemory:
 
 def _p_scheduler(engine, *, warm=None):
     cache = deepcopy(engine.scheduler.kv_cache_manager.kv_cache_config)
+    cache.hash_block_size = BLOCK
     config = VllmConfig(
         model_config=deepcopy(engine.vllm_config.model_config),
         cache_config=CacheConfig(
@@ -198,6 +201,13 @@ def ready_worker_pids():
             process.wait(timeout=5)
 
 
+def _native_control(scheduler, operation, payload):
+    core = object.__new__(EngineCore)
+    core.scheduler = scheduler
+    core.batch_queue = None
+    return core.kv_connector_control(NAMESPACE, operation, payload)
+
+
 def _p_native_destination(engine, source, *, warm=None):
     lease, manifest = source.lease, source.manifest
     p = _p_scheduler(engine, warm=warm)
@@ -284,9 +294,9 @@ def _p_native_destination(engine, source, *, warm=None):
         body = {"source": source_record, "offer": signed_offer}
         corrupt = {**source_record, "mac": "0" * 64}
         with pytest.raises(ValueError, match="not authenticated"):
-            p._warm_p_handler("warm_authorize", {**body, "source": corrupt})
-        issued_nonce = p._warm_p_handler("warm_authorize", body)
-        assert p._warm_p_handler("warm_authorize", body) == issued_nonce
+            _native_control(p, "warm_authorize", {**body, "source": corrupt})
+        issued_nonce = _native_control(p, "warm_authorize", body)
+        assert _native_control(p, "warm_authorize", body) == issued_nonce
         request.kv_transfer_params[WARM_ADMISSION_PARAM] = issued_nonce["nonce"]
         p.add_request(request)
         assert request.num_prompt_tokens == original_tokens - 1
@@ -300,7 +310,8 @@ def _p_native_destination(engine, source, *, warm=None):
     assert request.status is RequestStatus.WAITING_FOR_REMOTE_KVS
     reservation = p.terminal_return_destination(request)
     if warm is not None:
-        response = p._warm_p_handler(
+        response = _native_control(
+            p,
             "warm_destination", {"request_id": request.request_id}
         )
         assert (
@@ -441,7 +452,8 @@ def test_native_prefill_return_holds_d_until_all_four_p_read_fences(
         permit_record = json.loads(
             json.dumps(p._warm_control.seal("transfer", transfer))
         )
-        assert p._warm_p_handler(
+        assert _native_control(
+            p,
             "warm_submit", {"transfer": permit_record, "timeout": 3}
         ) == {
             "submitted": True,
@@ -489,6 +501,7 @@ def test_native_prefill_return_holds_d_until_all_four_p_read_fences(
         native = connector.connector_worker
         native._enqueued_transfer_ids = []
         native._pending_transfer_events = deque()
+        native._terminal_transfer_ids = set()
         native._completed_host_copy_dst_ids = []
         mooncake = object.__new__(MooncakeConnector)
         mooncake.connector_worker = SimpleNamespace(
