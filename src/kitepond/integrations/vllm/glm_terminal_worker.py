@@ -67,9 +67,23 @@ class GlmTerminalRunner(GPUModelRunner):
     def __init__(self, config, device):
         if not callable(getattr(GPUModelRunner, "_make_speculator", None)):
             raise RuntimeError("vLLM has no supported early speculator factory")
+        if not self._supports_terminal_topology(config):
+            raise ValueError(self._topology_error)
+        self._frames: dict[str, _SampleFrame] = {}
+        self._active_batch = False
+        self._observed_draft = False
+        super().__init__(config, device)
+        self.frontier = NativeAcceptedFrontier(
+            self.device, self.max_num_reqs, self.main_stream
+        )
+
+    _topology_error = "Exact GLM terminal capture requires synchronous TP4 DCP4 MTP3"
+
+    @staticmethod
+    def _supports_terminal_topology(config):
         parallel = config.parallel_config
         spec = config.speculative_config
-        if (
+        return not (
             config.scheduler_config.async_scheduling is not False
             or config.max_concurrent_batches != 1
             or parallel.pipeline_parallel_size != 1
@@ -79,16 +93,6 @@ class GlmTerminalRunner(GPUModelRunner):
             or spec is None
             or spec.method != "mtp"
             or spec.num_speculative_tokens != 3
-        ):
-            raise ValueError(
-                "Exact GLM terminal capture requires synchronous TP4 DCP4 MTP3"
-            )
-        self._frames: dict[str, _SampleFrame] = {}
-        self._active_batch = False
-        self._observed_draft = False
-        super().__init__(config, device)
-        self.frontier = NativeAcceptedFrontier(
-            self.device, self.max_num_reqs, self.main_stream
         )
 
     def _make_speculator(self):
@@ -165,6 +169,10 @@ class GlmTerminalRunner(GPUModelRunner):
                 self._active_batch = False
 
     def terminal_rows(self, request_id, intent, imported_tokens) -> NativeTerminalRows:
+        rows, _ = self.read_terminal_observation(request_id, intent, imported_tokens)
+        return rows
+
+    def read_terminal_observation(self, request_id, intent, imported_tokens):
         """Consume the captured step before cleanup or reuse of its native slot."""
         observed = self._frames.pop(request_id, None)
         if observed is None:
@@ -197,12 +205,13 @@ class GlmTerminalRunner(GPUModelRunner):
         }
         if not observed.gdn_selectors:
             raise ValueError("GLM terminal proof lacks native KDA selectors")
+        visible = tokens[: intent.requested_common_tokens + 1].cpu().tolist()
         target, draft = validate_native_terminal_frontier(
             self.frontier.state[slot].cpu().tolist(),
             frame,
             intent,
             imported_tokens,
-            tokens[: intent.requested_common_tokens + 1].cpu().tolist(),
+            visible,
         )
         selectors = {
             name: {
@@ -213,7 +222,7 @@ class GlmTerminalRunner(GPUModelRunner):
             }
             for name, metadata in observed.gdn_selectors.items()
         }
-        return NativeTerminalRows(target, draft, selectors)
+        return NativeTerminalRows(target, draft, selectors), visible
 
 
 @dataclass

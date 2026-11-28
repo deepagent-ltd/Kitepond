@@ -16,8 +16,8 @@ from kitepond.core.contracts import Wait
 from kitepond.core.readiness import _digest
 from kitepond.models.glm5next.frontier import digest
 from kitepond.models.glm5next.layout import Glm5NextPDLayout
-
 from vllm.v1.request import Request
+from vllm.v1.token_buffer import TokenBuffer
 
 from .glm_cold_runtime import ColdDirectoryScope
 from .glm_nvme_protocol import NAMESPACE as NAMESPACE
@@ -331,9 +331,11 @@ class GlmNvmeOperator:
             or monotonic_ns() > current.body["deadline_ns"]
             or type(params[RESUME_PARAM]) is not str
             or not compare_digest(current.token, params[RESUME_PARAM])
-            or type(request.prompt_token_ids) is not list
+            or type(request.prompt_token_ids) not in (list, TokenBuffer)
+            or request.prompt_embeds is not None
+            or request.prompt_is_token_ids is not None
             or not current.boundary < request.num_prompt_tokens <= _MAX_TOKENS
-            or digest(request.prompt_token_ids) != current.body["prompt_sha256"]
+            or digest(request.prompt_token_ids[:]) != current.body["prompt_sha256"]
         ):
             # A rejected native ADD must not reach the ordinary scheduler or
             # raise out of the EngineCore client dispatch loop.

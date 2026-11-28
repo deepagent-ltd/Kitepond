@@ -1,0 +1,268 @@
+--- a/vllm/config/attention.py
++++ b/vllm/config/attention.py
+@@ -61,6 +61,9 @@
+ @config
+ class AttentionConfig:
+     """Configuration for attention mechanisms in vLLM."""
++
++    enable_glm_flash_dcp4_mtp3: bool = False
++    """Opt in to compact resident GLM Flash DCP4 MTP3 on SM120."""
+ 
+     enable_glm_flash_dcp8_mtp3: bool = False
+     """Opt in to native MTP3 on compact GLM Flash SM120 HiSparse DCP8."""
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -1809,6 +1809,11 @@
+         ):
+             self.attention_config.hisparse_config = HiSparseConfig()
+ 
++        if self.attention_config.enable_glm_flash_dcp4_mtp3:
++            from vllm.v1.hisparse.dcp_layout import validate_glm_flash_dcp4_mtp3_config
++
++            validate_glm_flash_dcp4_mtp3_config(self)
++
+         if self.attention_config.enable_glm_flash_dcp8_mtp3 and (
+             self.attention_config.hisparse_config is None
+             or not self.attention_config.hisparse_config.enable_dcp8
+--- a/vllm/v1/hisparse/dcp_layout.py
++++ b/vllm/v1/hisparse/dcp_layout.py
+@@ -50,6 +50,116 @@
+     if getattr(config.attention_config, "enable_glm53_full_dcp8", False):
+         return 64, 656
+     return 256, 528
++
++
++def _matches_dcp_topology(config: VllmConfig, world_size: int) -> bool:
++    parallel = config.parallel_config
++    return not (
++        (
++            parallel.tensor_parallel_size,
++            parallel.decode_context_parallel_size,
++            parallel.prefill_context_parallel_size,
++            parallel.pipeline_parallel_size,
++            parallel.data_parallel_size,
++            parallel.cp_kv_cache_interleave_size,
++        )
++        != (world_size, world_size, 1, 1, 1, 4)
++        or parallel.dcp_kv_cache_interleave_size not in (1, 4)
++        or parallel.dcp_comm_backend not in (None, "ag_rs")
++        or parallel.dcp_q_replicate
++        or parallel.distributed_executor_backend != "mp"
++        or parallel.nnodes_within_dp != 1
++        or not parallel.enable_expert_parallel
++        or parallel.enable_eplb
++        or parallel.enable_elastic_ep
++    )
++
++
++def _matches_glm_flash_nvfp4(config: VllmConfig) -> bool:
++    model = config.model_config
++    text = model.hf_text_config if model is not None else None
++    quant = getattr(model.hf_config, "quantization_config", None) if model else None
++    return not (
++        model is None
++        or model.architecture != "Glm5NextForConditionalGeneration"
++        or model.dtype != torch.bfloat16
++        or getattr(text, "model_type", None) != "glm5_next_text"
++        or getattr(text, "num_attention_heads", None) != 64
++        or getattr(text, "kv_lora_rank", None) != 512
++        or getattr(text, "qk_nope_head_dim", None) != 256
++        or getattr(text, "qk_rope_head_dim", None) != 0
++        or getattr(text, "index_topk", None) != 2048
++        or getattr(text, "index_kpool", None) != 4
++        or not getattr(text, "index_kpool_compress", False)
++        or not isinstance(quant, dict)
++        or quant.get("quant_method") != "modelopt"
++        or quant.get("quant_algo") != "NVFP4"
++    )
++
++
++def _matches_sm120_sparse_mla(config: VllmConfig) -> bool:
++    from vllm.utils.flashinfer import has_flashinfer_sparse_mla_sm120
++    from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
++        FlashInferMLASparseSM120Backend,
++    )
++    from vllm.v1.attention.backends.registry import AttentionBackendEnum
++
++    attention = config.attention_config
++    backend = attention.backend_per_kind.get("mla_attention", attention.backend)
++    return (
++        current_platform.is_cuda()
++        and current_platform.get_device_capability() == DeviceCapability(12, 0)
++        and backend == AttentionBackendEnum.FLASHINFER_MLA_SPARSE_SM120
++        and FlashInferMLASparseSM120Backend.supports_dcp()
++        and has_flashinfer_sparse_mla_sm120()
++    )
++
++
++def validate_glm_flash_dcp4_mtp3_config(config: VllmConfig) -> None:
++    """Admit only the native one-layer MTP proposer on compact Flash DCP4."""
++    model = config.model_config
++    spec = config.speculative_config
++    cache = config.cache_config
++    if (
++        not config.attention_config.enable_glm_flash_dcp4_mtp3
++        or config.attention_config.hisparse_config is not None
++        or not _matches_dcp_topology(config, 4)
++        or not _matches_glm_flash_nvfp4(config)
++        or not _matches_sm120_sparse_mla(config)
++        or config.parallel_config.use_ubatching
++        or config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_AND_PIECEWISE
++        or cache.cache_dtype != "fp8_ds_mla"
++        or cache.enable_prefix_caching
++        or cache.enable_extensible_kv_cache is not False
++        or cache.mamba_cache_mode != "none"
++        or spec is None
++        or spec.method != "mtp"
++        or spec.custom_method is not None
++        or spec.num_speculative_tokens != 3
++        or spec.uses_dynamic_speculative_decoding()
++        or spec.enable_adaptive_verification
++        or spec.rejection_sample_method != "standard"
++        or spec.draft_tensor_parallel_size != 4
++        or spec.draft_decode_context_parallel_size != 4
++        or spec.draft_model_config is None
++        or spec.draft_model_config.architecture != "Glm5NextMTPModel"
++        or spec.num_mtp_modules() != 1
++        or not getattr(
++            spec.draft_model_config.hf_config, "index_share_for_mtp_iteration", False
++        )
++        or spec.kv_cache_dtype not in (None, "fp8_ds_mla")
++        or model is None
++        or model.enforce_eager
++        or spec.draft_model_config.max_model_len != model.max_model_len
++        or spec.draft_model_config.quantization != model.quantization
++        or spec.model != (model.model_weights or model.model)
++    ):
++        raise ValueError(
++            "Experimental GLM Flash DCP4 MTP3 requires compact NVFP4, SM120 "
++            "FLASHINFER_MLA_SPARSE_SM120, TP4/EP4/DCP4/DP1/PP1/PCP1, interleave "
++            "4, standard fixed three-token MTP using the checkpoint's single "
++            "draft layer, fp8_ds_mla, and FULL_AND_PIECEWISE graphs."
++        )
+ 
+ 
+ def validate_hisparse_dcp8_config(config: VllmConfig) -> None:
+--- a/vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm120.py
++++ b/vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm120.py
+@@ -100,21 +100,31 @@
+                 vllm_config.model_config.hf_text_config, "model_type", None
+             )
+         self.kv_scale_format = _kv_scale_format_for_model(model_type)
++        self._resident_dcp4_mtp3 = (
++            vllm_config.attention_config.enable_glm_flash_dcp4_mtp3
++            and self.dcp_world_size == 4
++            and head_size == self.kv_lora_rank == 512
++            and self.qk_rope_head_dim == 0
++            and self.kv_scale_format == "arbitrary_fp32"
++        )
+         self.supports_mtp_with_cp_non_trivial_interleave_size = (
+-            self.dcp_world_size == 8
+-            and self.kv_lora_rank == 512
+-            and self.kv_scale_format == "arbitrary_fp32"
+-            and (
+-                (
+-                    vllm_config.attention_config.enable_glm_flash_dcp8_mtp3
+-                    and head_size == 512
+-                    and self.qk_rope_head_dim == 0
+-                )
+-                or (
+-                    vllm_config.attention_config.enable_glm53_full_dcp8
+-                    and vllm_config.speculative_config is not None
+-                    and head_size == 576
+-                    and self.qk_rope_head_dim == 64
++            self._resident_dcp4_mtp3
++            or (
++                self.dcp_world_size == 8
++                and self.kv_lora_rank == 512
++                and self.kv_scale_format == "arbitrary_fp32"
++                and (
++                    (
++                        vllm_config.attention_config.enable_glm_flash_dcp8_mtp3
++                        and head_size == 512
++                        and self.qk_rope_head_dim == 0
++                    )
++                    or (
++                        vllm_config.attention_config.enable_glm53_full_dcp8
++                        and vllm_config.speculative_config is not None
++                        and head_size == 576
++                        and self.qk_rope_head_dim == 64
++                    )
+                 )
+             )
+         )
+@@ -142,6 +152,26 @@
+             if isinstance(self.index_group, HiSparseMLAIndexGroup):
+                 return self._forward_hisparse_dcp_mqa(
+                     q, kv_c_and_k_pe_cache, attn_metadata, layer, self.index_group
++                )
++            if self._resident_dcp4_mtp3:
++                query_context_lens = None
++                if (
++                    self._resident_dcp4_mtp3
++                    and attn_metadata.max_query_len > 1
++                    and attn_metadata.causal
++                    and attn_metadata.seq_lens is not None
++                    and attn_metadata.num_reqs
++                ):
++                    num_rows = q[0].shape[0] if isinstance(q, tuple) else q.shape[0]
++                    query_context_lens = self._resident_dcp_query_context_lens(
++                        attn_metadata, num_rows
++                    )
++                return super().forward_mqa(
++                    q,
++                    kv_c_and_k_pe_cache,
++                    attn_metadata,
++                    layer,
++                    query_context_lens=query_context_lens,
+                 )
+             # Use the native compacted DCP row conversion. The FlashInfer
+             # kernel itself operates on already-resolved rank-local rows.
+@@ -244,6 +274,28 @@
+             ),
+             None,
+         )
++
++    @staticmethod
++    def _resident_dcp_query_context_lens(
++        metadata: FlashInferMLASparseMetadata, num_rows: int
++    ) -> torch.Tensor:
++        # The resident cache can contain already-written verification rows.
++        # Resolve each query's own bound from the exact device layout.
++        assert metadata.seq_lens is not None
++        req_ids = metadata.req_id_per_token[:num_rows]
++        req = req_ids.clamp(0, metadata.num_reqs - 1).long()
++        lane = torch.arange(num_rows, dtype=torch.int32, device=req_ids.device)
++        start = metadata.query_start_loc[req]
++        end = metadata.query_start_loc[req + 1]
++        seq_lens = metadata.seq_lens[req]
++        active = (
++            (req_ids >= 0)
++            & (req_ids < metadata.num_reqs)
++            & (lane >= start)
++            & (lane < end)
++            & (seq_lens >= end - start)
++        )
++        return torch.where(active, seq_lens - end + lane + 1, 0)
+ 
+     def _forward_hisparse_dcp_mqa(
+         self,
+--- a/vllm/model_executor/layers/attention/sparse_mla_attention.py
++++ b/vllm/model_executor/layers/attention/sparse_mla_attention.py
+@@ -929,6 +929,8 @@
+         kv_c_and_k_pe_cache: torch.Tensor,
+         attn_metadata: T,
+         layer: AttentionLayer,
++        *,
++        query_context_lens: torch.Tensor | None = None,
+     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+         assert self.topk_indices_buffer is not None
+         num_tokens = q[0].shape[0] if isinstance(q, tuple) else q.shape[0]
+@@ -951,6 +953,7 @@
+                     BLOCK_STRIDE_ROWS=block_stride_rows,
+                     NUM_TOPK_TOKENS=topk.shape[1],
+                     return_valid_counts=True,
++                    query_context_lens=query_context_lens,
+                 )
+             # A mixed ShardQ step's decode tokens take the index group's
+             # conversion, so its token-sharded ones convert here.
