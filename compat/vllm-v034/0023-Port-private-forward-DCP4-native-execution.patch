@@ -1,0 +1,363 @@
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -1828,13 +1828,19 @@
+ 
+             validate_glm53_full_dcp8_mtp3(self)
+ 
++        from vllm.v1.hisparse.private_mixed_dcp4 import requested, validate as validate_private_d
++
++        mixed_d_requested = requested(self)
++        if mixed_d_requested:
++            validate_private_d(self)
++
+         if self.attention_config.hisparse_config is not None:
+             if current_platform.get_hisparse_backend_cls() is None:
+                 raise ValueError("The current platform does not support HiSparse.")
+             if self.parallel_config.pipeline_parallel_size > 1:
+                 raise ValueError("HiSparse does not support pipeline parallelism.")
+             hisparse = self.attention_config.hisparse_config
+-            if (
++            if not mixed_d_requested and (
+                 self.parallel_config.decode_context_parallel_size > 1
+                 or hisparse.enable_dcp8
+             ):
+--- a/vllm/platforms/interface.py
++++ b/vllm/platforms/interface.py
+@@ -794,8 +794,10 @@
+         # (may override user settings).
+         pre_block_size = cache_config.block_size
+         hisparse = vllm_config.attention_config.hisparse_config
++        from vllm.v1.hisparse.private_mixed_dcp4 import private_dcp4
++
+         if model_config.is_hybrid and not (
+-            hisparse is not None and hisparse.enable_dcp8
++            hisparse is not None and (hisparse.enable_dcp8 or private_dcp4(vllm_config))
+         ):
+             cls._align_hybrid_block_size(vllm_config, backend_classes[0])
+ 
+--- a/vllm/v1/attention/backends/mla/flashinfer_mla_sparse.py
++++ b/vllm/v1/attention/backends/mla/flashinfer_mla_sparse.py
+@@ -273,18 +273,22 @@
+         elif vllm_config.parallel_config.decode_context_parallel_size > 1:
+             hisparse = vllm_config.attention_config.hisparse_config
+             if hisparse is not None:
+-                if not getattr(hisparse, "enable_dcp8", False):
++                from vllm.v1.hisparse.private_mixed_dcp4 import private_dcp4
++
++                is_private = private_dcp4(vllm_config)
++                target_dcp = 4 if is_private else 8
++                if not (hisparse.enable_dcp8 or is_private):
+                     return "SM120 HiSparse row resolution does not support DCP"
+                 if device_capability != DeviceCapability(12, 0):
+-                    return "SM120 HiSparse DCP8 requires compute capability 12.0"
++                    return f"SM120 HiSparse DCP{target_dcp} requires compute capability 12.0"
+                 if (
+-                    vllm_config.parallel_config.decode_context_parallel_size != 8
++                    vllm_config.parallel_config.decode_context_parallel_size != target_dcp
+                     or vllm_config.parallel_config.cp_kv_cache_interleave_size != 4
+                     or block_size != 256
+                     or not cls.supports_dcp()
+                 ):
+                     return (
+-                        "SM120 HiSparse DCP8 requires rank-local B256 and interleave 4"
++                        f"SM120 HiSparse DCP{target_dcp} requires rank-local B256 and interleave 4"
+                     )
+             model_config = vllm_config.model_config
+             text_config = getattr(model_config, "hf_text_config", None)
+--- a/vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm120.py
++++ b/vllm/v1/attention/backends/mla/flashinfer_mla_sparse_sm120.py
+@@ -100,8 +100,13 @@
+                 vllm_config.model_config.hf_text_config, "model_type", None
+             )
+         self.kv_scale_format = _kv_scale_format_for_model(model_type)
++        from vllm.v1.hisparse.private_mixed_dcp4 import private_dcp4
++
+         self._resident_dcp4_mtp3 = (
+-            vllm_config.attention_config.enable_glm_flash_dcp4_mtp3
++            (
++                vllm_config.attention_config.enable_glm_flash_dcp4_mtp3
++                or private_dcp4(vllm_config)
++            )
+             and self.dcp_world_size == 4
+             and head_size == self.kv_lora_rank == 512
+             and self.qk_rope_head_dim == 0
+--- a/vllm/v1/hisparse/dcp_layout.py
++++ b/vllm/v1/hisparse/dcp_layout.py
+@@ -445,7 +445,21 @@
+     local_matches: bool,
+     host_buffer_provider: str | None,
+ ) -> None:
+-    """Ensure all eight workers will allocate compatible block tables and host pages."""
++    """Preserve the public eight-rank capability."""
++    _validate_rank_agreement(group, layout, cache, local_matches, host_buffer_provider, 8)
++
++
++def validate_private_dcp4_rank_agreement(
++    group: GroupCoordinator, layout: HiSparseDCPLayout, cache: "KVCacheConfig",
++    local_matches: bool, host_buffer_provider: str | None,
++) -> None:
++    _validate_rank_agreement(group, layout, cache, local_matches, host_buffer_provider, 4)
++
++
++def _validate_rank_agreement(
++    group: GroupCoordinator, layout: HiSparseDCPLayout, cache: "KVCacheConfig",
++    local_matches: bool, host_buffer_provider: str | None, expected_size: int,
++) -> None:
+     (host_group_id,) = cache.host_group_ids
+     host_group = cache.kv_cache_groups[host_group_id]
+     host = host_group.kv_cache_spec
+@@ -453,6 +467,7 @@
+     local_matches = (
+         local_matches
+         and geometry in ((256, 528), (64, 656))
++        and (expected_size == 8 or (layout.world_size == 4 and geometry == (256, 528)))
+         and (
+             geometry != (64, 656)
+             or (
+@@ -501,8 +516,8 @@
+     torch.distributed.all_gather_object(
+         reports, (layout.rank, local_matches, descriptor), group=group.cpu_group
+     )
+-    if reports != [(rank, True, descriptor) for rank in range(8)]:
+-        raise ValueError("HiSparse DCP8 workers disagree on cache layout or ranks.")
++    if reports != [(rank, True, descriptor) for rank in range(expected_size)]:
++        raise ValueError(f"HiSparse DCP{expected_size} workers disagree on cache layout or ranks.")
+ 
+ 
+ def require_hisparse_dcp_layout(
+--- /dev/null
++++ b/vllm/v1/hisparse/private_mixed_dcp4.py
+@@ -0,0 +1,131 @@
++"""Private 954f D capability. Public HiSparse DCP8 configuration is unchanged."""
++
++from collections.abc import Mapping
++from math import isfinite
++
++import torch
++from vllm.config.compilation import CUDAGraphMode
++from vllm.config.kv_transfer import hisparse_host_pool_gib, hisparse_connector_extra_config
++from vllm.platforms import current_platform
++from vllm.platforms.interface import DeviceCapability
++
++PRIVATE_ROLE = "kitepond_glm_private_mixed_decode"
++HOST_PROVIDER = "kitepond.integrations.vllm.glm_host_backing.provide_glm_host_backing"
++ATTACHMENT = "kitepond.integrations.vllm.hisparse_attachment"
++RETURN = "kitepond.integrations.vllm.glm_return_bootstrap"
++
++
++def requested(config) -> bool:
++    options = getattr(config, "additional_config", None)
++    return isinstance(options, Mapping) and options.get(PRIVATE_ROLE) is True
++
++
++def private_dcp4(config) -> bool:
++    """Select an already validated private profile, never a public DCP alias."""
++    if not requested(config):
++        return False
++    sparse = config.attention_config.hisparse_config
++    return (config.parallel_config.decode_context_parallel_size == 4
++            and sparse is not None and not sparse.enable_dcp8)
++
++
++def validate(config) -> None:
++    from kitepond.integrations.vllm.glm_prefill_bootstrap import _Profile
++    from vllm.utils.flashinfer import has_flashinfer_sparse_mla_sm120
++    from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
++        FlashInferMLASparseSM120Backend,
++    )
++    from vllm.v1.attention.backends.registry import AttentionBackendEnum
++
++    if not private_dcp4(config):
++        raise ValueError("Private mixed D requires independent HiSparse DCP4.")
++    _Profile.from_config(config)
++    parallel = config.parallel_config
++    if (
++        (parallel.tensor_parallel_size, parallel.decode_context_parallel_size,
++         parallel.prefill_context_parallel_size, parallel.pipeline_parallel_size,
++         parallel.data_parallel_size, parallel.cp_kv_cache_interleave_size) != (4,4,1,1,1,4)
++        or parallel.distributed_executor_backend != "mp"
++        or parallel.nnodes_within_dp != 1
++        or parallel.dcp_kv_cache_interleave_size not in (1,4)
++        or parallel.dcp_comm_backend != "ag_rs" or parallel.dcp_q_replicate
++        or not parallel.enable_expert_parallel or parallel.enable_eplb
++        or parallel.enable_elastic_ep or parallel.use_ubatching
++    ):
++        raise ValueError("Private mixed D requires SM120 MP TP4/DCP4/EP4 without replication.")
++
++    attn = config.attention_config
++    sparse = attn.hisparse_config
++    cache = config.cache_config
++    scheduler = config.scheduler_config
++    model = config.model_config
++    text = model.hf_text_config
++    quant = getattr(model.hf_config, "quantization_config", None)
++    if (
++        not cache.user_specified_block_size or cache.block_size != 256
++        or cache.cache_dtype != "fp8_ds_mla" or cache.enable_prefix_caching
++        or cache.enable_extensible_kv_cache is not False or cache.kv_cache_dtype_skip_layers
++        or cache.mamba_cache_mode != "none" or cache.mamba_page_size_padded is not None
++        or scheduler.disable_hybrid_kv_cache_manager or not scheduler.scheduler_reserve_full_isl
++        or not sparse.eager_host_mirror or sparse.full_glm_b64_row_alias
++        or sparse.indexer_block_size is not None or sparse.pack_hot_groups not in (None, False)
++        or sparse.device_buffer_size is not None
++        or config.additional_config.get("hisparse_host_buffer_provider") != HOST_PROVIDER
++        or model.architecture != "Glm5NextForConditionalGeneration" or model.dtype != torch.bfloat16
++        or getattr(text, "model_type", None) != "glm5_next_text"
++        or tuple(getattr(text, k, None) for k in (
++            "num_attention_heads", "kv_lora_rank", "qk_nope_head_dim", "qk_rope_head_dim",
++            "index_topk", "index_kpool",
++        )) != (64,512,256,0,2048,4)
++        or not getattr(text, "index_kpool_compress", False)
++        or not isinstance(quant, dict) or quant.get("quant_method") != "modelopt"
++        or quant.get("quant_algo") != "NVFP4"
++    ):
++        raise ValueError("Private mixed D requires compact NVFP4 B256 with the native rank-local host layout.")
++
++    transfer = config.kv_transfer_config
++    children = transfer.kv_connector_extra_config.get("connectors")
++    if (
++        transfer.kv_connector != "MultiConnector" or transfer.kv_role != "kv_both"
++        or transfer.kv_load_failure_policy != "fail" or not isinstance(children, list)
++        or len(children) != 2 or not all(isinstance(child, dict) for child in children)
++        or tuple((child.get("kv_connector"), child.get("kv_role"),
++                  child.get("kv_connector_module_path")) for child in children)
++        != (("HiSparseConnector","kv_both",ATTACHMENT),("MooncakeConnector","kv_both",RETURN))
++        or any("engine_id" in child or child.get("kv_load_failure_policy", "fail") != "fail"
++               for child in children)
++    ):
++        raise ValueError("Private mixed D requires the ordered native HiSparse/Mooncake ownership pair.")
++    extra = hisparse_connector_extra_config(transfer)
++    host_gib = hisparse_host_pool_gib(transfer)
++    if (
++        not isinstance(extra, dict) or extra.get("host_pool_allocator") is not None
++        or host_gib is None or not isfinite(host_gib) or host_gib <= 0
++    ):
++        raise ValueError("Private mixed D requires a finite rank-local provider budget.")
++
++    backend = attn.backend_per_kind.get("mla_attention", attn.backend)
++    spec = config.speculative_config
++    draft = spec.draft_model_config if spec is not None else None
++    if (
++        not current_platform.is_cuda()
++        or current_platform.get_device_capability() != DeviceCapability(12,0)
++        or backend != AttentionBackendEnum.FLASHINFER_MLA_SPARSE_SM120
++        or not FlashInferMLASparseSM120Backend.supports_dcp()
++        or not has_flashinfer_sparse_mla_sm120()
++        or config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_AND_PIECEWISE
++        or model.enforce_eager or model.max_model_len > 131072
++        or scheduler.max_num_seqs > 16 or scheduler.max_num_batched_tokens > 2048
++        or spec is None or spec.method != "mtp" or spec.custom_method is not None
++        or spec.enforce_eager or spec.num_speculative_tokens != 3
++        or spec.uses_dynamic_speculative_decoding() or spec.enable_adaptive_verification
++        or spec.rejection_sample_method != "standard" or spec.draft_sample_method != "greedy"
++        or spec.draft_tensor_parallel_size != 4 or spec.draft_decode_context_parallel_size != 4
++        or spec.kv_cache_dtype not in (None,"fp8_ds_mla")
++        or draft is None or draft.architecture != "Glm5NextMTPModel"
++        or spec.num_mtp_modules() != 1
++        or not getattr(draft.hf_config, "index_share_for_mtp_iteration", False)
++        or draft.max_model_len != model.max_model_len or draft.quantization != model.quantization
++        or spec.model != (model.model_weights or model.model)
++    ):
++        raise ValueError("Private mixed D requires native SM120 compact MTP3 and FULL_AND_PIECEWISE.")
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -313,9 +313,7 @@
+         self.use_aux_hidden_state_outputs = False
+         if self.speculative_config is not None:
+             if self.is_last_pp_rank:
+-                self.speculator = init_speculator(
+-                    self.vllm_config, self.device, self.req_states
+-                )
++                self.speculator = self._make_speculator()
+ 
+             self.use_aux_hidden_state_outputs = (
+                 self.speculative_config.uses_aux_hidden_states
+@@ -380,6 +378,11 @@
+         self.aux_output_connector: AuxOutputWorkerConnector | None = None
+ 
+         set_offloader(create_offloader(self.vllm_config.offload_config))
++
++    def _make_speculator(self):
++        """Construct the native draft once, allowing runner specialization."""
++        return init_speculator(self.vllm_config, self.device, self.req_states)
++
+ 
+     def update_max_model_len(self, max_model_len: int) -> None:
+         self.max_model_len = max_model_len
+@@ -656,10 +659,15 @@
+             validate_hisparse_dcp8_config,
+         )
+ 
+-        hisparse = self.vllm_config.attention_config.hisparse_config
+-        if hisparse is None or not hisparse.enable_dcp8:
+-            raise ValueError("The selected runner does not support HiSparse with DCP.")
+-        validate_hisparse_dcp8_config(self.vllm_config)
++        from vllm.v1.hisparse.private_mixed_dcp4 import private_dcp4, validate as validate_private_d
++        from vllm.v1.hisparse.dcp_layout import validate_private_dcp4_rank_agreement
++
++        if private_dcp4(self.vllm_config):
++            validate_private_d(self.vllm_config)
++            rank_agreement = validate_private_dcp4_rank_agreement
++        else:
++            validate_hisparse_dcp8_config(self.vllm_config)
++            rank_agreement = validate_dcp8_rank_agreement
+         dcp = get_dcp_group()
+         tp = get_tp_group()
+         layers = self.compilation_config.static_forward_context
+@@ -671,7 +679,7 @@
+             and impl.dcp_rank == dcp.rank_in_group == layout.rank
+             for name in source_layers
+         )
+-        validate_dcp8_rank_agreement(
++        rank_agreement(
+             dcp,
+             layout,
+             cache,
+--- a/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py
++++ b/vllm/v1/worker/gpu/spec_decode/mtp/speculator.py
+@@ -41,13 +41,29 @@
+ 
+     def _stage_draft_row_mirrors(self, num_tokens: int) -> None:
+         hisparse = self.vllm_config.attention_config.hisparse_config
+-        if hisparse is None or not hisparse.enable_dcp8 or not has_kv_transfer_group():
++        from vllm.v1.hisparse.private_mixed_dcp4 import private_dcp4
++
++        mixed_d = private_dcp4(self.vllm_config)
++        if hisparse is None or not (hisparse.enable_dcp8 or mixed_d) or not has_kv_transfer_group():
+             return
+         from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
+             HiSparseConnector,
+         )
+ 
+         connector = get_kv_transfer_group()
++        if mixed_d:
++            from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
++                MooncakeConnector,
++            )
++            from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
++
++            if not isinstance(connector, MultiConnector) or (
++                len(connector.sub_connectors) != 2
++                or not isinstance(connector.sub_connectors[0], HiSparseConnector)
++                or not isinstance(connector.sub_connectors[1], MooncakeConnector)
++            ):
++                raise ValueError("Private D draft requires its ordered native HiSparse/Mooncake pair.")
++            connector = connector.sub_connectors[0]
+         if isinstance(connector, HiSparseConnector):
+             connector.stage_draft_row_mirrors(num_tokens)
+ 
+--- a/vllm/v1/worker/gpu/warmup.py
++++ b/vllm/v1/worker/gpu/warmup.py
+@@ -167,7 +167,11 @@
+ 
+ def _requires_scheduler_cache_ownership(model_runner: GPUModelRunner) -> bool:
+     hisparse = model_runner.vllm_config.attention_config.hisparse_config
+-    return hisparse is not None and hisparse.enable_dcp8
++    from vllm.v1.hisparse.private_mixed_dcp4 import private_dcp4
++
++    return hisparse is not None and (
++        hisparse.enable_dcp8 or private_dcp4(model_runner.vllm_config)
++    )
+ 
+ 
+ def run_mixed_prefill_decode_warmup(
