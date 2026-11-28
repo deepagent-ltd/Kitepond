@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
     from .glm_mixed_prefill_receive import _BoundPrefillRestore
+    from .glm_mixed_prefill_transport import NativeMixedPrefillTransport
     from .glm_mixed_return_state import MixedPrefillReservation
     from .glm_terminal_manifest import GlmTerminalCheckpointVerifier, GlmTerminalManifest
     from .terminal_checkpoint import TerminalPinLease, TerminalReadPermit
@@ -194,6 +195,24 @@ class GlmResidentPrefillWorker(Worker):
             role, self.model_runner, get_kv_transfer_group(),
             reservation, lease, permit, manifest, verifier,
         )
+
+    def bind_mixed_prefill_transport(self) -> NativeMixedPrefillTransport:
+        """Bind the actual native worker resources for the private connector callback."""
+        from .glm_mixed_prefill_transport import NativeMixedPrefillTransport
+        from .glm_return_bootstrap import _ReturnRoute
+
+        role = self.kitepond_mixed_prefill_owner_identity()
+        if role is None or getattr(self, "_resident_transport", None) is not None:
+            raise ValueError("Mixed P transport needs its unique resident owner")
+        native = get_kv_transfer_group().connector_worker
+        route = _ReturnRoute.from_config(self.vllm_config)
+        if native.hostname != route.prefill_host:
+            raise ValueError("Mixed P transport requires its configured native endpoint")
+        self._resident_transport = NativeMixedPrefillTransport(
+            native, self._resident_lifetime, self.model_runner.main_stream,
+            self._resident_control_scopes, route.decode_bootstrap,
+        )
+        return self._resident_transport
 
     def execute_model(self, *args, **kwargs):
         raise RuntimeError("Mixed GLM P request ownership transfer is unavailable")
