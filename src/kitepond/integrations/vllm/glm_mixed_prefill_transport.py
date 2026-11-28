@@ -28,7 +28,7 @@ from kitepond.integrations.mooncake.window import RegisteredWindowPool, manifest
 
 from kitepond.models.glm5next.live_windows import rank_window_records
 
-from .glm_mixed_prefill_lifetime import MixedPrefillOwnerLifetime
+from .glm_mixed_prefill_lifetime import MixedPrefillLifetime, MixedPrefillOwnerLifetime
 from .glm_mixed_prefill_state_restore import TerminalStatePlan
 from .glm_mixed_return_state import MixedPrefillReservation
 from .terminal_checkpoint import TerminalReadPermit
@@ -205,7 +205,7 @@ class NativeMixedPrefillTransport:
         if get_ident() != self._thread:
             raise RuntimeError("Mixed P transport must be called by its owner thread")
 
-    def observe_after_native_zero(self, output: SchedulerOutput) -> None:
+    def observe_after_native_zero(self, output: SchedulerOutput) -> MixedPrefillLifetime | None:
         """Called at the native connector step after the runner zeroes pages."""
         self._check_thread()
         step = self._lifetime.observe(output)
@@ -218,6 +218,7 @@ class NativeMixedPrefillTransport:
             event = torch.cuda.Event()
             event.record(self._compute_stream)
             self._zero[reservation.request_id] = reservation, event
+        return step
 
     def submit(self, bound: _BoundPrefillRestore, timeout: float) -> None:
         """Start exactly one previously initialized native destination."""
