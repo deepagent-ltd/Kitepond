@@ -35,6 +35,28 @@ class GlmPrivateMixedWarmIngress:
         self._scheduler, self._control, self._verifier = scheduler, control, verifier
         self.messages = GlmWarmControl(control, mixed_owner=(role.worker_engine_id, role.dp_rank))
 
+    def handle(self, operation, payload):
+        """Expose the real parked allocation through the native P namespace."""
+        self._scheduler._private_early._require_owner()
+        if (
+            operation != "warm_destination"
+            or type(payload) is not dict or payload.keys() != {"request_id"}
+            or type(payload["request_id"]) is not str or not payload["request_id"]
+        ):
+            raise ValueError("Private mixed P only exposes native warm destination lookup")
+        request_id = payload["request_id"]
+        request = self._scheduler.requests.get(request_id)
+        destination = (
+            self._scheduler.private_mixed_prefill_reservation(request_id)
+            if request is not None and request.status is RequestStatus.WAITING_FOR_REMOTE_KVS
+            else None
+        )
+        return {
+            "destination": None if destination is None else self.messages.seal(
+                "mixed_destination", destination,
+            ),
+        }
+
     def stage(self, request_id, source_wire, offer_wire, transfer_wire, timeout):
         transfer = self.messages.open("mixed_transfer", transfer_wire)
         source = self.messages.open("source", source_wire)
