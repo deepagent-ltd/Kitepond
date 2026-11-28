@@ -1,0 +1,45 @@
+From 87a38d4c3654ec6d3e63d20497a7b1e6c7eedfd6 Mon Sep 17 00:00:00 2001
+From: deepagent-ai <deepagent-ai@deepagent.ltd>
+Date: Fri, 20 Nov 2026 08:10:58 +0000
+Subject: [PATCH] Resolve an explicit producer TP rank in native Mooncake
+ control discovery
+
+---
+ .../kv_connector/v1/mooncake/mooncake_connector.py | 14 +++++++++++---
+ 1 file changed, 11 insertions(+), 3 deletions(-)
+
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
+index 3fd2b34f..c22fcb12 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
+@@ -2931,16 +2931,24 @@ class MooncakeConnectorWorker:
+         del self._pending_bootstrap_queries[remote_bootstrap_addr]
+ 
+     async def resolve_named_control_peer(
+-        self, remote_engine_id: EngineId, bootstrap_address: str
++        self,
++        remote_engine_id: EngineId,
++        bootstrap_address: str,
++        *,
++        remote_tp_rank: int | None = None,
+     ) -> str:
+-        """Discover the same TP/PP peer through the native bootstrap registry."""
++        """Discover the explicit producer TP rank, defaulting to the local rank."""
+         if self.is_kv_producer or asyncio.get_running_loop() is not self.receiver_loop:
+             raise ValueError("Mooncake control discovery requires the D receiver loop")
++        if remote_tp_rank is None:
++            remote_tp_rank = self.tp_rank
++        if type(remote_tp_rank) is not int or remote_tp_rank < 0:
++            raise ValueError("Mooncake control requires a valid producer TP rank")
+ 
+         def peer():
+             return (
+                 self._remote_agents.get(remote_engine_id, {})
+-                .get(self.tp_rank, {})
++                .get(remote_tp_rank, {})
+                 .get(self.pp_rank)
+             )
+ 
+-- 
+2.43.0
+
