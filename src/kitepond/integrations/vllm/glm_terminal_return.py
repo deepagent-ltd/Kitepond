@@ -359,6 +359,29 @@ class TerminalReturnSettlements:
             self._owner.cancel(transfer.lease)
         return self._settle(transfer, receipt)
 
+    def accept_native_unopened_result(
+        self, transfer: GlmTerminalReturn, result: DecodeTerminalRankUnopened,
+    ) -> bool:
+        self._require_owner()
+        active = self._active.get(transfer.permit.sha256)
+        destination = transfer.destination
+        if (
+            type(result) is not DecodeTerminalRankUnopened
+            or type(destination) is not MixedPrefillReservation
+            or active is None or active.transfer is not transfer
+            or self._observed is not None
+            or result.attempt != transfer.attempt(result.attempt.rank)
+            or result.attempt.rank in active.commits
+            or result.receiver != MixedPrefillNeverOpened(
+                destination.request_id, destination.sha256, transfer.permit.sha256,
+            )
+        ):
+            raise ValueError("Native D unopened result lacks the same P destination")
+        self._owner.cancel(transfer.lease)
+        return self._settle(transfer, CheckpointReadReceipt(
+            transfer.permit.sha256, result.attempt.rank, "abort_settled", 0,
+        ))
+
     def _settle(
         self, transfer: GlmTerminalReturn, receipt: CheckpointReadReceipt
     ) -> bool:
