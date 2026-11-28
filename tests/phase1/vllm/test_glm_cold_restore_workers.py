@@ -57,9 +57,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import (
     MultiKVConnectorWorkerMetadata,
 )
+from vllm.sampling_params import SamplingParams
 from vllm.v1.hisparse.coordinator import HiSparseCoordinator, get_hisparse_coordinator
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
+from vllm.v1.token_buffer import TokenBuffer
 
 
 def _policy(scheduler):
@@ -339,6 +341,37 @@ def test_signed_restore_across_four_worker_processes_and_release_quorum(
             _request(BOUNDARY + 3, "rank-loss"), verified, transfer_id="lost", epoch=7
         )
         assert not isinstance(denied, Wait)
+        apc_request = _request(BOUNDARY + 3, "apc-enabled")
+        manager = scheduler.kv_cache_manager
+        assert not manager.prefix_cache_lookup_enabled(apc_request)
+        assert not apc_request.skip_reading_external_kv
+        assert type(apc_request.prompt_token_ids) is TokenBuffer
+        with monkeypatch.context() as local:
+            local.setattr(manager, "enable_caching", True)
+            assert manager.prefix_cache_lookup_enabled(apc_request)
+            with pytest.raises(ValueError, match="APC disabled on the native manager"):
+                bridge.queue(apc_request, verified, transfer_id="apc", epoch=7)
+        with monkeypatch.context() as local:
+            local.setattr(scheduler, "recompute_kv_load_failures", True)
+            with pytest.raises(ValueError, match="KV load recompute fallback"):
+                bridge.queue(apc_request, verified, transfer_id="recompute", epoch=7)
+        for sampling_params in (
+            SamplingParams(max_tokens=1, skip_reading_prefix_cache=True),
+            SamplingParams(
+                max_tokens=1, prompt_logprobs=1, skip_reading_prefix_cache=False
+            ),
+        ):
+            skipped = Request(
+                request_id="externally-bounded",
+                prompt_token_ids=apc_request.prompt_token_ids,
+                sampling_params=sampling_params,
+                pooling_params=None,
+            )
+            assert skipped.skip_reading_external_kv
+            with pytest.raises(ValueError, match="authenticated external KV import"):
+                bridge.queue(skipped, verified, transfer_id="bounded", epoch=7)
+        assert host.pool.get_num_free_blocks() == free - 2
+        assert not scheduler.has_requests() and not opened
         rpc.lose_prepare = rpc.lose_release = True
         callback()
         assert (
@@ -378,7 +411,7 @@ def test_signed_restore_across_four_worker_processes_and_release_quorum(
                 "deadline_ns": monotonic_ns() + 20_000_000_000,
                 "boundary": BOUNDARY,
                 "prefix_sha256": prefix_sha256,
-                "prompt_sha256": digest(request.prompt_token_ids),
+                "prompt_sha256": digest(request.prompt_token_ids[:]),
             }
             old = seal_nvme_operation(
                 "resume_arm", dict(intent, boot_id=OLD_BOOT), operator_key
@@ -430,6 +463,16 @@ def test_signed_restore_across_four_worker_processes_and_release_quorum(
             assert control(
                 "forget", seal_nvme_operation("forget", archive_id, operator_key)
             ) == {"state": "forgotten"}
+            changed_prompt = Request(
+                request_id=request.request_id,
+                prompt_token_ids=[4, *request.prompt_token_ids[1:]],
+                sampling_params=request.sampling_params,
+                pooling_params=None,
+            )
+            changed_prompt.kv_transfer_params = {RESUME_PARAM: armed["resume_token"]}
+            scheduler.add_request(changed_prompt)
+            assert not scheduler.has_requests() and not opened
+            assert control("status", rejected)["state"] == "armed"
             request.kv_transfer_params = {RESUME_PARAM: armed["resume_token"]}
             cancelled = Request(
                 request_id="cancel-before-ram",
@@ -479,9 +522,41 @@ def test_signed_restore_across_four_worker_processes_and_release_quorum(
                 assert monotonic() < deadline
                 callback()
                 sleep(cadence / 1_000_000_000)
+            with monkeypatch.context() as local:
+                local.setattr(manager, "enable_caching", True)
+                with pytest.raises(
+                    ValueError, match="APC disabled on the native manager"
+                ):
+                    bridge.stage(pending)
+                assert not scheduler.has_requests()
+                local.setattr(manager, "enable_caching", False)
+                local.setattr(scheduler, "recompute_kv_load_failures", True)
+                with pytest.raises(ValueError, match="KV load recompute fallback"):
+                    bridge.stage(pending)
+                assert not scheduler.has_requests()
+                local.setattr(scheduler, "recompute_kv_load_failures", False)
+                local.setattr(request, "prefix_cache_hit_limit", 0)
+                with pytest.raises(
+                    ValueError, match="authenticated external KV import"
+                ):
+                    bridge.stage(pending)
+                assert not scheduler.has_requests()
             assert bridge.stage(pending) is True
         assert len(opened) == 20
-        step = scheduler.schedule()
+        assert manager.enable_caching is False
+        assert scheduler.recompute_kv_load_failures is False
+        assert not manager.prefix_cache_lookup_enabled(request)
+        assert not request.skip_reading_external_kv
+
+        def no_native_apc(*_args, **_kwargs):
+            raise AssertionError("Detached cold restoration may not look up APC")
+
+        with monkeypatch.context() as local:
+            local.setattr(manager.coordinator, "find_longest_cache_hit", no_native_apc)
+            step = scheduler.schedule()
+        print(
+            "NATIVE_COLD_APC_ISOLATION native_apc_lookup=not_called verified_external_kv=on recompute=off"
+        )
         (ticket,) = step.kv_connector_metadata.metadata[0].tickets
         assert ticket.grant_sha256 == pending.grant.sha256 and ticket.detached_cold
         assert request.status is RequestStatus.WAITING_FOR_REMOTE_KVS

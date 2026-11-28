@@ -10,8 +10,8 @@ from typing import TYPE_CHECKING
 
 from kitepond.core.contracts import Wait
 from kitepond.models.glm5next.frontier import digest
-
 from vllm.v1.request import Request, RequestStatus
+from vllm.v1.token_buffer import TokenBuffer
 
 from .glm_cold_catalog import VerifiedColdCheckpoint
 from .host_authority import HostRankSettlement, NativeHostGrant
@@ -51,6 +51,8 @@ class GlmColdDecodeBridge:
             owner is None
             or owner.stage != "decode"
             or owner.authority is not scheduler._cold_decode_authority
+            or scheduler.kv_cache_manager.enable_caching is not False
+            or scheduler.recompute_kv_load_failures is not False
             or type(runtime.directory) is not NativeGlmColdDirectory
             or (transfer_to_worker is not None and not callable(transfer_to_worker))
             or (runtime.directory.engine_id, runtime.directory.boot_id)
@@ -65,13 +67,27 @@ class GlmColdDecodeBridge:
                 )
             )
         ):
-            raise ValueError("Cold restore requires the real native D owner")
+            raise ValueError(
+                "Cold restore requires its native D owner without APC or KV recompute fallback"
+            )
         self.scheduler, self.runtime, self.owner = scheduler, runtime, owner
         self.authorize_prefix = authorize_prefix
         self.register_grant, self.release_grant = register_grant, release_grant
         self.confirm_rank_ownership = confirm_rank_ownership
         self.transfer_to_worker = transfer_to_worker
         self._pending: dict[str, ColdDecodePreadmission] = {}
+
+    def _require_private_import(self, request: Request) -> None:
+        # A bounded Request also disables external matches in native v0.34.
+        # Keep the signed connector import eligible while the manager bars APC.
+        if self.scheduler.kv_cache_manager.enable_caching is not False:
+            raise ValueError("Cold restore requires APC disabled on the native manager")
+        if self.scheduler.recompute_kv_load_failures:
+            raise ValueError("Cold restore forbids KV load recompute fallback")
+        if request.skip_reading_external_kv:
+            raise ValueError(
+                "Cold restore request must permit its authenticated external KV import"
+            )
 
     def queue(
         self,
@@ -94,11 +110,13 @@ class GlmColdDecodeBridge:
             or request.status != RequestStatus.WAITING
             or request.num_computed_tokens
             or request.resumable
-            or request.skip_reading_prefix_cache
-            or type(request.prompt_token_ids) is not list
+            or type(request.prompt_token_ids) not in (list, TokenBuffer)
+            or request.prompt_embeds is not None
+            or request.prompt_is_token_ids is not None
             or not 0 < boundary < request.num_prompt_tokens
         ):
             raise ValueError("Cold restore must precede native decode admission")
+        self._require_private_import(request)
         if self.authorize_prefix(request, verified) != digest(
             request.prompt_token_ids[:boundary]
         ):
@@ -156,6 +174,9 @@ class GlmColdDecodeBridge:
             request.request_id in self.scheduler.requests
             or request.request_id in self.scheduler._cold_decode_offered
             or request.status != RequestStatus.WAITING
+            or type(request.prompt_token_ids) not in (list, TokenBuffer)
+            or request.prompt_embeds is not None
+            or request.prompt_is_token_ids is not None
             or len(request.prompt_token_ids) != grant.reservation_tokens
             or self.authorize_prefix(request, state.verified)
             != digest(
@@ -165,6 +186,7 @@ class GlmColdDecodeBridge:
             )
         ):
             raise ValueError("Cold restore request changed before native attachment")
+        self._require_private_import(request)
         receipts = self.confirm_rank_ownership(grant)
         if (
             type(receipts) is not tuple

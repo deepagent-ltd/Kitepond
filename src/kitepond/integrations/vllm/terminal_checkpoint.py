@@ -128,7 +128,7 @@ class _Hold:
 
 
 class StockTerminalCheckpoints:
-    """Retain the D scheduler's real host and device allocation references."""
+    """Retain the D scheduler's authoritative native cache allocations."""
 
     def __init__(
         self,
@@ -143,6 +143,7 @@ class StockTerminalCheckpoints:
         | None = None,
         clock: Callable[[], int] = time.monotonic_ns,
         source_retention_ns: int | None = None,
+        _resident_device_only: bool = False,
     ) -> None:
         if type(max_leases) is not int or max_leases <= 0:
             raise ValueError("Terminal pin capacity must be a positive integer")
@@ -157,6 +158,7 @@ class StockTerminalCheckpoints:
         self._source_retention_ns = source_retention_ns
         self._identity = (source_engine_id, source_boot_id)
         self._manager = manager
+        self._resident_device_only = _resident_device_only
         self._max_leases = max_leases
         self._on_release = on_release
         self._verify_checkpoint = verify_checkpoint
@@ -204,6 +206,15 @@ class StockTerminalCheckpoints:
         ):
             raise ValueError("Native terminal pin cannot arm this request")
         self._armed[req_id] = (request, identity)
+
+    def disarm(self, identity: TerminalTransferIdentity) -> bool:
+        """Drop an enrolled request before it creates any allocator pin."""
+        self._require_owner()
+        armed = self._armed.get(identity.request_id)
+        if armed is None or armed[1] != identity:
+            return False
+        del self._armed[identity.request_id]
+        return True
 
     def require_available_schedule(self) -> None:
         self._require_owner()
@@ -307,7 +318,16 @@ class StockTerminalCheckpoints:
                 strict=True,
             )
         ):
-            if isinstance(group.kv_cache_spec, (HiSparseResidentSpec, HiSparseHotSpec)):
+            hisparse_device = isinstance(
+                group.kv_cache_spec, (HiSparseResidentSpec, HiSparseHotSpec)
+            )
+            if self._resident_device_only and (
+                hisparse_device
+                or group.host_resident
+                or group.role is not KVCacheGroupRole.DEFAULT
+            ):
+                raise ValueError("Resident DP4 terminal cannot retain HiSparse groups")
+            if hisparse_device:
                 continue
             kind = "host" if group.host_resident else "device"
             if group.host_resident != (group.role is KVCacheGroupRole.HISPARSE_SOURCE):
@@ -335,9 +355,10 @@ class StockTerminalCheckpoints:
                     tuple(b.block_id for b in blocks),
                 )
             )
-        if set(pools) != {"host", "device"} or any(
-            not blocks for _, blocks in pools.values()
-        ):
+        locations = {"device"} if self._resident_device_only else {"host", "device"}
+        if set(pools) != locations or any(not blocks for _, blocks in pools.values()):
+            if self._resident_device_only:
+                raise ValueError("Resident DP4 terminal needs its native device pool")
             raise ValueError(
                 "Terminal pin needs both native HiSparse and device owners"
             )
@@ -476,7 +497,7 @@ class StockTerminalCheckpointScheduler(Scheduler):
     _terminal_checkpoints: StockTerminalCheckpoints | None = None
 
     def bind_terminal_checkpoints(
-        self, *, source_boot_id: str, **verifiers
+        self, *, source_boot_id: str, resident_dp_owner: int | None = None, **verifiers
     ) -> StockTerminalCheckpoints:
         transfer = self.vllm_config.kv_transfer_config
         if (
@@ -489,6 +510,23 @@ class StockTerminalCheckpointScheduler(Scheduler):
             raise ValueError(
                 "Terminal pin needs one synchronous native scheduler owner"
             )
+        if resident_dp_owner is not None:
+            parallel = self.vllm_config.parallel_config
+            if (
+                type(resident_dp_owner) is not int
+                or not 0 <= resident_dp_owner < 4
+                or parallel.data_parallel_size != 4
+                or parallel.data_parallel_rank != resident_dp_owner
+                or parallel.tensor_parallel_size != 1
+                or parallel.pipeline_parallel_size != 1
+                or parallel.prefill_context_parallel_size != 1
+                or parallel.decode_context_parallel_size != 1
+                or not parallel.enable_expert_parallel
+                or not transfer.is_kv_consumer
+                or not callable(verifiers.get("verify_checkpoint"))
+                or not callable(verifiers.get("verify_settlement"))
+            ):
+                raise ValueError("Resident terminal requires its enrolled native DP4 owner")
         self._terminal_native_can_release: dict[str, bool] = {}
         owner = StockTerminalCheckpoints(
             self.kv_cache_manager,
@@ -496,6 +534,7 @@ class StockTerminalCheckpointScheduler(Scheduler):
             source_engine_id=transfer.engine_id,
             source_boot_id=source_boot_id,
             on_release=self._release_terminal_request,
+            _resident_device_only=resident_dp_owner is not None,
             **verifiers,
         )
         self._terminal_checkpoints = owner
