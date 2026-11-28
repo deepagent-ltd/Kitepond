@@ -13,11 +13,16 @@ from vllm.v1.request import RequestStatus
 from vllm.v1.worker.gpu_worker import Worker
 
 from .glm_mixed_prefill_completion import MixedPrefillSchedulerCompletions
-from .glm_mixed_prefill_entry import GlmResidentPrefillWorker, MixedPrefillRole
+from .glm_mixed_prefill_entry import (
+    PRIVATE_EARLY_ALLOCATION,
+    GlmResidentPrefillWorker,
+    MixedPrefillRole,
+)
 from .glm_mixed_prefill_lifetime import MixedPrefillLifetime, attach_mixed_prefill_lifetime
 from .glm_mixed_prefill_receive import bind_native_mixed_prefill_admitted
 from .glm_mixed_prefill_runner import MixedPrefillNeverOpened
 from .glm_mixed_prefill_state_restore import plan_terminal_state_restore
+from .glm_private_mixed_prefill_connector import MooncakeConnector as EarlyMooncakeConnector
 
 _ENABLED = "kitepond_glm_private_mixed_prefill"
 _MODULE = "kitepond.integrations.vllm.glm_private_mixed_prefill"
@@ -32,7 +37,7 @@ _OWNER_METHODS = (
 )
 
 
-def configure_private_mixed_prefill(config):
+def configure_private_mixed_prefill(config, *, early_allocation: bool = False):
     """Select the two exact factory classes before spawning the isolated P engine."""
     window = config.additional_config.get("kitepond_glm_window")
     if (
@@ -40,6 +45,13 @@ def configure_private_mixed_prefill(config):
         or not callable(getattr(Scheduler, "get_worker_startup_callback", None))
         or not callable(getattr(Scheduler, "get_owner_worker_control_registration", None))
         or config.additional_config.get(_ENABLED) is not None
+        or PRIVATE_EARLY_ALLOCATION in config.additional_config
+        or type(early_allocation) is not bool
+        or (early_allocation and (
+            config.kv_transfer_config is None
+            or config.kv_transfer_config.kv_connector_module_path is not None
+            or config.cache_config.enable_prefix_caching
+        ))
         or config.parallel_config.worker_cls not in ("auto", "vllm.v1.worker.gpu_worker.Worker")
         or config.scheduler_config.scheduler_cls is not None
         or not isinstance(window, dict) or window.get("mixed_bidirectional") is not True
@@ -47,6 +59,9 @@ def configure_private_mixed_prefill(config):
         raise ValueError("Private GLM P needs the exact idle vLLM 0.34 compatibility factories")
     config = deepcopy(config)
     config.additional_config[_ENABLED] = True
+    if early_allocation:
+        config.additional_config[PRIVATE_EARLY_ALLOCATION] = True
+        config.kv_transfer_config.kv_connector_module_path = EarlyMooncakeConnector.__module__
     config.parallel_config.worker_cls = _WORKER
     config.scheduler_config.scheduler_cls = _SCHEDULER
     return config
@@ -141,6 +156,14 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
         self._private_queued = {}
         self._private_inflight = {}
         self._private_sequence = 0
+        self._private_early = None
+        if self._private_role.is_owner and vllm_config.additional_config.get(PRIVATE_EARLY_ALLOCATION):
+            from .glm_private_mixed_prefill_admission import EarlyMixedPrefillAdmission
+
+            if type(self.connector) is not EarlyMooncakeConnector:
+                raise ValueError("Private mixed P lacks its configured native allocation connector")
+            self._private_early = EarlyMixedPrefillAdmission(self, self._private_role)
+            self.connector.bind_early_admission(self._private_early)
 
     def get_worker_startup_callback(self):
         return self._start_private_worker
@@ -169,13 +192,36 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
             raise ValueError("Private mixed P worker controls need exactly one local TP1 result")
         return results[0]
 
+    def add_private_mixed_prefill(self, request, source_wire, offer_wire):
+        """Admit one real native Request using the D source and forward grant."""
+        early = self._private_early
+        if early is None or self._private_rpc is None:
+            raise ValueError("Private mixed P early allocation is not active on this owner")
+        early.authorize(request, source_wire, offer_wire)
+        try:
+            super().add_request(request)
+        except BaseException:
+            if request.request_id not in self.requests:
+                early.retire(request)
+            raise
+
+    def private_mixed_prefill_reservation(self, request_id):
+        if self._private_early is None:
+            raise ValueError("Private mixed P early allocation is not active on this owner")
+        return self._private_early.reservation(request_id)
+
     def stage_private_mixed_prefill(self, reservation, lease, permit, manifest, verifier, timeout):
         """Verify on the Core owner thread before sending a CUDA-free worker grant."""
         plan = plan_terminal_state_restore(
             self._private_role, reservation, self.kv_cache_manager.kv_cache_config,
             lease, permit, manifest, verifier,
         )
+        early = self._private_early
+        if early is not None:
+            early.require_arm(reservation, lease, manifest)
         self._private_completions.arm(plan, lease, permit)
+        if early is not None:
+            early.begin_arm(reservation)
         actual = self._call("kitepond_private_mixed_arm", plan, lease, permit, manifest, timeout)
         if actual != reservation.sha256:
             raise ValueError("Private mixed P worker armed another destination")
@@ -197,7 +243,13 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
         return proof
 
     def schedule(self, *args, **kwargs):
+        if self._private_early is not None:
+            expired = self._private_early.expired_unarmed()
+            if expired:
+                self.finish_requests(expired, RequestStatus.FINISHED_ABORTED)
         output = super().schedule(*args, **kwargs)
+        if self._private_early is not None:
+            self._private_early.observe_waiting(output)
         if self._private_queued:
             self._private_sequence += 1
             attach_mixed_prefill_lifetime(
@@ -211,7 +263,7 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
 
     def finish_requests(self, request_ids, finished_status):
         if (finished_status != RequestStatus.FINISHED_ABORTED
-            or not (self._private_queued or self._private_inflight)):
+            or not (self._private_queued or self._private_inflight or self._private_early)):
             return super().finish_requests(request_ids, finished_status)
         if request_ids is None:
             ids = list(self.requests)
@@ -219,7 +271,7 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
             ids = [request_ids]
         else:
             ids = list(dict.fromkeys(request_ids))
-        unopened, remaining = [], []
+        unopened, remaining, no_writer = [], [], []
         for request_id in ids:
             request = self.requests.get(request_id)
             if request is not None and not request.is_finished():
@@ -227,16 +279,35 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
                     self.cancel_private_mixed_unopened(request_id)
                     unopened.append(request)
                     continue
+                if self._private_early is not None and self._private_early.can_retire_unarmed(request):
+                    no_writer.append(request)
                 reservation = self._private_inflight.get(request_id)
                 if reservation is not None and self._call(
                     "kitepond_private_mixed_cancel_started", reservation,
                 ) != reservation.sha256:
                     raise ValueError("Private mixed P worker changed its cancellation destination")
             remaining.append(request_id)
-        return unopened + super().finish_requests(remaining, finished_status)
+        finished = super().finish_requests(remaining, finished_status)
+        for request in no_writer:
+            if request.request_id not in self.requests:
+                continue
+            if request.request_id not in self._aborted_kv_loads or request.status is not finished_status:
+                raise ValueError("Mixed P unarmed request disagrees with native cancellation")
+            self._aborted_kv_loads.remove(request.request_id)
+            self._free_blocks(request)
+        return unopened + finished
+
+    def _free_blocks(self, request):
+        super()._free_blocks(request)
+        if self._private_early is not None:
+            self._private_early.retire(request)
 
     def update_from_output(self, scheduler_output, model_runner_output):
         native = model_runner_output.kv_connector_output
+        if native is not None and self._private_early is not None and self._private_early.unarmed(
+            set(native.finished_recving or ()) | native.failed_recving
+        ):
+            raise ValueError("Mixed P received an unsolicited native completion before arm")
         filtered, receipts = self._private_completions.consume_worker_output(native)
         if filtered is not native:
             model_runner_output = replace(model_runner_output, kv_connector_output=filtered)

@@ -40,6 +40,26 @@ _OFFER_PARAM = "kitepond_cold_prefill_offer"
 _NAMESPACE = "kitepond.glm-cold-prefill.v1"
 
 
+def _read_cold_prefill_key() -> bytes:
+    path = os.environ.get(_KEY_ENV)
+    if not path or not Path(path).is_absolute():
+        raise ValueError("Cold prefill needs an absolute private control key file")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    with os.fdopen(os.open(path, flags), "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) not in {0o400, 0o600}
+            or info.st_size != 32
+        ):
+            raise ValueError(
+                "Cold prefill key must be a private 32-byte local file"
+            )
+        key = handle.read(33)
+    return key
+
+
 @dataclass(frozen=True)
 class _Deployment:
     control: ColdPrefillControl
@@ -61,22 +81,7 @@ class _Deployment:
             or owner.stage != stage
         ):
             raise ValueError("Cold prefill requires its explicit synchronous role")
-        path = os.environ.get(_KEY_ENV)
-        if not path or not Path(path).is_absolute():
-            raise ValueError("Cold prefill needs an absolute private control key file")
-        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-        with os.fdopen(os.open(path, flags), "rb") as handle:
-            info = os.fstat(handle.fileno())
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.geteuid()
-                or stat.S_IMODE(info.st_mode) not in {0o400, 0o600}
-                or info.st_size != 32
-            ):
-                raise ValueError(
-                    "Cold prefill key must be a private 32-byte local file"
-                )
-            key = handle.read(33)
+        key = _read_cold_prefill_key()
         directory = None
         if stage == "prefill":
             k0 = options.get("kitepond_glm_prefill_k0")

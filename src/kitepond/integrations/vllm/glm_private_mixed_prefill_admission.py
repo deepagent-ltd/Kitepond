@@ -1,0 +1,211 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Track an authenticated mixed P continuation through the native allocator."""
+
+from dataclasses import dataclass
+from threading import get_ident
+from time import monotonic_ns
+
+from kitepond.models.glm5next.frontier import digest as digest_tokens
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.request import Request, RequestStatus
+from vllm.v1.token_buffer import TokenBuffer
+
+from .glm_cold_prefill_admission import ColdPrefillControl, ColdPrefillOffer, ColdPrefillPrompt
+from .glm_cold_prefill_scheduler import _read_cold_prefill_key
+from .glm_mixed_prefill_lifetime import reserve_parked_mixed_prefill
+from .glm_mixed_return_state import MixedPrefillReservation
+from .glm_warm_control import GlmWarmControl
+from .glm_warm_decode_scheduler import GlmPublishedTerminalSource
+
+
+@dataclass
+class _Admission:
+    request: Request
+    source: GlmPublishedTerminalSource
+    offer: ColdPrefillOffer
+    blocks: tuple | None = None
+    reservation: MixedPrefillReservation | None = None
+    arm_started: bool = False
+
+    @property
+    def deadline(self) -> int:
+        return min(self.offer.arm_deadline_ns, self.source.lease.identity.deadline_monotonic_ns)
+
+
+class EarlyMixedPrefillAdmission:
+    def __init__(self, scheduler, role):
+        if not role.is_owner:
+            raise ValueError("Mixed P early allocation belongs to the actual P owner")
+        self._scheduler = scheduler
+        self._thread = get_ident()
+        self._control = ColdPrefillControl(
+            d_engine_id=role.d_engine_id, d_boot_id=role.d_boot_id,
+            p_boot_id=role.p_boot_id, key=_read_cold_prefill_key(),
+        )
+        self._messages = GlmWarmControl(self._control, mixed_owner=(role.worker_engine_id, role.dp_rank))
+        self._requests: dict[str, _Admission] = {}
+
+    def _require_owner(self):
+        if self._thread != get_ident():
+            raise RuntimeError("Mixed P allocation belongs to its scheduler owner")
+
+    def authorize(self, request, source_wire, offer_wire):
+        self._require_owner()
+        scheduler = self._scheduler
+        if (
+            type(request) is not Request
+            or request.status is not RequestStatus.WAITING
+            or request.request_id in scheduler.requests
+            or request.request_id in self._requests
+            or request.num_computed_tokens != 0
+            or request.skip_reading_external_kv
+            or request.resumable
+            or request.prompt_embeds is not None
+            or request.prompt_is_token_ids is not None
+            or type(request.prompt_token_ids) not in (list, TokenBuffer)
+            or len(request.prompt_token_ids) != request.num_prompt_tokens
+            or type(request.kv_transfer_params) is not dict
+            or request.kv_transfer_params.keys() != {"transfer_id"}
+        ):
+            raise ValueError("Mixed P requires a fresh native raw-token request and private transfer")
+        if len(self._requests) >= scheduler.scheduler_config.max_num_seqs:
+            raise BufferError("Mixed P scheduler reached its signed admission limit")
+        source = self._messages.open("source", source_wire)
+        lease = source.lease
+        identity = lease.identity
+        tokens = list(request.prompt_token_ids)
+        prompt = ColdPrefillPrompt.from_tokens(
+            request.request_id, request.kv_transfer_params["transfer_id"], identity.epoch + 1, tokens,
+        )
+        offer = self._control.open_offer(offer_wire, prompt)
+        end = lease.requested_common_tokens
+        if (
+            (identity.source_engine_id, identity.source_boot_id) != self._control.d_identity
+            or prompt.request_id == identity.request_id
+            or prompt.transfer_id == identity.transfer_id
+            or offer.grant.prefix_tokens
+            or offer.grant.readonly_pages
+            or not 0 < end < offer.imported_tokens
+            or digest_tokens(tokens[:end]) != lease.prefix_sha256
+            or tokens[end] != lease.next_token_id
+        ):
+            raise ValueError("Mixed P signed source and forward grant changed the continuation frontier")
+        self._requests[request.request_id] = _Admission(request, source, offer)
+
+    def _find(self, request):
+        self._require_owner()
+        state = self._requests.get(request.request_id)
+        if state is not None and state.request is not request:
+            raise ValueError("Mixed P allocation changed the admitted Request instance")
+        return state
+
+    def waits_for_source(self, request):
+        state = self._find(request)
+        return state is not None and state.reservation is None
+
+    def matched_tokens(self, request, local_tokens):
+        state = self._find(request)
+        if state is None:
+            return None
+        if state.reservation is not None or local_tokens:
+            raise ValueError("Mixed P cannot rematch this reserved or locally cached request")
+        if state.deadline <= monotonic_ns():
+            return None, False
+        return state.source.lease.requested_common_tokens, True
+
+    def record_allocation(self, request, blocks, external_tokens):
+        state = self._find(request)
+        if state is None or state.reservation is not None:
+            return False
+        if (
+            type(blocks) is not KVCacheBlocks
+            or external_tokens != state.source.lease.requested_common_tokens
+            or self._scheduler.requests.get(request.request_id) is not request
+        ):
+            raise ValueError("Mixed P allocator changed the imported frontier")
+        observed = tuple(tuple(group) for group in blocks.blocks)
+        if state.blocks is not None and not _same_blocks(state.blocks, observed):
+            raise ValueError("Mixed P allocator changed the live destination")
+        state.blocks = observed
+        return True
+
+    def observe_waiting(self, output):
+        self._require_owner()
+        now = monotonic_ns()
+        for state in self._requests.values():
+            request = state.request
+            if (
+                state.reservation is not None
+                or state.blocks is None
+                or request.status is not RequestStatus.WAITING_FOR_REMOTE_KVS
+            ):
+                continue
+            request_id = request.request_id
+            if request_id in output.num_scheduled_tokens:
+                raise ValueError("Mixed P request reached the model before its import")
+            if state.deadline <= now:
+                continue
+            manager = self._scheduler.kv_cache_manager
+            actual = manager.get_blocks(request_id)
+            if not _same_blocks(state.blocks, actual.blocks):
+                raise ValueError("Mixed P parked pages differ from the native allocation callback")
+            state.reservation = reserve_parked_mixed_prefill(
+                self._scheduler, request_id, state.source.lease, state.offer.attempt,
+            )
+
+    def reservation(self, request_id):
+        self._require_owner()
+        state = self._requests.get(request_id)
+        if state is None or state.deadline <= monotonic_ns():
+            return None
+        return state.reservation
+
+    def require_arm(self, reservation, lease, manifest):
+        self._require_owner()
+        state = self._requests.get(reservation.request_id)
+        if (
+            state is None
+            or state.arm_started
+            or state.reservation != reservation
+            or state.deadline <= monotonic_ns()
+            or (state.source.lease, state.source.manifest) != (lease, manifest)
+        ):
+            raise ValueError("Mixed P worker arm changed its signed native allocation")
+
+    def begin_arm(self, reservation):
+        self._require_owner()
+        self._requests[reservation.request_id].arm_started = True
+
+    def expired_unarmed(self):
+        self._require_owner()
+        now = monotonic_ns()
+        return tuple(
+            state.request.request_id for state in self._requests.values()
+            if not state.arm_started and state.deadline <= now
+        )
+
+    def can_retire_unarmed(self, request):
+        state = self._find(request)
+        # Native Mooncake never saw an async load for the private request.
+        # An attempted worker RPC, even one that timed out, kills this proof.
+        return state is not None and not state.arm_started
+
+    def unarmed(self, request_ids):
+        self._require_owner()
+        return any(
+            (state := self._requests.get(request_id)) is not None and not state.arm_started
+            for request_id in request_ids
+        )
+
+    def retire(self, request):
+        state = self._find(request)
+        if state is not None:
+            del self._requests[request.request_id]
+
+
+def _same_blocks(expected, actual):
+    return len(expected) == len(actual) and all(
+        len(left) == len(right) and all(a is b for a, b in zip(left, right, strict=True))
+        for left, right in zip(expected, actual, strict=True)
+    )
+

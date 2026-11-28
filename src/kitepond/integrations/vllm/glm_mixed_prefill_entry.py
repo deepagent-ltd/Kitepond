@@ -18,6 +18,10 @@ from kitepond.integrations.mooncake.named_control import GlmWindowControlScope
 
 from .glm_mixed_prefill_lifetime import MixedPrefillOwnerLifetime
 from .glm_prefill_bootstrap import _Profile
+from .glm_private_mixed_prefill_connector import MooncakeConnector as EarlyMooncakeConnector
+
+PRIVATE_EARLY_ALLOCATION = "kitepond_glm_private_mixed_early_allocation"
+_EARLY_CONNECTOR_MODULE = EarlyMooncakeConnector.__module__
 from .hisparse_attachment import ATTACHMENT_MODE
 
 if TYPE_CHECKING:
@@ -65,6 +69,8 @@ class MixedPrefillRole:
         attachment = options.get("kitepond")
         p = config.parallel_config
         transfer = config.kv_transfer_config
+        early = options.get(PRIVATE_EARLY_ALLOCATION, False)
+        expected_module = _EARLY_CONNECTOR_MODULE if early is True else None
         model = config.model_config
         speculative = config.speculative_config
         topology = (p.tensor_parallel_size, p.data_parallel_size, p.pipeline_parallel_size,
@@ -83,8 +89,10 @@ class MixedPrefillRole:
             or topology != (1, 4, 1, 1, 1) or not p.enable_expert_parallel
             or (p.local_engines_only and p.data_parallel_rank_local != p.data_parallel_index)
             or config.scheduler_config.async_scheduling is not False or config.max_concurrent_batches != 1
+            or type(early) is not bool
             or transfer is None or transfer.kv_connector != "MooncakeConnector"
-            or transfer.kv_connector_module_path is not None or transfer.kv_role != "kv_both"
+            or transfer.kv_connector_module_path != expected_module or transfer.kv_role != "kv_both"
+            or (early and config.cache_config.enable_prefix_caching)
             or config.cache_config.enable_extensible_kv_cache
             or config.cache_config.cache_dtype != "fp8_ds_mla"
             or model.quantization != "modelopt_fp4"
@@ -113,7 +121,9 @@ class MixedPrefillRole:
 
 def verify_manager_views(role: MixedPrefillRole, runner, connector) -> None:
     """Consume only the same manager mapping registered by native Mooncake."""
-    if type(connector) is not MooncakeConnector or connector.connector_worker is None:
+    early = runner.vllm_config.additional_config.get(PRIVATE_EARLY_ALLOCATION, False)
+    connector_type = EarlyMooncakeConnector if early is True else MooncakeConnector
+    if type(connector) is not connector_type or connector.connector_worker is None:
         raise ValueError("Mixed GLM P requires its initialized native Mooncake worker")
     native = connector.connector_worker
     active = getattr(runner, "kv_connector", None)
