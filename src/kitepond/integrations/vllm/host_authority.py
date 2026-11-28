@@ -241,6 +241,24 @@ class NativeHostAuthority:
         state = self._require(grant)
         if len(state.ranks) != 4 or state.cancelled:
             raise ValueError("Host authority grant has no complete ready quorum")
+        return self._adopt(state, attach)
+
+    def adopt_unpublished(
+        self,
+        grant: NativeHostGrant,
+        *,
+        attach: Callable[[str, tuple[KVCacheBlock, ...]], None],
+    ) -> tuple[KVCacheBlock, ...]:
+        """Attach newly reserved local pages before a D-driven import."""
+        state = self._require(grant)
+        if state.dispatched or state.cancelled or state.ranks or grant.prefix_tokens:
+            raise ValueError(
+                "Only untouched local host pages can be attached for import"
+            )
+        return self._adopt(state, attach)
+
+    def _adopt(self, state: _Reservation, attach) -> tuple[KVCacheBlock, ...]:
+        grant = state.grant
         readonly = state.source[: len(grant.readonly_pages)]
         adopted = (*readonly, *state.issued)
         if attach is not None:
