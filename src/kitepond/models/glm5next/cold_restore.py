@@ -5,7 +5,7 @@
 from __future__ import annotations
 
 import hashlib
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from math import prod
 from types import MappingProxyType
@@ -102,6 +102,42 @@ def native_rank_rows(valid: int, role: CacheRole, rank: int) -> int:
     raise ValueError("Only native MLA and Indexer tensors have row frontiers")
 
 
+def native_rank_manifest(
+    layout: Glm5NextPDLayout,
+    rank: int,
+    layers: Iterable[tuple[CacheIdentity, int]],
+    part_bytes: int,
+) -> tuple[PartSpec, ...]:
+    """Plan the shared wire format for native rank sources and destinations."""
+    from kitepond.backends.fsl2 import PartSpec
+
+    if type(part_bytes) is not int or not 0 < part_bytes <= MAX_CHUNK_BYTES:
+        raise ValueError("GLM restore chunk exceeds the native byte limit")
+    parts = []
+    for identity, width in sorted(layers, key=lambda layer: part_role(layer[0])):
+        name = part_role(identity)
+        role = identity.cache_role
+        if role in ROW_WIDTHS:
+            step = part_bytes // width
+            if not step:
+                raise ValueError("GLM restore chunk cannot hold a native row")
+            total = native_rank_rows(layout.valid_tokens(identity), role, rank)
+            for start in range(0, total, step):
+                count = min(step, total - start)
+                parts.append(
+                    PartSpec(
+                        name, rank, start, (count, width), "torch.uint8", count * width
+                    )
+                )
+        else:
+            shape, dtype = STATE_FORMATS[role]
+            nbytes = prod(shape) * dtype.itemsize
+            if nbytes > part_bytes:
+                raise ValueError("GLM restore cannot split an exact native state")
+            parts.append(PartSpec(name, rank, 0, shape, str(dtype), nbytes))
+    return tuple(parts)
+
+
 class ColdRestoreLayout:
     """Resolve exact logical parts against one rank's reserved native storage."""
 
@@ -147,38 +183,10 @@ class ColdRestoreLayout:
 
     def manifest(self, *, part_bytes: int = MAX_CHUNK_BYTES) -> tuple[PartSpec, ...]:
         """Describe target native bytes without taking a reference to old storage."""
-        from kitepond.backends.fsl2 import PartSpec
-
-        if type(part_bytes) is not int or not 0 < part_bytes <= MAX_CHUNK_BYTES:
-            raise ValueError("GLM restore chunk exceeds the native byte limit")
-        parts = []
-        for name, layer in sorted(self.layers.items()):
-            role = layer.identity.cache_role
-            if role in ROW_WIDTHS:
-                width = layer.tensor.shape[-1]
-                step = part_bytes // width
-                if not step:
-                    raise ValueError("GLM restore chunk cannot hold a native row")
-                total = self._local_rows(layer.identity)
-                for start in range(0, total, step):
-                    count = min(step, total - start)
-                    parts.append(
-                        PartSpec(
-                            name,
-                            self.rank,
-                            start,
-                            (count, width),
-                            "torch.uint8",
-                            count * width,
-                        )
-                    )
-            else:
-                shape, dtype = STATE_FORMATS[role]
-                nbytes = prod(shape) * dtype.itemsize
-                if nbytes > part_bytes:
-                    raise ValueError("GLM restore cannot split an exact native state")
-                parts.append(PartSpec(name, self.rank, 0, shape, str(dtype), nbytes))
-        return tuple(parts)
+        widths = (
+            (layer.identity, layer.tensor.shape[-1]) for layer in self.layers.values()
+        )
+        return native_rank_manifest(self.layout, self.rank, widths, part_bytes)
 
     def _select(self, part: PartSpec) -> tuple[RestoreLayer, int | tuple]:
         identity = validate_part(part)
