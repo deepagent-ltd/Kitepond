@@ -21,7 +21,7 @@ from .glm_warm_decode_scheduler import GlmPublishedTerminalSource
 @dataclass
 class _Admission:
     request: Request
-    source: GlmPublishedTerminalSource
+    source: GlmPublishedTerminalSource | None
     offer: ColdPrefillOffer
     blocks: tuple | None = None
     reservation: MixedPrefillReservation | None = None
@@ -29,7 +29,14 @@ class _Admission:
 
     @property
     def deadline(self) -> int:
-        return min(self.offer.arm_deadline_ns, self.source.lease.identity.deadline_monotonic_ns)
+        deadline = self.offer.arm_deadline_ns
+        if self.source is not None:
+            deadline = min(deadline, self.source.lease.identity.deadline_monotonic_ns)
+        return deadline
+
+    @property
+    def imported_tokens(self) -> int:
+        return 0 if self.source is None else self.source.lease.requested_common_tokens
 
 
 class EarlyMixedPrefillAdmission:
@@ -38,6 +45,7 @@ class EarlyMixedPrefillAdmission:
             raise ValueError("Mixed P early allocation belongs to the actual P owner")
         self._scheduler = scheduler
         self._thread = get_ident()
+        self._dp_owner = role.dp_rank
         self._control = ColdPrefillControl(
             d_engine_id=role.d_engine_id, d_boot_id=role.d_boot_id,
             p_boot_id=role.p_boot_id, key=_read_cold_prefill_key(),
@@ -49,7 +57,7 @@ class EarlyMixedPrefillAdmission:
         if self._thread != get_ident():
             raise RuntimeError("Mixed P allocation belongs to its scheduler owner")
 
-    def authorize(self, request, source_wire, offer_wire):
+    def _require_fresh_request(self, request):
         self._require_owner()
         scheduler = self._scheduler
         if (
@@ -70,21 +78,37 @@ class EarlyMixedPrefillAdmission:
             raise ValueError("Mixed P requires a fresh native raw-token request and private transfer")
         if len(self._requests) >= scheduler.scheduler_config.max_num_seqs:
             raise BufferError("Mixed P scheduler reached its signed admission limit")
+    def _open_offer(self, request, envelope, epoch: int) -> ColdPrefillOffer:
+        prompt = ColdPrefillPrompt.from_tokens(
+            request.request_id, request.kv_transfer_params["transfer_id"],
+            epoch, list(request.prompt_token_ids),
+        )
+        return self._control.open_offer(envelope, prompt)
+
+    def authorize_cold(self, request, offer_wire):
+        self._require_fresh_request(request)
+        # The epoch is only a decoding hint until the entire offer verifies.
+        body = offer_wire.get("body") if type(offer_wire) is dict else None
+        raw_prompt = body.get("prompt") if type(body) is dict else None
+        epoch = raw_prompt.get("epoch") if type(raw_prompt) is dict else None
+        if type(epoch) is not int:
+            raise ValueError("Cold first P requires a signed D offer and epoch")
+        offer = self._open_offer(request, offer_wire, epoch)
+        self._requests[request.request_id] = _Admission(request, None, offer)
+
+    def authorize(self, request, source_wire, offer_wire):
+        self._require_fresh_request(request)
         source = self._messages.open("source", source_wire)
         lease = source.lease
         identity = lease.identity
         tokens = list(request.prompt_token_ids)
-        prompt = ColdPrefillPrompt.from_tokens(
-            request.request_id, request.kv_transfer_params["transfer_id"], identity.epoch + 1, tokens,
-        )
-        offer = self._control.open_offer(offer_wire, prompt)
+        offer = self._open_offer(request, offer_wire, identity.epoch + 1)
+        prompt = offer.prompt
         end = lease.requested_common_tokens
         if (
             (identity.source_engine_id, identity.source_boot_id) != self._control.d_identity
             or prompt.request_id == identity.request_id
             or prompt.transfer_id == identity.transfer_id
-            or offer.grant.prefix_tokens
-            or offer.grant.readonly_pages
             or not 0 < end < offer.imported_tokens
             or digest_tokens(tokens[:end]) != lease.prefix_sha256
             or tokens[end] != lease.next_token_id
@@ -101,7 +125,7 @@ class EarlyMixedPrefillAdmission:
 
     def waits_for_source(self, request):
         state = self._find(request)
-        return state is not None and state.reservation is None
+        return state is not None and state.source is not None and state.reservation is None
 
     def matched_tokens(self, request, local_tokens):
         state = self._find(request)
@@ -111,7 +135,7 @@ class EarlyMixedPrefillAdmission:
             raise ValueError("Mixed P cannot rematch this reserved or locally cached request")
         if state.deadline <= monotonic_ns():
             return None, False
-        return state.source.lease.requested_common_tokens, True
+        return state.imported_tokens, state.source is not None
 
     def record_allocation(self, request, blocks, external_tokens):
         state = self._find(request)
@@ -119,10 +143,13 @@ class EarlyMixedPrefillAdmission:
             return False
         if (
             type(blocks) is not KVCacheBlocks
-            or external_tokens != state.source.lease.requested_common_tokens
+            or external_tokens != state.imported_tokens
             or self._scheduler.requests.get(request.request_id) is not request
         ):
             raise ValueError("Mixed P allocator changed the imported frontier")
+        if state.source is None:
+            # Let native Mooncake enqueue the producer notification for local P.
+            return False
         observed = tuple(tuple(group) for group in blocks.blocks)
         if state.blocks is not None and not _same_blocks(state.blocks, observed):
             raise ValueError("Mixed P allocator changed the live destination")
@@ -135,7 +162,8 @@ class EarlyMixedPrefillAdmission:
         for state in self._requests.values():
             request = state.request
             if (
-                state.reservation is not None
+                state.source is None
+                or state.reservation is not None
                 or state.blocks is None
                 or request.status is not RequestStatus.WAITING_FOR_REMOTE_KVS
             ):
@@ -167,7 +195,7 @@ class EarlyMixedPrefillAdmission:
         try:
             return GlmK0Route.from_native_request(
                 request, state.offer.grant, ReadyTicket(state.offer.attempt, token_hex(16)),
-                imported_tokens=state.source.lease.requested_common_tokens,
+                imported_tokens=state.imported_tokens,
             )
         except BaseException:
             del params["do_remote_decode"]
@@ -189,10 +217,13 @@ class EarlyMixedPrefillAdmission:
         if state is None or state.deadline <= monotonic_ns():
             return None
         if (
-            not state.arm_started or state.reservation is None
+            (
+                state.source is not None
+                and (not state.arm_started or state.reservation is None)
+            )
             or state.offer.attempt != attempt
             or type(boundary) is not int or boundary != state.offer.imported_tokens
-            or type(owner) is not int or owner != state.reservation.owner
+            or type(owner) is not int or owner != self._dp_owner
         ):
             raise ValueError("Resident P READY lacks its exact producer boundary")
         from dataclasses import asdict
@@ -214,6 +245,7 @@ class EarlyMixedPrefillAdmission:
         state = self._requests.get(reservation.request_id)
         if (
             state is None
+            or state.source is None
             or state.arm_started
             or state.reservation != reservation
             or state.deadline <= monotonic_ns()
@@ -230,14 +262,14 @@ class EarlyMixedPrefillAdmission:
         now = monotonic_ns()
         return tuple(
             state.request.request_id for state in self._requests.values()
-            if not state.arm_started and state.deadline <= now
+            if not state.arm_started and not state.request.is_finished() and state.deadline <= now
         )
 
     def can_retire_unarmed(self, request):
         state = self._find(request)
         # Native Mooncake never saw an async load for the private request.
         # An attempted worker RPC, even one that timed out, kills this proof.
-        return state is not None and not state.arm_started
+        return state is not None and state.source is not None and not state.arm_started
 
     def unarmed(self, request_ids):
         self._require_owner()
