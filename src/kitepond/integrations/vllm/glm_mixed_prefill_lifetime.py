@@ -195,7 +195,7 @@ class MixedPrefillOwnerLifetime:
         # vLLM's BlockPool reserves block 0 as its null placeholder.
         return {block for group in reservation.groups for block in group.block_ids if block}
 
-    def observe(self, output: SchedulerOutput) -> None:
+    def observe(self, output: SchedulerOutput) -> MixedPrefillLifetime | None:
         if type(output) is not SchedulerOutput:
             raise ValueError("Mixed P requires the stock scheduler result")
         step = getattr(output.kv_connector_metadata, _METADATA, None)
@@ -228,6 +228,7 @@ class MixedPrefillOwnerLifetime:
             if len(next_held) > self._capacity:
                 raise ValueError("Mixed P native reservation capacity reached")
             self._held, self._sequence = next_held, step.sequence
+        return step
 
     def claim_metadata(
         self, reservation: MixedPrefillReservation, permit: TerminalReadPermit,
@@ -249,3 +250,11 @@ class MixedPrefillOwnerLifetime:
         with self._lock:
             saved = self._held.get(reservation.request_id)
             return saved is not None and saved.reservation == reservation and saved.cancelled
+
+    def retire_settled(self, reservation: MixedPrefillReservation) -> None:
+        """Retire a claimed allocation after the native scheduler has acknowledged it."""
+        with self._lock:
+            saved = self._held.get(reservation.request_id)
+            if saved is None or saved.reservation != reservation or not saved.claimed:
+                raise ValueError("Mixed P cannot retire an unclaimed native reservation")
+            del self._held[reservation.request_id]
