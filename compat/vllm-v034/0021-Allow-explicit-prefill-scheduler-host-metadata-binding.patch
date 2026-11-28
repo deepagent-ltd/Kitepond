@@ -1,0 +1,188 @@
+From 107392f3e5e4719dad50a04d468c4e3fa485c450 Mon Sep 17 00:00:00 2001
+From: deepagent-ai <deepagent-ai@deepagent.ltd>
+Date: Sat, 28 Nov 2026 14:08:55 +0000
+Subject: [PATCH] Bind explicit scheduler-owned HiSparse metadata before native
+ prefill admission
+
+---
+ vllm/v1/core/single_type_kv_cache_manager.py | 62 ++++++++++++++------
+ vllm/v1/hisparse/coordinator.py              | 24 ++++++--
+ 2 files changed, 63 insertions(+), 23 deletions(-)
+
+diff --git a/vllm/v1/core/single_type_kv_cache_manager.py b/vllm/v1/core/single_type_kv_cache_manager.py
+index 0121936..f82e553 100644
+--- a/vllm/v1/core/single_type_kv_cache_manager.py
++++ b/vllm/v1/core/single_type_kv_cache_manager.py
+@@ -3,7 +3,7 @@
+ import itertools
+ from abc import ABC, abstractmethod
+ from collections import defaultdict
+-from collections.abc import Sequence
++from collections.abc import Callable, Sequence
+ from dataclasses import dataclass
+ from typing import TYPE_CHECKING, ClassVar
+ 
+@@ -2226,6 +2226,9 @@ class SinkFullAttentionManager(FullAttentionManager):
+         assert sink_len is not None and sink_len > 0 and sink_len % self.block_size == 0
+ 
+ 
++HiSparseHostPoolProvider = Callable[[int, BlockPool], BlockPool]
++
++
+ @dataclass
+ class _AttachedHostBlocks:
+     blocks: tuple[KVCacheBlock, ...]
+@@ -2256,23 +2259,48 @@ class HiSparseSourceManager(FullAttentionManager):
+         self.new_block_ids = []
+         return []
+ 
+-    def bind_host_pool(self, num_blocks: int) -> None:
+-        """Replace the device pool this group was built with by a host one."""
++    def bind_host_pool(
++        self, num_blocks: int, *, provider: HiSparseHostPoolProvider | None = None
++    ) -> None:
++        """Bind host-tier scheduler metadata before this manager admits a request."""
+         device_pool = self.block_pool
+-        self.block_pool = SharedEventQueueBlockPool(
+-            num_gpu_blocks=num_blocks,
+-            enable_caching=self.enable_caching and self.kv_cache_spec.prefix_cacheable,
+-            hash_block_size=device_pool.hash_block_size,
+-            enable_kv_cache_events=device_pool.enable_kv_cache_events,
+-            metrics_collector=(
+-                KVCacheMetricsCollector(device_pool.metrics_collector.sample_rate)
+-                if device_pool.metrics_collector is not None
+-                else None
+-            ),
+-            medium=MEDIUM_CPU,
+-            event_owner=device_pool,
+-        )
+-        self._null_block = self.block_pool.null_block
++        if provider is None:
++            host_pool = SharedEventQueueBlockPool(
++                num_gpu_blocks=num_blocks,
++                enable_caching=(
++                    self.enable_caching and self.kv_cache_spec.prefix_cacheable
++                ),
++                hash_block_size=device_pool.hash_block_size,
++                enable_kv_cache_events=device_pool.enable_kv_cache_events,
++                metrics_collector=(
++                    KVCacheMetricsCollector(device_pool.metrics_collector.sample_rate)
++                    if device_pool.metrics_collector is not None
++                    else None
++                ),
++                medium=MEDIUM_CPU,
++                event_owner=device_pool,
++            )
++        else:
++            if (
++                self.req_to_blocks
++                or self.num_cached_block
++                or self._pending_cow_copies
++                or self._attached_host_blocks
++            ):
++                raise ValueError(
++                    "HiSparse cannot bind an external host pool after admission"
++                )
++            host_pool = provider(num_blocks, device_pool)
++            if (
++                not isinstance(host_pool, BlockPool)
++                or host_pool is device_pool
++                or host_pool.hash_block_size != device_pool.hash_block_size
++            ):
++                raise ValueError(
++                    "HiSparse host provider returned an invalid block pool"
++                )
++        self.block_pool = host_pool
++        self._null_block = host_pool.null_block
+ 
+     def _stage_external_host_blocks(
+         self,
+diff --git a/vllm/v1/hisparse/coordinator.py b/vllm/v1/hisparse/coordinator.py
+index 3c68c1a..cfa86cc 100644
+--- a/vllm/v1/hisparse/coordinator.py
++++ b/vllm/v1/hisparse/coordinator.py
+@@ -13,6 +13,7 @@ from vllm.v1.core.kv_cache_utils import (
+     KVCacheBlockCopy,
+ )
+ from vllm.v1.core.single_type_kv_cache_manager import (
++    HiSparseHostPoolProvider,
+     HiSparseHotManager,
+     HiSparseResidentManager,
+     HiSparseSourceManager,
+@@ -106,6 +107,7 @@ class HiSparseCoordinator:
+         *,
+         num_reprefillable_tokens: int,
+         import_step_tokens: int = 0,
++        host_pool_provider: HiSparseHostPoolProvider | None = None,
+     ) -> None:
+         # Spec decode step tokens an import needs beyond its sequence.
+         self.import_step_tokens = import_step_tokens
+@@ -130,8 +132,6 @@ class HiSparseCoordinator:
+             if isinstance(manager, HiSparseHotManager):
+                 hot_managers.append(manager)
+                 assert not group.host_resident
+-            if isinstance(manager, (HiSparseHotManager, HiSparseResidentManager)):
+-                manager.coordinator = self
+         self.resident_managers = tuple(resident_managers)
+         self.hot_managers = tuple(hot_managers)
+         self.host_manager: HiSparseSourceManager | None = None
+@@ -146,8 +146,6 @@ class HiSparseCoordinator:
+                     raise ValueError("HiSparse host group needs host capacity.")
+                 self.host_group_id = group_id
+                 self.host_manager = manager
+-                manager.coordinator = self
+-                manager.bind_host_pool(num_host_blocks)
+         self.gpu_pool: BlockPool | None = None
+         self.transition_watermark = 0
+         if self.resident_managers:
+@@ -200,6 +198,16 @@ class HiSparseCoordinator:
+         # Unpinned GPU block id -> (request, page) pairs still reading it.
+         self._owners: dict[int, set[tuple[str, int]]] = {}
+ 
++        if self.host_manager is not None:
++            assert kv_cache_config.hisparse_host_num_blocks is not None
++            self.host_manager.bind_host_pool(
++                kv_cache_config.hisparse_host_num_blocks,
++                provider=host_pool_provider,
++            )
++            self.host_manager.coordinator = self
++        for manager in (*self.hot_managers, *self.resident_managers):
++            manager.coordinator = self
++
+     def _get_request_state(self, request_id: str) -> _HiSparseRequestState:
+         state = self.request_states.get(request_id)
+         if state is None:
+@@ -1064,17 +1072,20 @@ def get_hisparse_coordinator(
+     kv_cache_manager: "KVCacheManager",
+     *,
+     import_step_tokens: int | None = None,
++    host_pool_provider: HiSparseHostPoolProvider | None = None,
+ ) -> HiSparseCoordinator:
+     """Return the coordinator shared by a KV cache manager's HiSparse groups.
+ 
+-    Built on first call and memoised on the HiSparse managers it binds itself
+-    to. Must run before the first request is admitted.
++    The caller can provide an external host metadata pool on the first call,
++    before any request is admitted. Later callers reuse that coordinator.
+     """
+     managers = tuple(kv_cache_manager.coordinator.single_type_managers)
+     for manager in managers:
+         coordinator = getattr(manager, "coordinator", None)
+         if coordinator is not None:
+             assert isinstance(coordinator, HiSparseCoordinator)
++            if host_pool_provider is not None:
++                raise ValueError("HiSparse already bound a host metadata pool")
+             assert import_step_tokens in (None, coordinator.import_step_tokens)
+             return coordinator
+     coordinator = HiSparseCoordinator(
+@@ -1083,6 +1094,7 @@ def get_hisparse_coordinator(
+         kv_cache_manager.max_model_len,
+         num_reprefillable_tokens=kv_cache_manager.coordinator.num_reprefillable_tokens,
+         import_step_tokens=import_step_tokens or 0,
++        host_pool_provider=host_pool_provider,
+     )
+     if coordinator.host_manager is None:
+         raise ValueError("No HiSparse cache group is configured.")
+-- 
+2.43.0
+
