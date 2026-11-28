@@ -330,11 +330,19 @@ class HiSparseConnector(NativeHiSparseConnector):
         self._require_scheduler_owner()
         state = self._state(request)
         if state is None:
-            params = request.kv_transfer_params or {}
-            if (
-                self._completion_routing_enabled
-                and self.stage == "decode"
-                and params.get("do_remote_prefill") is True
+            if not self._completion_routing_enabled or self.stage != "decode":
+                return None, False
+            # A plain decode-side request uses the native local scheduler and
+            # needs no staged transfer. Explicit remote prefill keeps its own
+            # admission path through the named connector.
+            params = request.kv_transfer_params
+            if params is None:
+                return 0, False
+            if not isinstance(params, Mapping):
+                return None, False
+            remote_prefill = params.get("do_remote_prefill")
+            if not params or remote_prefill is True or (
+                remote_prefill is False and len(params) == 1
             ):
                 return 0, False
             return None, False
