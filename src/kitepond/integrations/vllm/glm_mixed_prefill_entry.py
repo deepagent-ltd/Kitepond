@@ -25,6 +25,11 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
+    from .glm_mixed_prefill_receive import _BoundPrefillRestore
+    from .glm_mixed_return_state import MixedPrefillReservation
+    from .glm_terminal_manifest import GlmTerminalCheckpointVerifier, GlmTerminalManifest
+    from .terminal_checkpoint import TerminalPinLease, TerminalReadPermit
+
 
 _WINDOW = "kitepond_glm_window"
 _FIELDS = {"p_engine_id", "p_boot_id", "d_engine_id", "d_boot_id", "decode_host",
@@ -170,6 +175,25 @@ class GlmResidentPrefillWorker(Worker):
         if self.kitepond_mixed_prefill_owner_identity() is None:
             raise ValueError("Mixed P lifecycle belongs to another native replica")
         self._resident_lifetime.observe(output)
+
+    def prepare_mixed_prefill_restore(
+        self,
+        reservation: MixedPrefillReservation,
+        lease: TerminalPinLease,
+        permit: TerminalReadPermit,
+        manifest: GlmTerminalManifest,
+        verifier: GlmTerminalCheckpointVerifier,
+    ) -> _BoundPrefillRestore:
+        """Bind the real worker's destination pages without starting native writes."""
+        from .glm_mixed_prefill_receive import bind_native_mixed_prefill_restore
+
+        role = self.kitepond_mixed_prefill_owner_identity()
+        if role is None:
+            raise ValueError("Mixed P restore belongs to another native replica")
+        return bind_native_mixed_prefill_restore(
+            role, self.model_runner, get_kv_transfer_group(),
+            reservation, lease, permit, manifest, verifier,
+        )
 
     def execute_model(self, *args, **kwargs):
         raise RuntimeError("Mixed GLM P request ownership transfer is unavailable")
