@@ -11,8 +11,9 @@ from typing import TYPE_CHECKING
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
     MooncakeConnectorMetadata,
 )
-from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_manager import KVCacheBlocks, KVCacheManager
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import Request, RequestStatus
 
 from kitepond.core.readiness import ReadyAttempt, _digest
@@ -75,6 +76,34 @@ def reserve_mixed_prefill(
     return MixedPrefillReservation(
         request.request_id, role.worker_engine_id, role.p_boot_id, role.prefill_dp_owner,
         lease.sha256, boundary, tuple(groups), attempt,
+    )
+
+
+def reserve_parked_mixed_prefill(
+    scheduler: Scheduler, request_id: str, lease: TerminalPinLease, attempt: ReadyAttempt,
+) -> MixedPrefillReservation:
+    """Read the exact allocation behind a live native parked P request."""
+    from .glm_mixed_prefill_entry import MixedPrefillRole
+
+    if not isinstance(scheduler, Scheduler) or type(lease) is not TerminalPinLease:
+        raise ValueError("Mixed P requires the native scheduler and terminal lease")
+    role = MixedPrefillRole.from_config(scheduler.vllm_config)
+    request = scheduler.requests.get(request_id)
+    manager = scheduler.kv_cache_manager
+    if (
+        not role.is_owner
+        or type(manager) is not KVCacheManager
+        or scheduler.cache_config.enable_prefix_caching
+        or request is None
+        or request.status is not RequestStatus.WAITING_FOR_REMOTE_KVS
+        or request.num_computed_tokens != lease.requested_common_tokens
+        or request_id in scheduler.deferred_loads
+        or request_id in scheduler.finished_recving_kv_req_ids
+        or request_id in scheduler.failed_recving_kv_req_ids
+    ):
+        raise ValueError("Mixed P has no unfinished native parked allocation")
+    return reserve_mixed_prefill(
+        role, request, lease, attempt, manager.get_blocks(request_id), manager.kv_cache_config,
     )
 
 
