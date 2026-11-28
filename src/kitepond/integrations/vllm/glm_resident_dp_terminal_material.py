@@ -346,6 +346,14 @@ class ResidentDpMaterialCustody:
             new.epoch,
         ) != (old.request_id, old.transfer_id, old.epoch)
 
+    def abandon_unaccepted(self) -> bool:
+        # A forward owner whose decode request never sampled has no
+        # asynchronous material copies to drain.
+        if self._used or self._source is not None or self._opened is not None:
+            return False
+        self._used = True
+        return True
+
     def capture(self, frame) -> ResidentDpTerminalOffer:
         if self._used:
             raise ValueError(
