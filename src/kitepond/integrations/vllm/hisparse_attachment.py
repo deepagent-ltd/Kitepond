@@ -175,13 +175,21 @@ class HiSparseConnector(NativeHiSparseConnector):
             return
         if manager is None or self._manager is not None:
             raise ValueError("HiSparse attachment requires one native cache manager")
+        assert self.connector_scheduler is not None
+        import_step_tokens = self.connector_scheduler.import_step_tokens
         if self.stage == "prefill":
             self._borrowed = bind_prefill_host(
-                manager, engine_id=self._engine_id, boot_id=self._boot_id
+                manager,
+                engine_id=self._engine_id,
+                boot_id=self._boot_id,
+                import_step_tokens=import_step_tokens,
             )
         else:
             self.authority = bind_decode_host(
-                manager, engine_id=self._engine_id, boot_id=self._boot_id
+                manager,
+                engine_id=self._engine_id,
+                boot_id=self._boot_id,
+                import_step_tokens=import_step_tokens,
             )
         super().bind_kv_cache_manager(manager)
         self._manager = manager
