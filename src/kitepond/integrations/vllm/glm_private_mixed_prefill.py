@@ -7,11 +7,17 @@ from copy import deepcopy
 from dataclasses import dataclass, replace
 from importlib.metadata import version
 
+from kitepond.core.readiness import ReadyAttempt, _digest
+from kitepond.models.glm5next.fingerprint import config_fingerprint
+from vllm import envs
 from vllm.distributed.kv_transfer import get_kv_transfer_group
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.request import RequestStatus
+from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu_worker import Worker
 
+from .glm_k0_runtime import GlmK0PrefillRuntime
+from .glm_k0_worker import GlmK0MTP
 from .glm_mixed_prefill_completion import MixedPrefillSchedulerCompletions
 from .glm_mixed_prefill_entry import (
     PRIVATE_EARLY_ALLOCATION,
@@ -25,6 +31,8 @@ from .glm_mixed_prefill_state_restore import plan_terminal_state_restore
 from .glm_private_mixed_prefill_connector import MooncakeConnector as EarlyMooncakeConnector
 
 _ENABLED = "kitepond_glm_private_mixed_prefill"
+_PRODUCER = "kitepond_glm_private_mixed_resident_producer"
+_BOUNDARY_METHOD = "kitepond_private_mixed_resident_boundary"
 _MODULE = "kitepond.integrations.vllm.glm_private_mixed_prefill"
 _WORKER = f"{_MODULE}.GlmPrivateMixedPrefillWorker"
 _SCHEDULER = f"{_MODULE}.GlmPrivateMixedPrefillScheduler"
@@ -37,9 +45,12 @@ _OWNER_METHODS = (
 )
 
 
-def configure_private_mixed_prefill(config, *, early_allocation: bool = False):
+def configure_private_mixed_prefill(
+    config, *, early_allocation: bool = False, resident_producer: bool = False,
+):
     """Select the two exact factory classes before spawning the isolated P engine."""
     window = config.additional_config.get("kitepond_glm_window")
+    host = config.additional_config.get("kitepond_glm_host", {})
     if (
         version("vllm") != "0.34.0"
         or not callable(getattr(Scheduler, "get_worker_startup_callback", None))
@@ -47,6 +58,12 @@ def configure_private_mixed_prefill(config, *, early_allocation: bool = False):
         or config.additional_config.get(_ENABLED) is not None
         or PRIVATE_EARLY_ALLOCATION in config.additional_config
         or type(early_allocation) is not bool
+        or _PRODUCER in config.additional_config
+        or type(resident_producer) is not bool
+        or (resident_producer and (
+            not early_allocation or not isinstance(host, dict)
+            or not _digest(host.get("model_sha256"))
+        ))
         or (early_allocation and (
             config.kv_transfer_config is None
             or config.kv_transfer_config.kv_connector_module_path is not None
@@ -62,6 +79,8 @@ def configure_private_mixed_prefill(config, *, early_allocation: bool = False):
     if early_allocation:
         config.additional_config[PRIVATE_EARLY_ALLOCATION] = True
         config.kv_transfer_config.kv_connector_module_path = EarlyMooncakeConnector.__module__
+    if resident_producer:
+        config.additional_config[_PRODUCER] = True
     config.parallel_config.worker_cls = _WORKER
     config.scheduler_config.scheduler_cls = _SCHEDULER
     return config
@@ -86,10 +105,40 @@ class _StartedPrefill:
     attached: bool
 
 
+class _ResidentK0ModelRunner(GPUModelRunner):
+    def __init__(self, config, device):
+        host = config.additional_config["kitepond_glm_host"]
+        self.kitepond_k0 = GlmK0PrefillRuntime(
+            host["model_sha256"],
+            config_fingerprint(config.model_config.hf_text_config.to_dict()),
+        )
+        super().__init__(config, device)
+
+    def _make_speculator(self):
+        return GlmK0MTP(self.vllm_config, self.device, self.kitepond_k0)
+
+
 class GlmPrivateMixedPrefillWorker(GlmResidentPrefillWorker):
     """A separately selected experimental worker, after its EngineCore grants startup."""
 
     _private_started: _StartedPrefill | None = None
+
+    def _make_resident_model_runner(self):
+        if self.vllm_config.additional_config.get(_PRODUCER) is True:
+            return _ResidentK0ModelRunner(self.vllm_config, self.device)
+        return super()._make_resident_model_runner()
+
+    def execute_dummy_batch(self) -> None:
+        if self.vllm_config.additional_config.get(_PRODUCER) is not True:
+            return super().execute_dummy_batch()
+        speculator = self.model_runner.speculator
+        if type(speculator) is not GlmK0MTP or speculator._serving_dp_dummy:
+            raise RuntimeError("Resident K0 P cannot enter a foreign native DP dummy")
+        speculator._serving_dp_dummy = True
+        try:
+            super().execute_dummy_batch()
+        finally:
+            speculator._serving_dp_dummy = False
 
     def kitepond_start_private_mixed_prefill(self, worker_id, boot_id, dp_rank):
         role = _private_role(self.vllm_config)
@@ -99,7 +148,19 @@ class GlmPrivateMixedPrefillWorker(GlmResidentPrefillWorker):
         ) != (role.worker_engine_id, role.p_boot_id, role.dp_rank):
             raise ValueError("Private mixed P startup changed its native owner")
         if role.is_owner:
-            self.bind_mixed_prefill_runner_bridge()
+            bridge = self.bind_mixed_prefill_runner_bridge()
+            if self.vllm_config.additional_config.get(_PRODUCER) is True:
+                connector = bridge.kv_connector
+                if type(connector) is not EarlyMooncakeConnector or type(self.model_runner) is not _ResidentK0ModelRunner:
+                    raise ValueError("Resident K0 source needs the selected native worker and connector")
+                connector.bind_resident_source(
+                    self.model_runner, role, self._resident_control_scopes,
+                    timeout=float(envs.VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT),
+                )
+                bridge.enable_resident_producer()
+                self.model_runner.kitepond_k0.bind_warm_import_verifier(
+                    bridge.require_resident_warm_import,
+                )
         self._private_started = _StartedPrefill(worker_id, boot_id, dp_rank, role.is_owner)
         return self._private_started
 
@@ -129,6 +190,15 @@ class GlmPrivateMixedPrefillWorker(GlmResidentPrefillWorker):
         bridge.acknowledge(proof)
         return proof
 
+    def kitepond_private_mixed_resident_boundary(self, attempt):
+        role, bridge = self._private_bridge()
+        if self.vllm_config.additional_config.get(_PRODUCER) is not True:
+            raise ValueError("Resident K0 P has no armed producer")
+        boundary = bridge.kv_connector.resident_boundary(attempt)
+        if boundary is None:
+            return None
+        return _ResidentBoundary(role.worker_engine_id, role.p_boot_id, role.dp_rank, attempt, boundary)
+
     def kitepond_private_mixed_cancel_started(self, reservation):
         _, bridge = self._private_bridge()
         bridge.cancel_started(reservation)
@@ -144,6 +214,15 @@ class GlmPrivateMixedPrefillWorker(GlmResidentPrefillWorker):
         return proof
 
 
+@dataclass(frozen=True)
+class _ResidentBoundary:
+    engine_id: str
+    boot_id: str
+    owner: int
+    attempt: ReadyAttempt
+    tokens: int
+
+
 class GlmPrivateMixedPrefillScheduler(Scheduler):
     """Authorize and advance only the selected DP replica's mixed P returns."""
 
@@ -157,13 +236,30 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
         self._private_inflight = {}
         self._private_sequence = 0
         self._private_early = None
+        self._private_producer = vllm_config.additional_config.get(_PRODUCER) is True
+        if self._private_producer and vllm_config.additional_config.get(PRIVATE_EARLY_ALLOCATION) is not True:
+            raise ValueError("Resident K0 producer requires private early allocation")
         if self._private_role.is_owner and vllm_config.additional_config.get(PRIVATE_EARLY_ALLOCATION):
             from .glm_private_mixed_prefill_admission import EarlyMixedPrefillAdmission
 
             if type(self.connector) is not EarlyMooncakeConnector:
                 raise ValueError("Private mixed P lacks its configured native allocation connector")
             self._private_early = EarlyMixedPrefillAdmission(self, self._private_role)
-            self.connector.bind_early_admission(self._private_early)
+            self.connector.bind_early_admission(
+                self._private_early,
+                producer_ready=self._resident_ready if self._private_producer else None,
+            )
+
+    def _resident_ready(self, request, attempt):
+        result = self._call(_BOUNDARY_METHOD, attempt)
+        if result is None:
+            return None
+        role = self._private_role
+        if type(result) is not _ResidentBoundary or (
+            result.engine_id, result.boot_id, result.owner, result.attempt,
+        ) != (role.worker_engine_id, role.p_boot_id, role.dp_rank, attempt):
+            raise ValueError("Resident P READY returned a foreign native producer identity")
+        return self._private_early.producer_ready(request, attempt, result.tokens, result.owner)
 
     def get_worker_startup_callback(self):
         return self._start_private_worker
@@ -177,7 +273,10 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
         self._private_ack = result[0]
 
     def get_owner_worker_control_registration(self):
-        return (_OWNER_METHODS, self._bind_private_worker) if self._private_role.is_owner else None
+        if not self._private_role.is_owner:
+            return None
+        methods = _OWNER_METHODS + ((_BOUNDARY_METHOD,) if self._private_producer else ())
+        return methods, self._bind_private_worker
 
     def _bind_private_worker(self, rpc):
         if self._private_rpc is not None or self._private_ack is None or not self._private_ack.attached:
@@ -191,6 +290,11 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
         if type(results) is not list or len(results) != 1:
             raise ValueError("Private mixed P worker controls need exactly one local TP1 result")
         return results[0]
+
+    def add_request(self, request):
+        if self._private_producer:
+            raise ValueError("Resident K0 P requires its signed continuation ingress")
+        return super().add_request(request)
 
     def add_private_mixed_prefill(self, request, source_wire, offer_wire):
         """Admit one real native Request using the D source and forward grant."""

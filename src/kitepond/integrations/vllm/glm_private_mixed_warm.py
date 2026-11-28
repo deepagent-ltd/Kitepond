@@ -55,10 +55,14 @@ class GlmPrivateMixedWarmIngress:
         ):
             raise ValueError("Mixed P warm ingress needs one native raw-token request")
         tokens = list(request.prompt_token_ids)
-        prompt = ColdPrefillPrompt.from_tokens(
-            request_id, request.kv_transfer_params.get("transfer_id"),
-            transfer.lease.identity.epoch + 1, tokens,
-        )
+        prompt = None
+        if getattr(self._scheduler, "_private_producer", False):
+            prompt = self._scheduler.connector.admitted_producer_prompt(request)
+        if prompt is None:
+            prompt = ColdPrefillPrompt.from_tokens(
+                request_id, request.kv_transfer_params.get("transfer_id"),
+                transfer.lease.identity.epoch + 1, tokens,
+            )
         offer = self._control.open_offer(offer_wire, prompt)
         if (
             offer.attempt != destination.forward_attempt

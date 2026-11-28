@@ -65,6 +65,23 @@ class MixedPrefillRunnerBridge(KVConnector):
         self._active, self._transport = native, transport
         self._thread = get_ident()
         self._armed: dict[str, _ArmedRestore] = {}
+        self._resident_resumptions: dict[str, tuple] | None = None
+
+    def enable_resident_producer(self) -> None:
+        self._require_owner()
+        if self._resident_resumptions is not None:
+            raise ValueError("Mixed P resident producer is already enabled")
+        self._resident_resumptions = {}
+
+    def require_resident_warm_import(self, route) -> None:
+        self._require_owner()
+        resumptions = self._resident_resumptions
+        request_id = route.ticket.attempt.request_id
+        if resumptions is None or resumptions.get(request_id) != (
+            route.ticket.attempt, route.imported_tokens,
+        ):
+            raise ValueError("Resident K0 P lacks the acknowledged exact warm import")
+        del resumptions[request_id]
 
     def _require_owner(self) -> None:
         if get_ident() != self._thread:
@@ -98,6 +115,11 @@ class MixedPrefillRunnerBridge(KVConnector):
             if (not can_resume or slot.cancelled or not slot.acknowledged
                 or slot.reported is None or not slot.reported.ready):
                 raise ValueError("Mixed P cannot resume before its four fenced rank acknowledgments")
+            if self._resident_resumptions is not None:
+                reservation = slot.bound.plan.reservation
+                self._resident_resumptions[request_id] = (
+                    reservation.forward_attempt, reservation.boundary,
+                )
         step = self._transport.observe_after_native_zero(output)
         if step is not None:
             for reservation in step.cancelling:
@@ -217,7 +239,10 @@ class MixedPrefillRunnerBridge(KVConnector):
         return self._active.finish_forward()
 
     def finalize_step(self):
-        return self._active.finalize_step()
+        result = self._active.finalize_step()
+        if self._resident_resumptions:
+            raise ValueError("Resident K0 P did not consume the resumed request")
+        return result
 
     def set_disabled(self, disabled):
         return self._active.set_disabled(disabled)

@@ -43,6 +43,8 @@ def reserve_mixed_prefill(
         raise ValueError("Mixed P reservation needs its native lease and block handles")
     source = lease.identity
     boundary = lease.requested_common_tokens
+    params = request.kv_transfer_params or {}
+    prompt_boundary = request.num_prompt_tokens - int(params.get("_p_side_truncated") is not True)
     if (
         not role.is_owner
         or type(request) is not Request
@@ -54,7 +56,7 @@ def reserve_mixed_prefill(
         != (request.request_id, (request.kv_transfer_params or {}).get("transfer_id"), source.epoch + 1)
         or request.request_id == source.request_id
         or attempt.transfer_id == source.transfer_id
-        or not 0 < boundary < request.num_prompt_tokens - 1
+        or not 0 < boundary < prompt_boundary
         or len(blocks.blocks) != len(cache.kv_cache_groups)
     ):
         raise ValueError("Mixed P reservation changed its native waiting request or source")
