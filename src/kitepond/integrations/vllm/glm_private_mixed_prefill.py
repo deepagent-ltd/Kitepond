@@ -194,7 +194,7 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
             raise ValueError("Private mixed P worker did not acknowledge unopened retirement")
         self._private_completions.retire(proof)
         del self._private_queued[request_id]
-        return True
+        return proof
 
     def schedule(self, *args, **kwargs):
         output = super().schedule(*args, **kwargs)
