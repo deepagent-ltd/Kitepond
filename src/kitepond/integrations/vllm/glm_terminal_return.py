@@ -8,6 +8,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from threading import get_ident
 from typing import TYPE_CHECKING, Literal
+from weakref import ReferenceType
 
 import torch
 from kitepond.backends.fsl2 import digest
@@ -134,7 +135,8 @@ class PrefillTerminalReservation:
                     "Native P terminal return cache group has no reservation"
                 )
             if group.host_resident:
-                pool = blocks[0].pool
+                pool_ref = blocks[0].pool
+                pool = pool_ref() if isinstance(pool_ref, ReferenceType) else None
                 if (
                     not isinstance(pool, BorrowedHostMetadata)
                     or (pool.engine_id, pool.boot_id)
