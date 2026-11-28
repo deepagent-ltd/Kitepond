@@ -15,7 +15,7 @@ from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector, KVConnector
 from .glm_mixed_prefill_entry import MixedPrefillRole
 from .glm_mixed_prefill_receive import _BoundPrefillRestore
 from .glm_mixed_prefill_transport import MixedPrefillCompletion, NativeMixedPrefillTransport
-from .glm_mixed_return_state import MixedPrefillReservation
+from .glm_mixed_return_state import MixedPrefillNeverOpened, MixedPrefillReservation
 
 
 @dataclass(frozen=True)
@@ -31,13 +31,6 @@ class MixedPrefillWorkerProofs(KVConnectorWorkerMetadata):
             if previous != proof:
                 raise ValueError("Mixed P worker completion changed during aggregation")
         return MixedPrefillWorkerProofs(tuple(proofs.values()))
-
-
-@dataclass(frozen=True)
-class MixedPrefillNeverOpened:
-    request_id: str
-    reservation_sha256: str
-    permit_sha256: str
 
 
 @dataclass
