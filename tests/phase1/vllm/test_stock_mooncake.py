@@ -24,6 +24,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.base import (
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_connector
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
 from vllm.sampling_params import SamplingParams
+from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
 from vllm.v1.core.kv_cache_utils import KVCacheBlock
 from vllm.v1.core.sched.output import SchedulerOutput
@@ -135,6 +136,9 @@ class StockMooncakeTest(unittest.TestCase):
     def worker(self, config, cache):
         config.model_config = SimpleNamespace(
             use_mla=False, get_total_num_kv_heads=lambda: 1
+        )
+        resolve_kv_cache_layout(
+            config, [["LBNHC"]], [group.kv_cache_spec for group in cache.kv_cache_groups]
         )
         with (
             patch.object(torch.accelerator, "current_device_index", return_value=0),

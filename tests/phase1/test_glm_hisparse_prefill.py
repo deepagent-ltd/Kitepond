@@ -18,6 +18,7 @@ from vllm.v1.attention.backends.mla.flashinfer_mla_sparse import (
     FlashInferMLASparseMetadata,
 )
 from vllm.v1.attention.backends.mla.index_group import HiSparseMLAIndexGroup
+from vllm.v1.hisparse.backend import CUDAHiSparseBackend
 from vllm.v1.hisparse.runtime import HiSparseCacheHandle, HiSparseRuntime
 
 
@@ -86,6 +87,8 @@ def native_layer(monkeypatch):
         source = torch.zeros((5, 256, width), dtype=torch.uint8)
         backing = torch.zeros(5 * 256 * width, dtype=torch.int8)
         runtime = object.__new__(HiSparseRuntime)
+        runtime.backend = CUDAHiSparseBackend()
+        runtime.cache_ops = runtime.backend.create_cache_ops(runtime)
         runtime._host_cache = source.view(-1, width)
         runtime.row_width = width
         runtime.kv_dtype = torch.uint8
