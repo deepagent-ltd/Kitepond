@@ -4,9 +4,10 @@
 from dataclasses import asdict
 
 from kitepond.models.glm5next.frontier import digest as digest_tokens
+from vllm.v1.request import Request, RequestStatus
+from vllm.v1.token_buffer import TokenBuffer
 
-from .glm_cold_prefill_admission import ColdPrefillControl
-from .glm_cold_prefill_scheduler import _native_prompt
+from .glm_cold_prefill_admission import ColdPrefillControl, ColdPrefillPrompt
 from .glm_mixed_return_state import MixedPrefillReservation
 from .glm_private_mixed_prefill import GlmPrivateMixedPrefillScheduler
 from .glm_terminal_manifest import GlmTerminalCheckpointVerifier
@@ -40,18 +41,30 @@ class GlmPrivateMixedWarmIngress:
         destination = transfer.destination
         request = self._scheduler.requests.get(request_id)
         if (
-            request is None or destination.request_id != request_id
+            type(request) is not Request or request.status is not RequestStatus.WAITING_FOR_REMOTE_KVS
+            or destination.request_id != request_id
             or (source.lease, source.manifest) != (transfer.lease, transfer.manifest)
         ):
             raise ValueError("Mixed P warm ingress changed the actual native request source")
         boundary = transfer.lease.requested_common_tokens
-        prompt = _native_prompt(request, transfer.lease.identity.epoch + 1)
+        if (
+            type(request.prompt_token_ids) not in (list, TokenBuffer)
+            or request.prompt_embeds is not None or request.prompt_is_token_ids is not None
+            or request.resumable or type(request.kv_transfer_params) is not dict
+            or len(request.prompt_token_ids) != request.num_prompt_tokens
+        ):
+            raise ValueError("Mixed P warm ingress needs one native raw-token request")
+        tokens = list(request.prompt_token_ids)
+        prompt = ColdPrefillPrompt.from_tokens(
+            request_id, request.kv_transfer_params.get("transfer_id"),
+            transfer.lease.identity.epoch + 1, tokens,
+        )
         offer = self._control.open_offer(offer_wire, prompt)
         if (
             offer.attempt != destination.forward_attempt
             or not 0 < boundary < prompt.tokens - 1
-            or digest_tokens(request.prompt_token_ids[:boundary]) != transfer.lease.prefix_sha256
-            or request.prompt_token_ids[boundary] != transfer.lease.next_token_id
+            or digest_tokens(tokens[:boundary]) != transfer.lease.prefix_sha256
+            or tokens[boundary] != transfer.lease.next_token_id
         ):
             raise ValueError("Mixed P warm ingress changed the native continuation frontier")
         return self._scheduler.stage_private_mixed_prefill(
