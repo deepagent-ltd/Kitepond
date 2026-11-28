@@ -28,6 +28,17 @@ _P_OPERATIONS = {
 }
 
 
+def _appointed_owner(config):
+    from .glm_private_mixed_prefill import _PRODUCER
+
+    options = getattr(config, "additional_config", None)
+    if type(options) is not dict or options.get(_PRODUCER) is not True:
+        return None
+    window = options.get("kitepond_glm_window")
+    owner = window.get("prefill_dp_owner") if type(window) is dict else None
+    return owner if type(owner) is int and owner in _NATIVE_RANKS else None
+
+
 class _OwnerTransport:
     def __init__(self, client, *, namespace, owner):
         from vllm.v1.engine.core_client import DPLBAsyncMPClient
@@ -38,6 +49,7 @@ class _OwnerTransport:
             or namespace != NAMESPACE
             or type(owner) is not int
             or owner not in _NATIVE_RANKS
+            or _appointed_owner(client.vllm_config) != owner
             or tuple(client.engine_ranks_managed) != _NATIVE_RANKS
             or tuple(client.core_engines)
             != tuple(rank.to_bytes(2, "little") for rank in _NATIVE_RANKS)
@@ -75,6 +87,9 @@ async def mixed_prefill_ingress(request, call_next):
 
     value = os.environ.get(_OWNER_ENV)
     if value not in {"0", "1", "2", "3"}:
+        return _reject(503, "mixed_prefill_owner_unavailable")
+    engine = getattr(request.app.state, "engine_client", None)
+    if _appointed_owner(getattr(engine, "vllm_config", None)) != int(value):
         return _reject(503, "mixed_prefill_owner_unavailable")
     if path == "/v1/completions":
         if not _is_direct_local(request):
