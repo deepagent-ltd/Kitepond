@@ -57,7 +57,8 @@ class MixedPrefillCompletion:
     def check(self, plan: TerminalStatePlan, permit: TerminalReadPermit) -> None:
         reservation = plan.reservation
         if (
-            type(self.ranks) is not tuple
+            tuple(attempt.rank for attempt in plan.attempts) != (0, 1, 2, 3)
+            or type(self.ranks) is not tuple
             or any(type(item) is not FencedRankWindows for item in self.ranks)
             or tuple(item.attempt for item in self.ranks) != plan.attempts
             or (self.request_id, self.reservation_sha256, self.permit_sha256)
@@ -86,6 +87,7 @@ async def receive_mixed_prefill_windows(
     reservation = plan.reservation
     if (
         asyncio.get_running_loop() is not native.receiver_loop
+        or native.engine_id != reservation.engine_id
         or type(timeout) not in (int, float)
         or not 0 < timeout <= 60
         or type(source_engine_id) is not str
@@ -228,7 +230,8 @@ class NativeMixedPrefillTransport:
                 raise ValueError("Mixed P already owns another active destination")
             return
         zero = self._zero.get(req_id)
-        if zero is None or zero[0] != reservation or not 0 < timeout <= 60:
+        if (zero is None or zero[0] != reservation
+            or type(timeout) not in (int, float) or not 0 < timeout <= 60):
             raise ValueError("Mixed P transfer has no exact native zero event")
         copy_stream = torch.cuda.Stream(device=self._compute_stream.device)
         pool = mooncake_receive_pool(self._native.engine, 2)
