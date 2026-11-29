@@ -158,6 +158,36 @@ def _configure_dcp8_speculation(args: argparse.Namespace, *, full_glm: bool = Fa
         )
 
 
+def _configure_dcp8_cache(args: argparse.Namespace, kind: CheckpointKind) -> None:
+    full_glm = kind == CheckpointKind.MODEL_OPT_MIXED
+    enable_apc = args.enable_prefix_caching is True
+    if enable_apc and (
+        kind != CheckpointKind.FLASH_NVFP4
+        or args.speculative_config is None
+        or (args.max_num_seqs or 0) > 16
+    ):
+        raise ValueError(
+            "DCP8 APC requires GLM-5.3-Flash NVFP4 with native MTP3 "
+            "and at most 16 concurrent sequences."
+        )
+    _configure_dcp8_speculation(args, full_glm=full_glm)
+    _require(
+        args,
+        block_size=64 if full_glm else 256,
+        cp_kv_cache_interleave_size=4,
+        dcp_comm_backend="ag_rs",
+        distributed_executor_backend="mp",
+        enable_prefix_caching=enable_apc,
+        enable_extensible_kv_cache=False,
+    )
+    if enable_apc:
+        if args.mamba_cache_mode in (None, "none"):
+            args.mamba_cache_mode = "align"
+        _require(args, mamba_cache_mode="align", mamba_block_size=256)
+    else:
+        _require(args, mamba_cache_mode="none")
+
+
 def _prepare_serve(args: argparse.Namespace) -> None:
     from vllm.config.attention import AttentionConfig, HiSparseConfig
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -216,17 +246,7 @@ def _prepare_serve(args: argparse.Namespace) -> None:
     _require(args, enable_expert_parallel=True, data_parallel_size_local=dp)
     _require(args, kv_cache_dtype="fp8_ds_mla" if dcp == 8 else "fp8")
     if dcp == 8:
-        _configure_dcp8_speculation(args, full_glm=full_glm)
-        _require(
-            args,
-            block_size=64 if full_glm else 256,
-            cp_kv_cache_interleave_size=4,
-            dcp_comm_backend="ag_rs",
-            distributed_executor_backend="mp",
-            enable_prefix_caching=False,
-            enable_extensible_kv_cache=False,
-            mamba_cache_mode="none",
-        )
+        _configure_dcp8_cache(args, model.kind)
 
     attention = args.attention_config
     if full_glm:

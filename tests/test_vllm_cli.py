@@ -3,7 +3,8 @@ from argparse import Namespace
 from dataclasses import dataclass
 from unittest import TestCase
 
-from kitepond.vllm_cli import _configure_dcp8_speculation
+from kitepond.checkpoints import CheckpointKind
+from kitepond.vllm_cli import _configure_dcp8_cache, _configure_dcp8_speculation
 
 
 @dataclass
@@ -86,3 +87,43 @@ class DCP8SpeculationTests(TestCase):
                 ValueError, "requires --speculative-config"
             ):
                 _configure_dcp8_speculation(arguments(**{key: value}))
+
+
+class DCP8CacheTests(TestCase):
+    def make_args(self, **overrides):
+        settings = {
+            "enable_prefix_caching": True,
+            "max_num_seqs": 16,
+            "block_size": None,
+            "cp_kv_cache_interleave_size": None,
+            "dcp_comm_backend": None,
+            "distributed_executor_backend": None,
+            "enable_extensible_kv_cache": None,
+            "mamba_cache_mode": "none",
+            "mamba_block_size": None,
+        }
+        spec = {"method": "mtp", "num_speculative_tokens": 3}
+        return arguments(spec, **(settings | overrides))
+
+    def test_flash_nvfp4_apc_preserves_the_kda_checkpoint_layout(self):
+        args = self.make_args()
+        _configure_dcp8_cache(args, CheckpointKind.FLASH_NVFP4)
+        self.assertTrue(args.enable_prefix_caching)
+        self.assertEqual((args.block_size, args.mamba_cache_mode, args.mamba_block_size), (256, "align", 256))
+        self.assertTrue(args.attention_config.enable_glm_flash_dcp8_mtp3)
+
+    def test_other_models_and_unqualified_shapes_keep_their_existing_guard(self):
+        for kind, overrides in (
+            (CheckpointKind.FLASH_FP8, {}),
+            (CheckpointKind.MODEL_OPT_MIXED, {}),
+            (CheckpointKind.FLASH_NVFP4, {"max_num_seqs": 17}),
+            (CheckpointKind.FLASH_NVFP4, {"speculative_config": None}),
+        ):
+            with self.subTest(kind=kind, overrides=overrides), self.assertRaisesRegex(ValueError, "DCP8 APC"):
+                _configure_dcp8_cache(self.make_args(**overrides), kind)
+
+    def test_disabled_baseline_keeps_mamba_cache_none(self):
+        args = self.make_args(enable_prefix_caching=False)
+        _configure_dcp8_cache(args, CheckpointKind.FLASH_NVFP4)
+        self.assertFalse(args.enable_prefix_caching)
+        self.assertEqual(args.mamba_cache_mode, "none")
