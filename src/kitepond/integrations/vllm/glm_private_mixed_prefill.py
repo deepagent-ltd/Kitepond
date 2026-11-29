@@ -29,7 +29,6 @@ from .glm_mixed_prefill_entry import (
     GlmResidentPrefillWorker,
     MixedPrefillRole,
     matches_mixed_prefill_apc_profile,
-    verify_mixed_prefill_apc_allocation,
 )
 from .glm_mixed_prefill_lifetime import MixedPrefillLifetime, attach_mixed_prefill_lifetime
 from .glm_mixed_prefill_receive import bind_native_mixed_prefill_admitted
@@ -103,7 +102,7 @@ def configure_private_mixed_prefill(
     return config
 
 
-def _private_role(config) -> MixedPrefillRole:
+def _private_role(config, *, scheduler_cache=None) -> MixedPrefillRole:
     if (
         version("vllm") != "0.34.0"
         or config.additional_config.get(_ENABLED) is not True
@@ -111,7 +110,7 @@ def _private_role(config) -> MixedPrefillRole:
         or config.scheduler_config.scheduler_cls != _SCHEDULER
     ):
         raise ValueError("Mixed P private activation needs its exact worker and scheduler")
-    return MixedPrefillRole.from_config(config)
+    return MixedPrefillRole.from_config(config, scheduler_cache=scheduler_cache)
 
 
 @dataclass(frozen=True)
@@ -304,11 +303,10 @@ class _ResidentBoundary:
 class GlmPrivateMixedPrefillScheduler(Scheduler):
     """Authorize and advance only the selected DP replica's mixed P returns."""
 
-    def __init__(self, vllm_config, *args, **kwargs):
-        self._private_role = _private_role(vllm_config)
-        super().__init__(vllm_config, *args, **kwargs)
+    def __init__(self, vllm_config, kv_cache_config, *args, **kwargs):
+        self._private_role = _private_role(vllm_config, scheduler_cache=kv_cache_config)
+        super().__init__(vllm_config, kv_cache_config, *args, **kwargs)
         if vllm_config.additional_config.get(PRIVATE_LOCAL_APC) is True:
-            verify_mixed_prefill_apc_allocation(self.kv_cache_config)
             # Keep native CoW source and destination pins through update_from_output
             # even on this single-batch scheduler. Connector metadata validates
             # ownership after the native CoW pairs are moved into SchedulerOutput.

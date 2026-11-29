@@ -89,9 +89,9 @@ def reserve_parked_mixed_prefill(
 
     if not isinstance(scheduler, Scheduler) or type(lease) is not TerminalPinLease:
         raise ValueError("Mixed P requires the native scheduler and terminal lease")
-    role = MixedPrefillRole.from_config(scheduler.vllm_config)
-    request = scheduler.requests.get(request_id)
     manager = scheduler.kv_cache_manager
+    role = MixedPrefillRole.from_config(scheduler.vllm_config, scheduler_cache=scheduler.kv_cache_config)
+    request = scheduler.requests.get(request_id)
     if (
         not role.is_owner
         or type(manager) is not KVCacheManager
