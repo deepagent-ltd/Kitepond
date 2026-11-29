@@ -46,22 +46,28 @@ _FIELDS = {"p_engine_id", "p_boot_id", "d_engine_id", "d_boot_id", "decode_host"
            "prefill_dp_owner", "mixed_bidirectional"}
 
 
-def matches_mixed_prefill_apc_profile(config: VllmConfig) -> bool:
+def matches_mixed_prefill_apc_profile(config: VllmConfig, *, scheduler: bool = False) -> bool:
     """Match the existing private forward P capacity and native APC layout."""
     cache = config.cache_config
     model = config.model_config
-    scheduler = config.scheduler_config
+    scheduling = config.scheduler_config
     parallel = config.parallel_config
     speculative = config.speculative_config
+    # EngineCore projects the participating attention block size from the
+    # finalized worker groups. The core never runs the worker's Mamba alignment.
+    geometry = (
+        ((P_APC_PHYSICAL_BLOCK_SIZE, LOCAL_KDA_ALIGNMENT, None),)
+        if scheduler
+        else (
+            (LOCAL_KDA_ALIGNMENT, LOCAL_KDA_ALIGNMENT, None),
+            (P_APC_PHYSICAL_BLOCK_SIZE, P_APC_PHYSICAL_BLOCK_SIZE, P_APC_KDA_PAGE_BYTES),
+        )
+    )
     return (
         cache.enable_prefix_caching is True
         and cache.mamba_cache_mode == "align"
         and cache.prefix_match_unit == LOCAL_KDA_ALIGNMENT
-        and (cache.block_size, cache.mamba_block_size, cache.mamba_page_size_padded)
-        in (
-            (LOCAL_KDA_ALIGNMENT, LOCAL_KDA_ALIGNMENT, None),
-            (P_APC_PHYSICAL_BLOCK_SIZE, P_APC_PHYSICAL_BLOCK_SIZE, P_APC_KDA_PAGE_BYTES),
-        )
+        and (cache.block_size, cache.mamba_block_size, cache.mamba_page_size_padded) in geometry
         and not cache.enable_extensible_kv_cache
         and cache.cache_dtype == "fp8_ds_mla"
         and model.quantization == "modelopt_fp4"
@@ -69,9 +75,9 @@ def matches_mixed_prefill_apc_profile(config: VllmConfig) -> bool:
         and Counter(getattr(model.hf_text_config, "layer_types", ())) == {
             "linear_attention": 34, "indexed_attention": 11,
         }
-        and (scheduler.max_num_seqs, scheduler.max_num_batched_tokens) == (16, 2048)
-        and scheduler.enable_chunked_prefill is True
-        and scheduler.async_scheduling is False
+        and (scheduling.max_num_seqs, scheduling.max_num_batched_tokens) == (16, 2048)
+        and scheduling.enable_chunked_prefill is True
+        and scheduling.async_scheduling is False
         and (
             parallel.tensor_parallel_size, parallel.data_parallel_size,
             parallel.pipeline_parallel_size, parallel.prefill_context_parallel_size,
@@ -83,10 +89,13 @@ def matches_mixed_prefill_apc_profile(config: VllmConfig) -> bool:
     )
 
 
-def verify_mixed_prefill_apc_allocation(cache: KVCacheConfig) -> None:
+def verify_mixed_prefill_apc_allocation(cache: KVCacheConfig, *, scheduler: bool = False) -> None:
     """Validate the completed native BLHNC geometry before binding this profile."""
+    from vllm.v1.kv_cache_interface import KVCacheConfig, MambaSpec
+
     if (
-        cache.kv_cache_layout != "BLHNC"
+        type(cache) is not KVCacheConfig
+        or cache.kv_cache_layout != "BLHNC"
         or cache.host_group_ids
         or cache.hash_block_size != LOCAL_KDA_ALIGNMENT
         or cache.cache_hit_alignment_tokens != LOCAL_KDA_ALIGNMENT
@@ -94,6 +103,29 @@ def verify_mixed_prefill_apc_allocation(cache: KVCacheConfig) -> None:
         != [8] + [P_APC_PHYSICAL_BLOCK_SIZE] * 4
     ):
         raise ValueError("Mixed GLM P APC requires physical B8960 and native 256-token hits")
+    if scheduler:
+        from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+        from vllm.v1.kv_cache_interface import CircularBufferSpec, MLAAttentionSpec
+
+        groups = cache.kv_cache_groups
+        mamba = [group for group in groups if type(group.kv_cache_spec) is MambaSpec]
+        if (
+            len(mamba) != 3 or sum(len(group.layer_names) for group in mamba) != 34
+            or any(
+                spec.mamba_type is not MambaAttentionBackendEnum.GDN_ATTN
+                or spec.block_size != P_APC_PHYSICAL_BLOCK_SIZE
+                or spec.page_size_padded != P_APC_KDA_PAGE_BYTES
+                or spec.mamba_cache_mode != "align"
+                or spec.num_speculative_blocks != 3
+                for spec in (group.kv_cache_spec for group in mamba)
+            )
+            or sum(type(group.kv_cache_spec) is CircularBufferSpec
+                   and not group.kv_cache_spec.prefix_cacheable for group in groups) != 1
+            or sum(type(group.kv_cache_spec) is MLAAttentionSpec
+                   and group.kv_cache_spec.block_size == P_APC_PHYSICAL_BLOCK_SIZE
+                   and group.kv_cache_spec.prefix_cacheable for group in groups) != 1
+        ):
+            raise ValueError("Mixed GLM P scheduler needs the finalized native aligned KDA groups")
 
 
 @dataclass(frozen=True)
@@ -117,7 +149,9 @@ class MixedPrefillRole:
         return self.dp_rank == self.prefill_dp_owner
 
     @classmethod
-    def from_config(cls, config: VllmConfig) -> MixedPrefillRole:
+    def from_config(
+        cls, config: VllmConfig, *, scheduler_cache: KVCacheConfig | None = None,
+    ) -> MixedPrefillRole:
         options = config.additional_config
         window = options.get(_WINDOW)
         attachment = options.get("kitepond")
@@ -151,7 +185,7 @@ class MixedPrefillRole:
             or (early and config.cache_config.enable_prefix_caching is not local_apc)
             or (local_apc and (
                 not early or options.get(PRIVATE_RESIDENT_PRODUCER) is not True
-                or not matches_mixed_prefill_apc_profile(config)
+                or not matches_mixed_prefill_apc_profile(config, scheduler=scheduler_cache is not None)
             ))
             or config.cache_config.enable_extensible_kv_cache
             or config.cache_config.cache_dtype != "fp8_ds_mla"
@@ -166,6 +200,8 @@ class MixedPrefillRole:
                    dp_rank=p.data_parallel_index)
         if transfer.engine_id != role.worker_engine_id:
             raise ValueError("Mixed GLM P engine is outside its assigned native replica")
+        if local_apc and scheduler_cache is not None:
+            verify_mixed_prefill_apc_allocation(scheduler_cache, scheduler=True)
         return role
 
     def owner_control_scopes(self) -> tuple[GlmWindowControlScope, ...]:

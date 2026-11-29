@@ -22,13 +22,18 @@ class MooncakeConnector(NativeMooncakeConnector):
     _producer_runtime = None
 
     def __init__(self, vllm_config, role, kv_cache_config):
+        from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+
+        from .glm_mixed_prefill_entry import PRIVATE_LOCAL_APC
+        from .glm_private_mixed_prefill import _PRODUCER, _private_role
+
+        if role is KVConnectorRole.SCHEDULER and vllm_config.additional_config.get(PRIVATE_LOCAL_APC) is True:
+            _private_role(vllm_config, scheduler_cache=kv_cache_config)
         super().__init__(vllm_config, role, kv_cache_config)
         self._resident_source_before_listen = None
         worker = self.connector_worker
         if worker is None:
             return
-
-        from .glm_private_mixed_prefill import _PRODUCER, _private_role
 
         if vllm_config.additional_config.get(_PRODUCER) is not True:
             return
