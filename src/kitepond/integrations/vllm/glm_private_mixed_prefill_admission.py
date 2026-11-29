@@ -258,8 +258,13 @@ class EarlyMixedPrefillAdmission:
         state = self._find(request)
         if state is None:
             return None
-        expected_local = state.local_prefix.tokens if state.local_prefix is not None else 0
-        if state.reservation is not None or local_tokens != expected_local:
+        # The native scheduler presents only whole blocks to connectors.
+        # Preserve the exact prefix in local_prefix for allocation and K0.
+        expected_aligned = 0
+        if state.local_prefix is not None:
+            block_size = self._scheduler.block_size
+            expected_aligned = state.local_prefix.tokens // block_size * block_size
+        if state.reservation is not None or local_tokens != expected_aligned:
             raise ValueError("Mixed P cannot rematch this reserved or locally cached request")
         if state.deadline <= monotonic_ns():
             return None, False
