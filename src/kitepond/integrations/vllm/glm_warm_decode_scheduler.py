@@ -10,6 +10,8 @@ from dataclasses import asdict, dataclass, field
 from threading import get_ident
 from typing import TYPE_CHECKING
 
+from vllm.v1.request import RequestStatus
+
 from .glm_mixed_return_state import (
     DecodeTerminalRankUnopened, MixedPrefillNeverOpened, MixedPrefillReservation,
 )
@@ -483,6 +485,19 @@ class GlmWarmDecodeMixin:
         super().add_request(request)
         if identity is not None:
             loop.arm(identity)
+
+    def _connector_finished(self, request):
+        result = super()._connector_finished(request)
+        if (
+            self._warm_decode_returns is not None
+            and not request.num_computed_tokens
+            and request.status in (RequestStatus.FINISHED_ABORTED, RequestStatus.FINISHED_ERROR)
+            and request.request_id in self._warm_decode_intents
+            and self._terminal_checkpoints.lease_for(request.request_id) is None
+        ):
+            # Native terminal retirement already discarded the unopened arm.
+            self._warm_decode_intents.pop(request.request_id)
+        return result
 
     def _require_warm_destination(
         self, destination: PrefillTerminalReservation
