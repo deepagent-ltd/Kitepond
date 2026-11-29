@@ -7,11 +7,15 @@ from time import monotonic_ns
 
 from kitepond.models.glm5next.frontier import digest as digest_tokens
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.kv_cache_interface import MambaSpec, UniformTypeKVCacheSpecs
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.token_buffer import TokenBuffer
 
 from .glm_cold_prefill_admission import ColdPrefillControl, ColdPrefillOffer, ColdPrefillPrompt
 from .glm_cold_prefill_scheduler import _read_cold_prefill_key
+from .glm_dp_prefill_views import native_kda_block_at_boundary
+from .glm_k0_routes import LOCAL_KDA_ALIGNMENT, LOCAL_PREFIX_MIN_SUFFIX, GlmK0LocalPrefix
 from .glm_mixed_prefill_lifetime import reserve_parked_mixed_prefill
 from .glm_mixed_return_state import MixedPrefillReservation
 from .glm_warm_control import GlmWarmControl
@@ -26,6 +30,8 @@ class _Admission:
     blocks: tuple | None = None
     reservation: MixedPrefillReservation | None = None
     arm_started: bool = False
+    local_prefix: GlmK0LocalPrefix | None = None
+    local_handles: tuple[KVCacheBlock, ...] = ()
 
     @property
     def deadline(self) -> int:
@@ -46,6 +52,7 @@ class EarlyMixedPrefillAdmission:
         self._scheduler = scheduler
         self._thread = get_ident()
         self._dp_owner = role.dp_rank
+        self._producer = role.worker_engine_id, role.p_boot_id, role.dp_rank
         self._control = ColdPrefillControl(
             d_engine_id=role.d_engine_id, d_boot_id=role.d_boot_id,
             p_boot_id=role.p_boot_id, key=_read_cold_prefill_key(),
@@ -130,11 +137,98 @@ class EarlyMixedPrefillAdmission:
         state = self._find(request)
         return state is not None and state.source is not None and state.reservation is None
 
+    def local_prefix_lookup(self, request, result):
+        state = self._find(request)
+        if state is None:
+            return result
+        blocks, tokens, _, diverged = result
+        state.local_prefix = None
+        state.local_handles = ()
+        if not tokens:
+            return result
+        manager = self._scheduler.kv_cache_manager
+        if state.source is not None or not manager.prefix_cache_lookup_enabled(request):
+            raise ValueError("Mixed P received an unexpected native local prefix hit")
+        if (
+            diverged
+            or tokens % LOCAL_KDA_ALIGNMENT
+            or tokens + LOCAL_PREFIX_MIN_SUFFIX > state.offer.imported_tokens
+        ):
+            return manager.empty_kv_cache_blocks, 0, 0, False
+
+        if type(blocks) is not KVCacheBlocks:
+            raise ValueError("Mixed P local prefix lacks native lookup pages")
+        pages, handles = [], []
+        has_kda = False
+        for group_id, (group, selected) in enumerate(zip(
+            manager.kv_cache_config.kv_cache_groups, blocks.blocks, strict=True,
+        )):
+            spec = group.kv_cache_spec
+            if isinstance(spec, UniformTypeKVCacheSpecs):
+                specs = tuple(spec.kv_cache_specs.values())
+                spec = specs[0] if specs and all(item == specs[0] for item in specs) else spec
+            if not spec.prefix_cacheable:
+                continue
+            if isinstance(spec, MambaSpec):
+                if spec.mamba_cache_mode != "align":
+                    raise ValueError("Mixed P local prefix requires native aligned KDA")
+                column = (tokens - 1) // spec.block_size
+                native_kda_block_at_boundary(
+                    spec, tuple(block.block_id for block in selected), tokens,
+                )
+                has_kda = True
+            else:
+                # The native manager has already selected the common prefix.
+                # Its last covered physical page must still be retained.
+                column = len(selected) - 1
+            if not 0 <= column < len(selected):
+                raise ValueError("Mixed P native local prefix omitted a cache group")
+            handle = selected[column]
+            if (
+                handle.is_null or handle.block_hash is None
+                or handle.pool is None or handle.pool() is not manager.block_pool
+            ):
+                raise ValueError("Mixed P local prefix page is not in the native cache pool")
+            pages.append((group_id, column, handle.block_id))
+            handles.append(handle)
+        if not has_kda:
+            raise ValueError("Mixed P local prefix lacks a native KDA checkpoint")
+        state.local_prefix = GlmK0LocalPrefix(
+            state.offer.attempt, self._producer, tokens, tuple(pages),
+        )
+        state.local_handles = tuple(handles)
+        return result
+
+    def first_local_prefix(self, request, native_request):
+        state = self._find(request)
+        if state is None or state.local_prefix is None:
+            return None
+        prefix = state.local_prefix
+        if (
+            state.source is not None or state.deadline <= monotonic_ns()
+            or self._scheduler.requests.get(request.request_id) is not request
+        ):
+            raise ValueError("Mixed P local prefix lost its signed native request")
+        prefix.verify_new_request(native_request)
+        live = self._scheduler.kv_cache_manager.get_blocks(request.request_id).blocks
+        if any(
+            not 0 <= group < len(live) or not 0 <= column < len(live[group])
+            or live[group][column] is not handle or handle.ref_cnt <= 0
+            for (group, column, _), handle in zip(
+                prefix.held_pages, state.local_handles, strict=True,
+            )
+        ):
+            raise ValueError("Mixed P local prefix lost its native retained allocation")
+        state.local_prefix = None
+        state.local_handles = ()
+        return prefix
+
     def matched_tokens(self, request, local_tokens):
         state = self._find(request)
         if state is None:
             return None
-        if state.reservation is not None or local_tokens:
+        expected_local = state.local_prefix.tokens if state.local_prefix is not None else 0
+        if state.reservation is not None or local_tokens != expected_local:
             raise ValueError("Mixed P cannot rematch this reserved or locally cached request")
         if state.deadline <= monotonic_ns():
             return None, False

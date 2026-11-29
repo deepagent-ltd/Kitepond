@@ -18,6 +18,7 @@ from vllm.v1.request import RequestStatus
 from vllm.v1.worker.gpu.model_runner import GPUModelRunner
 from vllm.v1.worker.gpu_worker import Worker
 
+from .glm_k0_routes import GlmK0Metadata
 from .glm_k0_runtime import GlmK0PrefillRuntime
 from .glm_k0_worker import GlmK0MTP
 from .glm_mixed_prefill_completion import MixedPrefillSchedulerCompletions
@@ -218,6 +219,18 @@ class GlmPrivateMixedPrefillWorker(GlmResidentPrefillWorker):
                 raise RuntimeError("Resident P warmup cannot run serving requests")
         elif self._private_started is None:
             return super().execute_model(scheduler_output)
+        elif type(scheduler_output.kv_connector_metadata) is GlmK0Metadata:
+            started = self._private_started
+            new = {
+                request.req_id: request for request in scheduler_output.scheduled_new_reqs
+            }
+            for chunk in scheduler_output.kv_connector_metadata.chunks:
+                if (prefix := chunk.local_prefix) is None:
+                    continue
+                if not started.attached or not self.vllm_config.cache_config.enable_prefix_caching:
+                    raise ValueError("Native P local prefix was sent to an unqualified worker")
+                prefix.verify(chunk, (started.worker_engine_id, started.boot_id, started.dp_owner))
+                prefix.verify_new_request(new.get(chunk.request_id))
         return Worker.execute_model(self, scheduler_output)
 
     def _private_bridge(self):
@@ -513,6 +526,12 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
             raise ValueError("Private mixed P received a completion before native scheduling")
         if self._call("kitepond_private_mixed_ack", proof) != proof:
             raise ValueError("Private mixed P worker did not acknowledge the fenced completion")
+
+    def _get_local_prefix_cache_hit(self, request, max_cache_hit_length=None):
+        result = super()._get_local_prefix_cache_hit(request, max_cache_hit_length)
+        if self._private_producer and self._private_early is not None:
+            return self._private_early.local_prefix_lookup(request, result)
+        return result
 
     def schedule(self, *args, **kwargs):
         if self._private_early is not None:
