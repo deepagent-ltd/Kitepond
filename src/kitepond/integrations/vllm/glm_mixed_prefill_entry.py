@@ -16,6 +16,8 @@ from vllm.v1.worker.gpu_worker import Worker
 
 from kitepond.integrations.mooncake.named_control import GlmWindowControlScope
 
+from .glm_dp_prefill_views import P_APC_KDA_PAGE_BYTES, P_APC_PHYSICAL_BLOCK_SIZE
+from .glm_k0_routes import LOCAL_KDA_ALIGNMENT
 from .glm_mixed_prefill_lifetime import MixedPrefillOwnerLifetime
 from .glm_prefill_bootstrap import _Profile
 from .glm_private_mixed_prefill_connector import MooncakeConnector as EarlyMooncakeConnector
@@ -54,7 +56,12 @@ def matches_mixed_prefill_apc_profile(config: VllmConfig) -> bool:
     return (
         cache.enable_prefix_caching is True
         and cache.mamba_cache_mode == "align"
-        and (cache.block_size, cache.mamba_block_size) == (256, 256)
+        and cache.prefix_match_unit == LOCAL_KDA_ALIGNMENT
+        and (cache.block_size, cache.mamba_block_size, cache.mamba_page_size_padded)
+        in (
+            (LOCAL_KDA_ALIGNMENT, LOCAL_KDA_ALIGNMENT, None),
+            (P_APC_PHYSICAL_BLOCK_SIZE, P_APC_PHYSICAL_BLOCK_SIZE, P_APC_KDA_PAGE_BYTES),
+        )
         and not cache.enable_extensible_kv_cache
         and cache.cache_dtype == "fp8_ds_mla"
         and model.quantization == "modelopt_fp4"
@@ -74,6 +81,19 @@ def matches_mixed_prefill_apc_profile(config: VllmConfig) -> bool:
         and speculative is not None
         and (speculative.method, speculative.num_speculative_tokens) == ("mtp", 3)
     )
+
+
+def verify_mixed_prefill_apc_allocation(cache: KVCacheConfig) -> None:
+    """Validate the completed native BLHNC geometry before binding this profile."""
+    if (
+        cache.kv_cache_layout != "BLHNC"
+        or cache.host_group_ids
+        or cache.hash_block_size != LOCAL_KDA_ALIGNMENT
+        or cache.cache_hit_alignment_tokens != LOCAL_KDA_ALIGNMENT
+        or sorted(group.kv_cache_spec.block_size for group in cache.kv_cache_groups)
+        != [8] + [P_APC_PHYSICAL_BLOCK_SIZE] * 4
+    ):
+        raise ValueError("Mixed GLM P APC requires physical B8960 and native 256-token hits")
 
 
 @dataclass(frozen=True)
@@ -202,6 +222,8 @@ class GlmResidentPrefillWorker(Worker):
         if self._resident_pages_bound:
             raise ValueError("Mixed GLM P native pages are already initialized")
         self._check_role()
+        if self.vllm_config.additional_config.get(PRIVATE_LOCAL_APC) is True:
+            verify_mixed_prefill_apc_allocation(kv_cache_config)
         super().initialize_from_config(kv_cache_config)
         verify_manager_views(self._resident_prefill_role, self.model_runner, get_kv_transfer_group())
         role = self._resident_prefill_role

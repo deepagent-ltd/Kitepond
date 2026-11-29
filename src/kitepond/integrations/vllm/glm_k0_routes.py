@@ -15,6 +15,7 @@ from kitepond.core.readiness import ReadyAttempt
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
     MooncakeConnectorMetadata,
 )
+from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
 from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.request import Request
 
@@ -115,6 +116,7 @@ class GlmK0LocalPrefix:
     producer: tuple[str, str, int]
     tokens: int
     held_pages: tuple[tuple[int, int, int], ...]
+    copies: tuple[KVCacheBlockCopy, ...] = ()
 
     def verify(self, chunk: GlmK0Chunk, producer: tuple[str, str, int] | None) -> None:
         if (
@@ -132,11 +134,19 @@ class GlmK0LocalPrefix:
         ):
             raise ValueError("Native P K0 local prefix differs from its admitted checkpoint")
 
-    def verify_new_request(self, request: NewRequestData | None) -> None:
+    def verify_new_request(
+        self, request: NewRequestData | None, copies: list[KVCacheBlockCopy] | None = None,
+    ) -> None:
+        held = {page for _, _, page in self.held_pages}
+        relevant = tuple(copy for copy in copies or () if copy.dst_block_id in held)
         if (
             type(request) is not NewRequestData
             or request.req_id != self.attempt.request_id
             or request.num_computed_tokens != self.tokens
+            or len(relevant) != len(self.copies)
+            or len(relevant) != len({copy.dst_block_id for copy in relevant})
+            or set(relevant) != set(self.copies)
+            or any(copy.src_block_id <= 0 or copy.src_block_id == copy.dst_block_id for copy in relevant)
             or any(
                 not 0 <= group < len(request.block_ids)
                 or not 0 <= column < len(request.block_ids[group])
@@ -205,7 +215,9 @@ class GlmK0SchedulerRoutes:
         output: SchedulerOutput,
         native: MooncakeConnectorMetadata,
         *,
-        local_prefix: Callable[[Request, NewRequestData], GlmK0LocalPrefix | None] | None = None,
+        local_prefix: Callable[
+            [Request, NewRequestData, list[KVCacheBlockCopy] | None], GlmK0LocalPrefix | None
+        ] | None = None,
     ) -> GlmK0Metadata:
         if output.scheduled_spec_decode_tokens:
             raise ValueError("GLM P K0 cannot execute previously proposed drafts")
@@ -232,7 +244,9 @@ class GlmK0SchedulerRoutes:
                 raise ValueError(
                     "GLM native P prompt boundary changed during scheduling"
                 )
-            prefix = local_prefix(request, new_requests[request_id]) if (
+            prefix = local_prefix(
+                request, new_requests[request_id], output.kv_cache_block_copies,
+            ) if (
                 local_prefix is not None and request_id in new_requests
             ) else None
             chunk = GlmK0Chunk(route, begin, begin + count, prefix)

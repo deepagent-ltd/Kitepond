@@ -29,6 +29,7 @@ from .glm_mixed_prefill_entry import (
     GlmResidentPrefillWorker,
     MixedPrefillRole,
     matches_mixed_prefill_apc_profile,
+    verify_mixed_prefill_apc_allocation,
 )
 from .glm_mixed_prefill_lifetime import MixedPrefillLifetime, attach_mixed_prefill_lifetime
 from .glm_mixed_prefill_receive import bind_native_mixed_prefill_admitted
@@ -241,7 +242,9 @@ class GlmPrivateMixedPrefillWorker(GlmResidentPrefillWorker):
                 if not started.attached or not self.vllm_config.cache_config.enable_prefix_caching:
                     raise ValueError("Native P local prefix was sent to an unqualified worker")
                 prefix.verify(chunk, (started.worker_engine_id, started.boot_id, started.dp_owner))
-                prefix.verify_new_request(new.get(chunk.request_id))
+                prefix.verify_new_request(
+                    new.get(chunk.request_id), scheduler_output.kv_cache_block_copies,
+                )
         return Worker.execute_model(self, scheduler_output)
 
     def _private_bridge(self):
@@ -304,6 +307,12 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
     def __init__(self, vllm_config, *args, **kwargs):
         self._private_role = _private_role(vllm_config)
         super().__init__(vllm_config, *args, **kwargs)
+        if vllm_config.additional_config.get(PRIVATE_LOCAL_APC) is True:
+            verify_mixed_prefill_apc_allocation(self.kv_cache_config)
+            # Keep native CoW source and destination pins through update_from_output
+            # even on this single-batch scheduler. Connector metadata validates
+            # ownership after the native CoW pairs are moved into SchedulerOutput.
+            self.defer_block_free = True
         self._private_ack = None
         self._private_rpc = None
         self._private_completions = MixedPrefillSchedulerCompletions(self)
