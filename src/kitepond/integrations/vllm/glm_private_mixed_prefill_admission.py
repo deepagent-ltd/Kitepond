@@ -114,6 +114,9 @@ class EarlyMixedPrefillAdmission:
             or tokens[end] != lease.next_token_id
         ):
             raise ValueError("Mixed P signed source and forward grant changed the continuation frontier")
+        # The verified D source owns this continuation. Keep its imported
+        # prefix and later writes out of P's local APC namespace.
+        request.cache_local_prefix = False
         self._requests[request.request_id] = _Admission(request, source, offer)
 
     def _find(self, request):
