@@ -551,6 +551,14 @@ class GlmPrivateMixedPrefillScheduler(Scheduler):
             return self._private_early.local_prefix_lookup(request, result)
         return result
 
+    def _reserve_prefill_lookahead(self, request, num_computed_tokens, num_new_tokens):
+        count = super()._reserve_prefill_lookahead(
+            request, num_computed_tokens, num_new_tokens,
+        )
+        if self._private_early is not None and self.cache_config.enable_prefix_caching:
+            return self._private_early.fit_first_local_chunk(request, count)
+        return count
+
     def schedule(self, *args, **kwargs):
         if self._private_early is not None:
             expired = self._private_early.expired_unarmed()
