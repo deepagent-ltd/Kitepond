@@ -35,7 +35,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
     MooncakeConnector,
 )
-from vllm.sampling_params import SamplingParams
+from vllm.sampling_params import SamplingParams, StructuredOutputsParams
 from vllm.v1.core.block_pool import BlockPool
 from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import register_all_kvcache_specs
@@ -335,6 +335,39 @@ def test_decode_retry_reuses_owned_grant_and_abort_waits_for_verified_completion
     assert request.request_id not in scheduler.requests
     assert connector.pending_decode_import(request) is None
     assert pool.get_num_free_blocks() == free
+
+
+def test_decode_grammar_wait_cancels_unattached_grant(create_scheduler):
+    scheduler = create_scheduler("decode")
+    connector = scheduler.connector
+    host = connector.authority.pool
+    device = scheduler.kv_cache_manager.block_pool
+    free_host, free_device = host.get_num_free_blocks(), device.get_num_free_blocks()
+    request = Request(
+        request_id="structured-decode",
+        prompt_token_ids=[3] * (BLOCK + 4),
+        sampling_params=SamplingParams(
+            max_tokens=1,
+            structured_outputs=StructuredOutputsParams(choice=["yes", "no"]),
+        ),
+        pooling_params=None,
+    )
+    assert request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+    grant = _settled_grant(scheduler, request)
+    connector.stage_host_grant(request, grant, imported_tokens=BLOCK)
+    scheduler.add_request(request)
+
+    assert not scheduler.schedule().num_scheduled_tokens
+    assert connector.get_num_new_matched_tokens(request, 0) == (None, False)
+    assert connector.pending_decode_import(request) is None
+    assert host.get_num_free_blocks() == free_host - 1
+    assert device.get_num_free_blocks() == free_device
+
+    _finish(scheduler, request)
+    assert request.request_id not in scheduler.requests
+    assert not connector.authority.retains(grant)
+    assert host.get_num_free_blocks() == free_host
+    assert device.get_num_free_blocks() == free_device
 
 
 def test_decode_requires_host_quorum_before_native_attachment(create_scheduler):
