@@ -97,6 +97,21 @@ The NVFP4 DCP8 MTP3 opt-in was tested with up to 16 configured sequences and
 positive host-to-device recall. Its C32 precision regression and the final
 wheel qualification are pending.
 
+#### Automatic prefix caching on Flash NVFP4
+
+The official vLLM 0.34.0 image was also tested with APC on for
+GLM-5.3-Flash NVFP4 on one node with TP8 + EP8 + DCP8, native MTP3,
+`FULL_AND_PIECEWISE`, a 131,072-token context limit, 16 configured sequences,
+2,048 batched tokens, 90% GPU memory utilization, and 384 GiB of HiSparse
+host RAM. Use `--enable-prefix-caching` in the custom command to enable APC
+for this profile.
+
+In the serial APC check, the same prompt reused 16,384 and then 32,512 tokens.
+An independent cache salt produced zero local hits. At the 32,512-token boundary,
+one sampled KDA layer preserved the same state bytes from publication through
+migration and first use on all eight ranks. These checks cover this single-node
+profile and the sampled layer. The C32 throughput comparison uses APC off.
+
 Allow additional host RAM for the model loader, workers, and operating
 system. DP8 requests and their KV remain on their assigned DP rank. The
 instructions in this README cover single-node serving. Other checkpoints,
