@@ -225,7 +225,14 @@ class HiSparseConnector(NativeHiSparseConnector):
             self._manager is None
             or type(request) is not Request
             or type(grant) is not NativeHostGrant
-            or request.status != RequestStatus.WAITING
+            or not (
+                request.status == RequestStatus.WAITING
+                or (
+                    self.stage == "decode"
+                    and request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+                    and request.use_structured_output
+                )
+            )
             or request.num_computed_tokens
             or request.request_id in self._pending
             or request.request_id != grant.request_id
@@ -346,7 +353,10 @@ class HiSparseConnector(NativeHiSparseConnector):
             ):
                 return 0, False
             return None, False
-        if state.finished:
+        if (
+            state.finished
+            or request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+        ):
             return None, False
         if num_computed_tokens:
             raise ValueError("Attachment probe needs a fresh native prefix lookup")

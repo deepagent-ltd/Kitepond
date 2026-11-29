@@ -19,8 +19,9 @@ from kitepond.models.glm5next.shared_mla import (
 )
 
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+from vllm.outputs import RequestError
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
 from vllm.v1.token_buffer import TokenBuffer
 
 from .glm_cold_prefill_admission import (
@@ -43,6 +44,7 @@ _ADMISSION_CONFIG = "kitepond_glm_cold_prefill"
 _KEY_ENV = "KITEPOND_GLM_COLD_PREFILL_KEY_FILE"
 _OFFER_PARAM = "kitepond_cold_prefill_offer"
 _NAMESPACE = "kitepond.glm-cold-prefill.v1"
+_GRAMMAR_DEADLINE_ERROR = "kitepond_prefill_grammar_deadline"
 
 
 def _read_cold_prefill_key() -> bytes:
@@ -512,7 +514,32 @@ class GlmColdDecodeAdmissionMixin:
             self._cold_decode_verified.discard(request_id)
             self._cold_mla_decisions.pop(request_id, None)
 
+    def _handle_blocked_waiting_request(self, request):
+        if request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
+            error = self.grammar_compile_error_reqs.get(request.request_id)
+            if error is not None and error.code == _GRAMMAR_DEADLINE_ERROR:
+                return False
+        return super()._handle_blocked_waiting_request(request)
+
     def schedule(self, *args, **kwargs):
+        if self._cold_resident_prefill_owner is not None:
+            for request_id, offer in self._cold_decode_staged.items():
+                request = self.requests.get(request_id)
+                if (
+                    request is not None
+                    and request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+                    and self._cold_decode_admission.resident_offer_expired(offer)
+                ):
+                    # Native request-error handling notifies the client and
+                    # retires the untouched grant via request_finished.
+                    self.grammar_compile_error_reqs.setdefault(
+                        request_id,
+                        RequestError(
+                            code=_GRAMMAR_DEADLINE_ERROR,
+                            message="The prefill lease expired while waiting for tool grammar.",
+                            retryable=True,
+                        ),
+                    )
         result = super().schedule(*args, **kwargs)
         if self._cold_decode_config is not None:
             for request_id, offer in tuple(self._cold_decode_staged.items()):

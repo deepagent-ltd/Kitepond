@@ -365,12 +365,15 @@ class ColdPrefillAdmission:
         ):
             raise ValueError("Resident P READY is not authenticated for this DP owner")
 
-    def expire_resident_offer(self, offer: ColdPrefillOffer) -> bool:
+    def resident_offer_expired(self, offer: ColdPrefillOffer) -> bool:
         self._require_offer(offer)
-        if (
-            self._resident_prefill_owner is None
-            or self._clock() < offer.arm_deadline_ns
-        ):
+        return (
+            self._resident_prefill_owner is not None
+            and self._clock() >= offer.arm_deadline_ns
+        )
+
+    def expire_resident_offer(self, offer: ColdPrefillOffer) -> bool:
+        if not self.resident_offer_expired(offer):
             return False
         if not self._authority.cancel(offer.grant):
             raise RuntimeError("Resident P dispatch unexpectedly borrowed D host pages")
