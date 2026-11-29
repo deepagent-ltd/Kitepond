@@ -2,6 +2,9 @@
 # SPDX-License-Identifier: Apache-2.0
 set -euo pipefail
 
+# Normalize archive permissions across build hosts.
+umask 022
+
 if [[ $# != 2 ]]; then
     printf 'Usage: %s VLLM_GIT_REPOSITORY OUTPUT_DIR\n' "$0" >&2
     exit 2
