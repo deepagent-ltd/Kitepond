@@ -24,8 +24,11 @@ from .glm_k0_worker import GlmK0MTP
 from .glm_mixed_prefill_completion import MixedPrefillSchedulerCompletions
 from .glm_mixed_prefill_entry import (
     PRIVATE_EARLY_ALLOCATION,
+    PRIVATE_LOCAL_APC,
+    PRIVATE_RESIDENT_PRODUCER,
     GlmResidentPrefillWorker,
     MixedPrefillRole,
+    matches_mixed_prefill_apc_profile,
 )
 from .glm_mixed_prefill_lifetime import MixedPrefillLifetime, attach_mixed_prefill_lifetime
 from .glm_mixed_prefill_receive import bind_native_mixed_prefill_admitted
@@ -34,7 +37,7 @@ from .glm_mixed_prefill_state_restore import plan_terminal_state_restore
 from .glm_private_mixed_prefill_connector import MooncakeConnector as EarlyMooncakeConnector
 
 _ENABLED = "kitepond_glm_private_mixed_prefill"
-_PRODUCER = "kitepond_glm_private_mixed_resident_producer"
+_PRODUCER = PRIVATE_RESIDENT_PRODUCER
 _BOUNDARY_METHOD = "kitepond_private_mixed_resident_boundary"
 _PRODUCER_INGRESS = "kitepond_private_mixed_prefill_ingress"
 _MODULE = "kitepond.integrations.vllm.glm_private_mixed_prefill"
@@ -52,6 +55,7 @@ _OWNER_METHODS = (
 
 def configure_private_mixed_prefill(
     config, *, early_allocation: bool = False, resident_producer: bool = False,
+    local_apc: bool = False,
 ):
     """Select the two exact factory classes before spawning the isolated P engine."""
     window = config.additional_config.get("kitepond_glm_window")
@@ -65,6 +69,11 @@ def configure_private_mixed_prefill(
         or type(early_allocation) is not bool
         or _PRODUCER in config.additional_config
         or type(resident_producer) is not bool
+        or PRIVATE_LOCAL_APC in config.additional_config
+        or type(local_apc) is not bool
+        or (local_apc and (
+            not resident_producer or not matches_mixed_prefill_apc_profile(config)
+        ))
         or (resident_producer and (
             not early_allocation or not isinstance(host, dict)
             or not _digest(host.get("model_sha256"))
@@ -72,7 +81,7 @@ def configure_private_mixed_prefill(
         or (early_allocation and (
             config.kv_transfer_config is None
             or config.kv_transfer_config.kv_connector_module_path is not None
-            or config.cache_config.enable_prefix_caching
+            or config.cache_config.enable_prefix_caching is not local_apc
         ))
         or config.parallel_config.worker_cls not in ("auto", "vllm.v1.worker.gpu_worker.Worker")
         or config.scheduler_config.scheduler_cls is not None
@@ -86,6 +95,8 @@ def configure_private_mixed_prefill(
         config.kv_transfer_config.kv_connector_module_path = EarlyMooncakeConnector.__module__
     if resident_producer:
         config.additional_config[_PRODUCER] = True
+    if local_apc:
+        config.additional_config[PRIVATE_LOCAL_APC] = True
     config.parallel_config.worker_cls = _WORKER
     config.scheduler_config.scheduler_cls = _SCHEDULER
     return config

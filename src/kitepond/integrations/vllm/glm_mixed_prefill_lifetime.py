@@ -95,8 +95,8 @@ def reserve_parked_mixed_prefill(
     if (
         not role.is_owner
         or type(manager) is not KVCacheManager
-        or scheduler.cache_config.enable_prefix_caching
         or request is None
+        or (scheduler.cache_config.enable_prefix_caching and request.cache_local_prefix)
         or request.status is not RequestStatus.WAITING_FOR_REMOTE_KVS
         or request.num_computed_tokens != lease.requested_common_tokens
         or request_id in scheduler.deferred_loads
