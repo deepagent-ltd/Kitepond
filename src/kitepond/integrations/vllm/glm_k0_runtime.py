@@ -57,6 +57,7 @@ class GlmK0PrefillRuntime:
         self._record_event = record_event
         self._region: NativeHiSparseRegionDescriptor | None = None
         self._resident_authority: tuple[str, str] | None = None
+        self._resident_producer: tuple[str, str, int] | None = None
         self._resident_device: torch.device | None = None
         self._resident_thread: int | None = None
         self._attempts: dict[str, ReadyAttempt] = {}
@@ -85,7 +86,8 @@ class GlmK0PrefillRuntime:
         self._region = region
 
     def bind_resident_authority(
-        self, engine_id: str, boot_id: str, device: torch.device
+        self, engine_id: str, boot_id: str, device: torch.device, *,
+        producer: tuple[str, str, int] | None = None,
     ) -> None:
         if (
             self._region is not None
@@ -100,6 +102,7 @@ class GlmK0PrefillRuntime:
         ):
             raise ValueError("GLM resident K0 P requires one native CUDA producer")
         self._resident_authority = engine_id, boot_id
+        self._resident_producer = producer
         self._resident_device = device
         self._resident_thread = get_ident()
 
@@ -149,10 +152,16 @@ class GlmK0PrefillRuntime:
             route = chunk.route
             grant = route.grant
             slot = int(batch.idx_mapping_np[i])
+            prefix = chunk.local_prefix
+            if prefix is not None:
+                if chunk.request_id in self._attempts:
+                    raise ValueError("Native P K0 cannot replay an already used local prefix")
+                prefix.verify(chunk, self._resident_producer)
+            initial = prefix.tokens if prefix is not None else route.imported_tokens
             if (
                 (grant.engine_id, grant.boot_id) != authority
                 or chunk.start
-                != self._chunk_ends.get(chunk.request_id, route.imported_tokens)
+                != self._chunk_ends.get(chunk.request_id, initial)
                 or int(batch.num_computed_tokens_np[i]) != chunk.start
                 or int(batch.num_scheduled_tokens[i]) != chunk.end - chunk.start
                 or int(batch.prefill_len_np[i]) != route.valid_tokens

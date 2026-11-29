@@ -89,7 +89,10 @@ class MooncakeConnector(NativeMooncakeConnector):
         ):
             raise ValueError("Resident K0 P requires its pre-listener native owner")
         runtime = runner.kitepond_k0
-        runtime.bind_resident_authority(role.d_engine_id, role.d_boot_id, runner.device)
+        runtime.bind_resident_authority(
+            role.d_engine_id, role.d_boot_id, runner.device,
+            producer=(role.worker_engine_id, role.p_boot_id, role.dp_rank),
+        )
         sources = staged[2]
         sources.bind_runner(runner, runtime)
         self._producer_sources, self._producer_runtime = sources, runtime
@@ -154,7 +157,9 @@ class MooncakeConnector(NativeMooncakeConnector):
         native = super().build_connector_meta(scheduler_output)
         if self._producer_routes is None:
             return native
-        return self._producer_routes.build(scheduler_output, native)
+        return self._producer_routes.build(
+            scheduler_output, native, local_prefix=self._early_admission.first_local_prefix,
+        )
 
     def request_finished_all_groups(self, request, block_ids):
         routes = self._producer_routes

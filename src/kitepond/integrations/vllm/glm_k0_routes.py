@@ -7,6 +7,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 from kitepond.core.readiness import ReadyAttempt
@@ -14,6 +15,7 @@ from kitepond.core.readiness import ReadyAttempt
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
     MooncakeConnectorMetadata,
 )
+from vllm.v1.core.sched.output import NewRequestData
 from vllm.v1.request import Request
 
 from .host_authority import NativeHostGrant
@@ -23,6 +25,9 @@ if TYPE_CHECKING:
     from vllm.v1.core.sched.output import SchedulerOutput
 
 K0_CONFIG = "kitepond_glm_prefill_k0"
+LOCAL_KDA_ALIGNMENT = 256
+# A fresh KPool ring needs a real prefill suffix of at least one full ring.
+LOCAL_PREFIX_MIN_SUFFIX = 8
 
 
 @dataclass(frozen=True)
@@ -103,10 +108,52 @@ def _prompt_digest(tokens) -> str:
 
 
 @dataclass(frozen=True)
+class GlmK0LocalPrefix:
+    """The first native P chunk's held local APC checkpoint."""
+
+    attempt: ReadyAttempt
+    producer: tuple[str, str, int]
+    tokens: int
+    held_pages: tuple[tuple[int, int, int], ...]
+
+    def verify(self, chunk: GlmK0Chunk, producer: tuple[str, str, int] | None) -> None:
+        if (
+            producer is None
+            or self.attempt != chunk.route.ticket.attempt
+            or self.producer != producer
+            or chunk.route.imported_tokens != 0
+            or type(self.tokens) is not int
+            or self.tokens <= 0
+            or self.tokens % LOCAL_KDA_ALIGNMENT
+            or chunk.start != self.tokens
+            or not self.tokens + LOCAL_PREFIX_MIN_SUFFIX <= chunk.end <= chunk.route.valid_tokens
+            or not self.held_pages
+            or len({group for group, _, _ in self.held_pages}) != len(self.held_pages)
+        ):
+            raise ValueError("Native P K0 local prefix differs from its admitted checkpoint")
+
+    def verify_new_request(self, request: NewRequestData | None) -> None:
+        if (
+            type(request) is not NewRequestData
+            or request.req_id != self.attempt.request_id
+            or request.num_computed_tokens != self.tokens
+            or any(
+                not 0 <= group < len(request.block_ids)
+                or not 0 <= column < len(request.block_ids[group])
+                or type(page) is not int or page <= 0
+                or request.block_ids[group][column] != page
+                for group, column, page in self.held_pages
+            )
+        ):
+            raise ValueError("Native P K0 local prefix lost its retained worker pages")
+
+
+@dataclass(frozen=True)
 class GlmK0Chunk:
     route: GlmK0Route
     start: int
     end: int
+    local_prefix: GlmK0LocalPrefix | None = None
 
     @property
     def request_id(self) -> str:
@@ -154,13 +201,17 @@ class GlmK0SchedulerRoutes:
         self._requests.pop(request.request_id)
 
     def build(
-        self, output: SchedulerOutput, native: MooncakeConnectorMetadata
+        self,
+        output: SchedulerOutput,
+        native: MooncakeConnectorMetadata,
+        *,
+        local_prefix: Callable[[Request, NewRequestData], GlmK0LocalPrefix | None] | None = None,
     ) -> GlmK0Metadata:
         if output.scheduled_spec_decode_tokens:
             raise ValueError("GLM P K0 cannot execute previously proposed drafts")
+        new_requests = {request.req_id: request for request in output.scheduled_new_reqs}
         positions = {
-            request.req_id: request.num_computed_tokens
-            for request in output.scheduled_new_reqs
+            request_id: request.num_computed_tokens for request_id, request in new_requests.items()
         }
         positions.update(
             zip(
@@ -181,7 +232,13 @@ class GlmK0SchedulerRoutes:
                 raise ValueError(
                     "GLM native P prompt boundary changed during scheduling"
                 )
-            chunks.append(GlmK0Chunk(route, begin, begin + count))
+            prefix = local_prefix(request, new_requests[request_id]) if (
+                local_prefix is not None and request_id in new_requests
+            ) else None
+            chunk = GlmK0Chunk(route, begin, begin + count, prefix)
+            if prefix is not None:
+                prefix.verify(chunk, prefix.producer)
+            chunks.append(chunk)
         output.num_spec_tokens_to_schedule = 0
         output.skip_drafts = True
         return GlmK0Metadata(native, tuple(chunks), frozenset(output.finished_req_ids))
