@@ -204,6 +204,14 @@ class EarlyMixedPrefillAdmission:
         state.local_handles = tuple(handles)
         return result
 
+    def fit_first_local_chunk(self, request, num_new_tokens: int) -> int:
+        """Defer an undersized first local-prefix chunk before native allocation."""
+        if 0 < num_new_tokens < LOCAL_PREFIX_MIN_SUFFIX:
+            state = self._find(request)
+            if state is not None and state.local_prefix is not None:
+                return 0
+        return num_new_tokens
+
     def first_local_prefix(self, request, native_request, copies=None):
         state = self._find(request)
         if state is None or state.local_prefix is None:
