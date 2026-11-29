@@ -21,6 +21,9 @@ from vllm.v1.kv_cache_interface import (
 
 from .glm_native_views import _as_row_cache
 
+P_APC_PHYSICAL_BLOCK_SIZE = 8960
+P_APC_KDA_PAGE_BYTES = 4_587_520
+
 _ATTENTION_ROLES = {CacheRole.MLA, CacheRole.INDEXER, CacheRole.KPOOL_TAIL}
 
 
@@ -104,7 +107,13 @@ def native_kda_block_at_boundary(
     if mode == "none":
         slot = 0
     elif mode == "align":
-        if spec.block_size != 256 or spec.num_speculative_blocks != 3:
+        if (
+            spec.num_speculative_blocks != 3
+            or (spec.block_size != 256 and (
+                spec.block_size != P_APC_PHYSICAL_BLOCK_SIZE
+                or spec.page_size_padded != P_APC_KDA_PAGE_BYTES
+            ))
+        ):
             raise ValueError("Mixed GLM aligned KDA needs the Flash MTP3 checkpoint geometry")
         slot = (boundary - 1) // spec.block_size
     else:

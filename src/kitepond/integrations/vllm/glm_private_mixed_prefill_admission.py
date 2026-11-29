@@ -1,13 +1,17 @@
 # SPDX-License-Identifier: Apache-2.0
 """Track an authenticated mixed P continuation through the native allocator."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from threading import get_ident
 from time import monotonic_ns
 
 from kitepond.models.glm5next.frontier import digest as digest_tokens
 from vllm.v1.core.kv_cache_manager import KVCacheBlocks
-from vllm.v1.core.kv_cache_utils import KVCacheBlock
+from vllm.v1.core.kv_cache_utils import (
+    KVCacheBlock,
+    KVCacheBlockCopy,
+    make_block_hash_with_group_id,
+)
 from vllm.v1.kv_cache_interface import MambaSpec, UniformTypeKVCacheSpecs
 from vllm.v1.request import Request, RequestStatus
 from vllm.v1.token_buffer import TokenBuffer
@@ -187,6 +191,7 @@ class EarlyMixedPrefillAdmission:
             if (
                 handle.is_null or handle.block_hash is None
                 or handle.pool is None or handle.pool() is not manager.block_pool
+                or (isinstance(spec, MambaSpec) and handle.block_hash_num_tokens != tokens)
             ):
                 raise ValueError("Mixed P local prefix page is not in the native cache pool")
             pages.append((group_id, column, handle.block_id))
@@ -199,7 +204,7 @@ class EarlyMixedPrefillAdmission:
         state.local_handles = tuple(handles)
         return result
 
-    def first_local_prefix(self, request, native_request):
+    def first_local_prefix(self, request, native_request, copies=None):
         state = self._find(request)
         if state is None or state.local_prefix is None:
             return None
@@ -209,16 +214,42 @@ class EarlyMixedPrefillAdmission:
             or self._scheduler.requests.get(request.request_id) is not request
         ):
             raise ValueError("Mixed P local prefix lost its signed native request")
-        prefix.verify_new_request(native_request)
-        live = self._scheduler.kv_cache_manager.get_blocks(request.request_id).blocks
-        if any(
-            not 0 <= group < len(live) or not 0 <= column < len(live[group])
-            or live[group][column] is not handle or handle.ref_cnt <= 0
-            for (group, column, _), handle in zip(
-                prefix.held_pages, state.local_handles, strict=True,
-            )
+        manager = self._scheduler.kv_cache_manager
+        pool = manager.block_pool
+        live = manager.get_blocks(request.request_id).blocks
+        hash_index = prefix.tokens // pool.hash_block_size - 1
+        if not 0 <= hash_index < len(request.block_hashes):
+            raise ValueError("Mixed P local prefix lost its native request hash")
+        request_hash = request.block_hashes[hash_index]
+        pages, needed = [], []
+        for (group, column, page), source in zip(
+            prefix.held_pages, state.local_handles, strict=True,
         ):
-            raise ValueError("Mixed P local prefix lost its native retained allocation")
+            key = make_block_hash_with_group_id(request_hash, group)
+            if (
+                page != source.block_id or not 0 < page < len(pool.blocks)
+                or pool.blocks[page] is not source or source.is_null or source.ref_cnt <= 0
+                or source.pool is None or source.pool() is not pool
+                or source.block_hash_num_tokens is None
+                or source.block_hash_num_tokens < prefix.tokens
+                or (isinstance(manager.kv_cache_config.kv_cache_groups[group].kv_cache_spec, MambaSpec)
+                    and source.block_hash_num_tokens != prefix.tokens)
+                or not pool.cached_block_hash_to_block.contain(key, page)
+            ):
+                raise ValueError("Mixed P local prefix lost its retained hashed native source")
+            if not 0 <= group < len(live) or not 0 <= column < len(live[group]):
+                raise ValueError("Mixed P local prefix lost its native retained allocation")
+            dest = live[group][column]
+            if (
+                dest.is_null or dest.ref_cnt <= 0
+                or dest.pool is None or dest.pool() is not pool
+            ):
+                raise ValueError("Mixed P local prefix lost its native retained allocation")
+            if dest is not source:
+                needed.append(KVCacheBlockCopy(source.block_id, dest.block_id))
+            pages.append((group, column, dest.block_id))
+        prefix = replace(prefix, held_pages=tuple(pages), copies=tuple(needed))
+        prefix.verify_new_request(native_request, copies)
         state.local_prefix = None
         state.local_handles = ()
         return prefix
