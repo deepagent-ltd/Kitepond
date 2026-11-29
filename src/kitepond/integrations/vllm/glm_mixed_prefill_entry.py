@@ -21,6 +21,8 @@ from .glm_prefill_bootstrap import _Profile
 from .glm_private_mixed_prefill_connector import MooncakeConnector as EarlyMooncakeConnector
 
 PRIVATE_EARLY_ALLOCATION = "kitepond_glm_private_mixed_early_allocation"
+PRIVATE_LOCAL_APC = "kitepond_glm_private_mixed_prefill_apc"
+PRIVATE_RESIDENT_PRODUCER = "kitepond_glm_private_mixed_resident_producer"
 _EARLY_CONNECTOR_MODULE = EarlyMooncakeConnector.__module__
 from .hisparse_attachment import ATTACHMENT_MODE
 
@@ -40,6 +42,38 @@ if TYPE_CHECKING:
 _WINDOW = "kitepond_glm_window"
 _FIELDS = {"p_engine_id", "p_boot_id", "d_engine_id", "d_boot_id", "decode_host",
            "prefill_dp_owner", "mixed_bidirectional"}
+
+
+def matches_mixed_prefill_apc_profile(config: VllmConfig) -> bool:
+    """Match the existing private forward P capacity and native APC layout."""
+    cache = config.cache_config
+    model = config.model_config
+    scheduler = config.scheduler_config
+    parallel = config.parallel_config
+    speculative = config.speculative_config
+    return (
+        cache.enable_prefix_caching is True
+        and cache.mamba_cache_mode == "align"
+        and (cache.block_size, cache.mamba_block_size) == (256, 256)
+        and not cache.enable_extensible_kv_cache
+        and cache.cache_dtype == "fp8_ds_mla"
+        and model.quantization == "modelopt_fp4"
+        and model.max_model_len == 262144
+        and Counter(getattr(model.hf_text_config, "layer_types", ())) == {
+            "linear_attention": 34, "indexed_attention": 11,
+        }
+        and (scheduler.max_num_seqs, scheduler.max_num_batched_tokens) == (16, 2048)
+        and scheduler.enable_chunked_prefill is True
+        and scheduler.async_scheduling is False
+        and (
+            parallel.tensor_parallel_size, parallel.data_parallel_size,
+            parallel.pipeline_parallel_size, parallel.prefill_context_parallel_size,
+            parallel.decode_context_parallel_size,
+        ) == (1, 4, 1, 1, 1)
+        and parallel.enable_expert_parallel is True
+        and speculative is not None
+        and (speculative.method, speculative.num_speculative_tokens) == ("mtp", 3)
+    )
 
 
 @dataclass(frozen=True)
@@ -70,6 +104,7 @@ class MixedPrefillRole:
         p = config.parallel_config
         transfer = config.kv_transfer_config
         early = options.get(PRIVATE_EARLY_ALLOCATION, False)
+        local_apc = options.get(PRIVATE_LOCAL_APC, False)
         expected_module = _EARLY_CONNECTOR_MODULE if early is True else None
         model = config.model_config
         speculative = config.speculative_config
@@ -92,7 +127,12 @@ class MixedPrefillRole:
             or type(early) is not bool
             or transfer is None or transfer.kv_connector != "MooncakeConnector"
             or transfer.kv_connector_module_path != expected_module or transfer.kv_role != "kv_both"
-            or (early and config.cache_config.enable_prefix_caching)
+            or type(local_apc) is not bool
+            or (early and config.cache_config.enable_prefix_caching is not local_apc)
+            or (local_apc and (
+                not early or options.get(PRIVATE_RESIDENT_PRODUCER) is not True
+                or not matches_mixed_prefill_apc_profile(config)
+            ))
             or config.cache_config.enable_extensible_kv_cache
             or config.cache_config.cache_dtype != "fp8_ds_mla"
             or model.quantization != "modelopt_fp4"
