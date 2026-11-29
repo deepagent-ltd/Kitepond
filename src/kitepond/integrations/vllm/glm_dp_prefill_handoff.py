@@ -191,7 +191,10 @@ class GlmDpPrefillHandoff:
             )
         if perf_counter() >= send.expire_time:
             raise TimeoutError("Mixed GLM P final write missed the sender lease")
-        layers = bind_dp_prefill_layers(runner, worker.dp_rank, blocks)
+        layers = bind_dp_prefill_layers(
+            runner, worker.dp_rank, blocks,
+            native_kda_boundary=final.end if mixed_bidirectional else None,
+        )
 
         # K0 must transfer the physical GDN slot observed by the model, for
         # both convolution and recurrent state, before the source lease is held.

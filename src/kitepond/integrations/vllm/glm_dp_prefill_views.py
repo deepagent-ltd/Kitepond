@@ -94,10 +94,35 @@ def _indexer_tile_rows(manager: torch.Tensor, kernel: torch.Tensor) -> int:
     return tile_rows
 
 
+def native_kda_block_at_boundary(
+    spec: MambaSpec, blocks: tuple[int, ...], boundary: int,
+) -> int:
+    """Check the resident KDA page selected by the V2 runner at its frontier."""
+    if type(boundary) is not int or boundary <= 0:
+        raise ValueError("Mixed GLM KDA needs its accepted token boundary")
+    mode = spec.mamba_cache_mode
+    if mode == "none":
+        slot = 0
+    elif mode == "align":
+        if spec.block_size != 256 or spec.num_speculative_blocks != 3:
+            raise ValueError("Mixed GLM aligned KDA needs the Flash MTP3 checkpoint geometry")
+        slot = (boundary - 1) // spec.block_size
+    else:
+        raise ValueError("Mixed GLM KDA has an unsupported native cache mode")
+    if slot >= len(blocks) or type(blocks[slot]) is not int or blocks[slot] <= 0:
+        raise ValueError("Mixed GLM KDA has no retained native page at its boundary")
+    block = blocks[slot]
+    if mode == "align" and blocks.count(block) != 1:
+        raise ValueError("Mixed GLM aligned KDA page aliases another native slot")
+    return block
+
+
 def bind_dp_prefill_layers(
     runner,
     owner: int,
     block_ids: tuple[tuple[int, ...], ...],
+    *,
+    native_kda_boundary: int | None = None,
 ) -> tuple[DpPrefillLayer, ...]:
     """Bind the native tables retained by Mooncake after exact P readiness."""
     engine = runner.vllm_config
@@ -150,11 +175,20 @@ def bind_dp_prefill_layers(
                 _check_native_state_page(manager, recurrent)
                 if conv.shape[1:] == (24576, 6):
                     conv = conv.transpose(1, 2)
+                state_blocks = blocks
+                if native_kda_boundary is not None and spec.mamba_cache_mode == "align":
+                    # Both wire readers address the logical K0 slot. Keep the
+                    # native allocation intact and rebind only its KDA view.
+                    state_blocks = (
+                        native_kda_block_at_boundary(spec, blocks, native_kda_boundary),
+                    )
                 for role, tensor in zip(
                     (CacheRole.KDA_CONV, CacheRole.KDA_RECURRENT),
                     (conv, recurrent), strict=True,
                 ):
-                    layers.append(DpPrefillLayer(CacheIdentity(name, role, model_role), tensor, blocks))
+                    layers.append(
+                        DpPrefillLayer(CacheIdentity(name, role, model_role), tensor, state_blocks)
+                    )
                 continue
             if isinstance(spec, CircularBufferSpec):
                 if spec.block_size != 8 or spec.dcp_sharded:
