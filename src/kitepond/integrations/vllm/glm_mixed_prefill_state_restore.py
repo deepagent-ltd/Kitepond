@@ -19,6 +19,7 @@ from kitepond.models.glm5next.live_windows import rank_window_records
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.kv_cache_interface import CircularBufferSpec, MambaSpec, UniformTypeKVCacheSpecs
 
+from .glm_dp_prefill_views import native_kda_block_at_boundary
 from .glm_mixed_return_state import MixedPrefillReservation
 from .glm_terminal_manifest import GlmTerminalCheckpointVerifier, GlmTerminalManifest
 from .terminal_checkpoint import TerminalPinLease, TerminalReadPermit
@@ -85,6 +86,9 @@ def _destinations(cache: KVCacheConfig, reservation: MixedPrefillReservation) ->
                     or spec.dtypes != (torch.bfloat16, torch.float32)):
                     raise ValueError("Mixed P terminal destination lost its exact native KDA geometry")
                 targets = ((CacheRole.KDA_CONV, conv), (CacheRole.KDA_RECURRENT, recurrent))
+                block_id = native_kda_block_at_boundary(
+                    spec, group.block_ids, reservation.boundary,
+                )
                 model_role = "target"
             elif isinstance(spec, CircularBufferSpec):
                 if (spec.block_size, spec.num_kv_heads, spec.head_size, spec.dtype, spec.dcp_sharded) != (
@@ -92,16 +96,17 @@ def _destinations(cache: KVCacheConfig, reservation: MixedPrefillReservation) ->
                 ):
                     raise ValueError("Mixed P terminal destination lost its replicated KPool geometry")
                 targets = ((CacheRole.KPOOL_TAIL, (2, 8, 128)),)
+                block_id = group.block_ids[0] if group.block_ids else 0
                 model_role = _mixed_kpool_model_role(layer)
             else:
                 continue
-            if not group.block_ids or not 0 < group.block_ids[0] < cache.num_blocks:
+            if not 0 < block_id < cache.num_blocks:
                 raise ValueError("Mixed P terminal destination lacks its physical K0 slot")
             for kind, shape in targets:
                 key = part_role(CacheIdentity(layer, kind, model_role))
                 if key in destinations:
                     raise ValueError("Mixed P terminal destination role appears twice")
-                destinations[key] = group_id, group.block_ids[0], shape
+                destinations[key] = group_id, block_id, shape
     if not destinations:
         raise ValueError("Mixed P terminal restore has no native state views")
     return destinations

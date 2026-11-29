@@ -174,8 +174,10 @@ def bind_native_mixed_prefill_admitted(
         raise ValueError("Mixed P owner RPC changed its native terminal state spans")
     groups = {group.group_id: group.block_ids for group in reservation.groups}
     blocks = tuple(groups.get(index, ()) for index in range(len(cache.kv_cache_groups)))
-    layers = bind_dp_prefill_layers(runner, role.dp_rank, blocks)
     boundary = lease.requested_common_tokens
+    layers = bind_dp_prefill_layers(
+        runner, role.dp_rank, blocks, native_kda_boundary=boundary,
+    )
     layout = Glm5NextPDLayout(
         reservation.request_id, source.model_fingerprint, source.config_fingerprint,
         reservation.owner, source.epoch, boundary, boundary, 0, "decode_ready",
