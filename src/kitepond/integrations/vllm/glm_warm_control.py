@@ -12,15 +12,18 @@ from json import dumps
 from time import monotonic_ns
 
 from kitepond.backends.fsl2 import BundlePlan
-from kitepond.core.readiness import _digest
+from kitepond.core.readiness import ReadyAttempt, _digest
 
+from .glm_mixed_return_state import MixedPrefillNeverOpened, MixedPrefillReservation
 from .glm_terminal_manifest import (
     GlmTerminalManifest,
     SignedTerminalRank,
     TerminalKDASelection,
     TerminalRankCheckpoint,
 )
-from .glm_terminal_return import GlmTerminalReturn, PrefillTerminalReservation
+from .glm_terminal_return import (
+    GlmTerminalReturn, PrefillTerminalReservation, matches_terminal_destination,
+)
 from .glm_warm_decode_scheduler import GlmPublishedTerminalSource
 from .host_authority import NativeHostGrant
 from .terminal_checkpoint import (
@@ -31,6 +34,8 @@ from .terminal_checkpoint import (
 )
 
 NAMESPACE = "kitepond.glm-warm-return.v1"
+TERM_PEER_ENROLL = "terminal_peer_enrollment"
+TERM_PEER_LEASE = "terminal_peer_read_lease"
 OPERATIONS = frozenset(
     {
         "warm_arm",
@@ -42,6 +47,8 @@ OPERATIONS = frozenset(
         "warm_poll",
         "warm_release",
         "warm_cancel",
+        TERM_PEER_ENROLL,
+        TERM_PEER_LEASE,
     }
 )
 
@@ -123,6 +130,13 @@ def _destination(body: dict) -> PrefillTerminalReservation:
     )
 
 
+def _mixed_destination(body: dict) -> MixedPrefillReservation:
+    return MixedPrefillReservation(**(body | {
+        "groups": _groups(body["groups"]),
+        "forward_attempt": ReadyAttempt(**body["forward_attempt"]),
+    }))
+
+
 def _source(body: dict) -> GlmPublishedTerminalSource:
     return GlmPublishedTerminalSource(
         **(
@@ -132,7 +146,7 @@ def _source(body: dict) -> GlmPublishedTerminalSource:
     )
 
 
-def _transfer(body: dict) -> GlmTerminalReturn:
+def _transfer(body: dict, decode_destination=_destination) -> GlmTerminalReturn:
     return GlmTerminalReturn(
         **(
             body
@@ -140,7 +154,7 @@ def _transfer(body: dict) -> GlmTerminalReturn:
                 "lease": _lease(body["lease"]),
                 "permit": TerminalReadPermit(**body["permit"]),
                 "manifest": _manifest(body["manifest"]),
-                "destination": _destination(body["destination"]),
+                "destination": decode_destination(body["destination"]),
             }
         )
     )
@@ -150,14 +164,29 @@ _DECODERS = {
     "source": (GlmPublishedTerminalSource, _source),
     "destination": (PrefillTerminalReservation, _destination),
     "transfer": (GlmTerminalReturn, _transfer),
+    "mixed_destination": (MixedPrefillReservation, _mixed_destination),
+    "mixed_transfer": (GlmTerminalReturn, lambda body: _transfer(body, _mixed_destination)),
+    "mixed_unopened": (MixedPrefillNeverOpened, lambda body: MixedPrefillNeverOpened(**body)),
 }
 
 
 class GlmWarmControl:
     """Use the existing private deployment key, bound to both native boots."""
 
-    def __init__(self, cold_control) -> None:
+    def __init__(self, cold_control, *, mixed_owner: tuple[str, int] | None = None) -> None:
+        if mixed_owner is not None and (
+            type(mixed_owner) is not tuple or len(mixed_owner) != 2
+            or type(mixed_owner[0]) is not str or not mixed_owner[0]
+            or mixed_owner[0] == cold_control.d_identity[0]
+            or type(mixed_owner[1]) is not int or not 0 <= mixed_owner[1] < 4
+        ):
+            raise ValueError("Native warm control requires an exact mixed P owner")
         self._cold = cold_control
+        self._mixed_owner = mixed_owner
+
+    def _require_kind(self, kind: str) -> None:
+        if kind.startswith("mixed_") and self._mixed_owner is None:
+            raise ValueError("Native warm mixed wire support is not enabled")
 
     def _mac(self, kind: str, body: dict) -> str:
         canonical = dumps(
@@ -169,8 +198,12 @@ class GlmWarmControl:
         return hmac_digest(self._cold._key, canonical.encode(), "sha256").hex()
 
     def seal(self, kind, data) -> dict:
+        self._require_kind(kind)
         expected, _ = _DECODERS[kind]
-        if type(data) is not expected:
+        if type(data) is not expected or (
+            kind in {"mixed_transfer", "transfer"}
+            and (type(data.destination) is MixedPrefillReservation) != (kind == "mixed_transfer")
+        ):
             raise ValueError("Native warm control changed its outbound message type")
         body = asdict(data)
         return {"body": body, "mac": self._mac(kind, body)}
@@ -183,6 +216,7 @@ class GlmWarmControl:
         allow_expired=False,
         clock: Callable[[], int] = monotonic_ns,
     ):
+        self._require_kind(kind)
         _, decode = _DECODERS[kind]
         if (
             type(envelope) is not dict
@@ -193,7 +227,7 @@ class GlmWarmControl:
         ):
             raise ValueError("Native warm control message is not authenticated")
         data = decode(envelope["body"])
-        if kind in {"source", "transfer"}:
+        if kind in {"source", "transfer", "mixed_transfer"}:
             lease, manifest = data.lease, data.manifest
             identity = lease.identity
             if (
@@ -212,10 +246,23 @@ class GlmWarmControl:
                 or destination.request_id != destination.grant.request_id
             ):
                 raise ValueError("Native warm P destination belongs to another boot")
-        if kind == "transfer" and (
+        if kind in {"mixed_destination", "mixed_transfer"}:
+            destination = data if kind == "mixed_destination" else data.destination
+            if (
+                destination.boot_id != self._cold.p_boot_id
+                or destination.request_id != destination.forward_attempt.request_id
+                or (destination.engine_id, destination.owner) != self._mixed_owner
+            ):
+                raise ValueError("Native mixed P destination belongs to another boot")
+        if kind in {"transfer", "mixed_transfer"} and (
             data.permit.lease_sha256 != data.lease.sha256
             or data.permit.manifest_sha256 != data.manifest.sha256
-            or data.lease.identity.epoch != data.destination.grant.epoch
+            or not matches_terminal_destination(data.lease, data.destination)
         ):
             raise ValueError("Native warm permit changed its destination")
+        if kind == "mixed_unopened" and (
+            type(data.request_id) is not str or not data.request_id
+            or not _digest(data.reservation_sha256) or not _digest(data.permit_sha256)
+        ):
+            raise ValueError("Mixed unopened message lacks its exact permit or destination")
         return data

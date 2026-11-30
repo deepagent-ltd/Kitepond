@@ -81,6 +81,7 @@ class _StagedGrant:
     decoded: bool = False
     binding: DecodeImportBinding | None = None
     detached_cold: bool = False
+    unpublished_prefill: bool = False
     mla_rank_digests: tuple[str, ...] | None = None
 
 
@@ -174,13 +175,21 @@ class HiSparseConnector(NativeHiSparseConnector):
             return
         if manager is None or self._manager is not None:
             raise ValueError("HiSparse attachment requires one native cache manager")
+        assert self.connector_scheduler is not None
+        import_step_tokens = self.connector_scheduler.import_step_tokens
         if self.stage == "prefill":
             self._borrowed = bind_prefill_host(
-                manager, engine_id=self._engine_id, boot_id=self._boot_id
+                manager,
+                engine_id=self._engine_id,
+                boot_id=self._boot_id,
+                import_step_tokens=import_step_tokens,
             )
         else:
             self.authority = bind_decode_host(
-                manager, engine_id=self._engine_id, boot_id=self._boot_id
+                manager,
+                engine_id=self._engine_id,
+                boot_id=self._boot_id,
+                import_step_tokens=import_step_tokens,
             )
         super().bind_kv_cache_manager(manager)
         self._manager = manager
@@ -207,6 +216,7 @@ class HiSparseConnector(NativeHiSparseConnector):
         *,
         imported_tokens: int = 0,
         detached_cold: bool = False,
+        unpublished_prefill: bool = False,
         mla_rank_digests: tuple[str, ...] | None = None,
     ) -> None:
         """Queue one trusted lease against the exact native Request object."""
@@ -215,13 +225,30 @@ class HiSparseConnector(NativeHiSparseConnector):
             self._manager is None
             or type(request) is not Request
             or type(grant) is not NativeHostGrant
-            or request.status != RequestStatus.WAITING
+            or not (
+                request.status == RequestStatus.WAITING
+                or (
+                    self.stage == "decode"
+                    and request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+                    and request.use_structured_output
+                )
+            )
             or request.num_computed_tokens
             or request.request_id in self._pending
             or request.request_id != grant.request_id
             or (grant.engine_id, grant.boot_id) != (self._engine_id, self._boot_id)
             or type(imported_tokens) is not int
             or type(detached_cold) is not bool
+            or type(unpublished_prefill) is not bool
+            or (
+                unpublished_prefill and (
+                    self.stage != "decode"
+                    or detached_cold
+                    or grant.prefix_tokens
+                    or not imported_tokens
+                    or mla_rank_digests is not None
+                )
+            )
             or (detached_cold and (self.stage != "decode" or grant.prefix_tokens))
             or (
                 mla_rank_digests is not None
@@ -238,7 +265,7 @@ class HiSparseConnector(NativeHiSparseConnector):
         if self.stage == "prefill":
             if imported_tokens or grant.prefix_tokens or request.max_tokens != 1:
                 raise ValueError("Prefill attachment probe requires a cold grant")
-        elif request.skip_reading_prefix_cache or not (
+        elif request.skip_reading_external_kv or not (
             0 < imported_tokens < request.num_prompt_tokens
             and imported_tokens <= grant.reservation_tokens
         ):
@@ -248,6 +275,7 @@ class HiSparseConnector(NativeHiSparseConnector):
             grant,
             imported_tokens,
             detached_cold=detached_cold,
+            unpublished_prefill=unpublished_prefill,
             mla_rank_digests=mla_rank_digests,
         )
 
@@ -261,7 +289,7 @@ class HiSparseConnector(NativeHiSparseConnector):
             or self.prefill_return_boot is None
             or type(imported_tokens) is not int
             or not 0 < imported_tokens < request.num_prompt_tokens
-            or request.skip_reading_prefix_cache
+            or request.skip_reading_external_kv
             or grant.reservation_tokens < request.num_tokens
             or grant.readonly_pages
             or grant.copy_tail is not None
@@ -309,15 +337,26 @@ class HiSparseConnector(NativeHiSparseConnector):
         self._require_scheduler_owner()
         state = self._state(request)
         if state is None:
-            params = request.kv_transfer_params or {}
-            if (
-                self._completion_routing_enabled
-                and self.stage == "decode"
-                and params.get("do_remote_prefill") is True
+            if not self._completion_routing_enabled or self.stage != "decode":
+                return None, False
+            # A plain decode-side request uses the native local scheduler and
+            # needs no staged transfer. Explicit remote prefill keeps its own
+            # admission path through the named connector.
+            params = request.kv_transfer_params
+            if params is None:
+                return 0, False
+            if not isinstance(params, Mapping):
+                return None, False
+            remote_prefill = params.get("do_remote_prefill")
+            if not params or remote_prefill is True or (
+                remote_prefill is False and len(params) == 1
             ):
                 return 0, False
             return None, False
-        if state.finished:
+        if (
+            state.finished
+            or request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+        ):
             return None, False
         if num_computed_tokens:
             raise ValueError("Attachment probe needs a fresh native prefix lookup")
@@ -327,7 +366,10 @@ class HiSparseConnector(NativeHiSparseConnector):
             if self.stage == "prefill":
                 attach_prefill_grant(self._manager, self._borrowed, state.grant)
             else:
-                attach_decode_grant(self._manager, self.authority, state.grant)
+                attach_decode_grant(
+                    self._manager, self.authority, state.grant,
+                    unpublished=state.unpublished_prefill,
+                )
             state.attached = True
         return state.imported_tokens, bool(state.imported_tokens)
 
@@ -486,10 +528,11 @@ class HiSparseConnector(NativeHiSparseConnector):
                 self._prefill_return_fences.clear()
             base = native or HiSparseConnectorWorkerMetadata({}, {})
             return PrefillReturnProofs(
-                base.enqueued_transfer_counts,
-                base.completed_transfer_counts,
-                base.completed_host_copy_dst_ids,
-                fences,
+                enqueued_transfer_counts=base.enqueued_transfer_counts,
+                completed_transfer_counts=base.completed_transfer_counts,
+                completed_host_copy_dst_ids=base.completed_host_copy_dst_ids,
+                completed_terminal_transfer_ranks=base.completed_terminal_transfer_ranks,
+                fences=fences,
             )
         if self._decode_mailbox is None:
             return native

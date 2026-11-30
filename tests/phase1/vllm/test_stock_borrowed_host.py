@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 from dataclasses import replace
+from weakref import ReferenceType
 
 import pytest
 from kitepond.integrations.vllm.borrowed_host import BorrowedHostMetadata
@@ -33,6 +34,9 @@ def test_p_has_only_lease_metadata_d_retains_physical_page_ownership():
         p.install(replace(grant, boot_id="stale"))
     readonly, writable = p.install(grant)
     assert readonly.block_id == source[0].block_id
+    assert isinstance(readonly.pool, ReferenceType) and readonly.pool() is p
+    assert isinstance(writable.pool, ReferenceType) and writable.pool() is p
+    assert source[0].pool() is d
     assert not p.is_block_writable(readonly)
     assert p.is_block_writable(writable)
     assert p.get_num_free_blocks() == 0
@@ -42,6 +46,8 @@ def test_p_has_only_lease_metadata_d_retains_physical_page_ownership():
         p.discard(grant)
     before = d.get_num_free_blocks()
     p.free_blocks((readonly, writable))
+    with pytest.raises(ValueError, match="already released"):
+        p.free_blocks((readonly, writable))
     p.discard(grant)
     assert d.get_num_free_blocks() == before
     assert owner.cancel(grant)

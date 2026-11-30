@@ -1,0 +1,185 @@
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
+@@ -1370,6 +1370,9 @@
+         engine_id: str,
+         kv_cache_config: "KVCacheConfig",
+     ):
++        self._shutdown_lock = threading.Lock()
++        self._shutdown_complete = False
++        self._sender_listener_task: asyncio.Task | None = None
+         if TransferEngine is None:
+             logger.error("Mooncake is not available")
+             raise RuntimeError("Mooncake is not available")
+@@ -1573,7 +1576,6 @@
+         self._named_control_handlers: dict[
+             str, Callable[[bytes], Awaitable[bytes]]
+         ] = {}
+-        self._named_control_listener_task: asyncio.Task | None = None
+         self._named_control_only = False
+ 
+     def _sync_block_size_with_kernel(self) -> None:
+@@ -1606,27 +1608,38 @@
+         self.shutdown()
+ 
+     def shutdown(self):
+-        """Cleanup background threads on destruction."""
+-        if self._named_control_handlers and self.sender_loop.is_running():
+-            # Async ROUTER receives must release their socket before Context.term.
+-            stopped = asyncio.run_coroutine_threadsafe(
+-                self._stop_named_control_listener(), self.sender_loop
+-            )
+-            stopped.result()
+-        self.async_zmq_ctx.term()
+-        if not self.is_kv_consumer:
+-            self._sender_executor.shutdown(wait=False)
+-            if self.sender_loop.is_running():
++        """Stop the sender before terminating the shared ZeroMQ context."""
++        with self._shutdown_lock:
++            if self._shutdown_complete:
++                return
++
++            sender_thread = getattr(self, "_sender_listener_t", None)
++            if sender_thread is not None and sender_thread.is_alive():
++                stopped = asyncio.run_coroutine_threadsafe(
++                    self._stop_sender_listener(), self.sender_loop
++                )
++                stopped.result()
++
++            context = getattr(self, "async_zmq_ctx", None)
++            if context is not None and not context.closed:
++                context.term()
++            executor = getattr(self, "_sender_executor", None)
++            if executor is not None:
++                executor.shutdown(wait=False)
++            if sender_thread is not None and sender_thread.is_alive():
+                 self.sender_loop.call_soon_threadsafe(self.sender_loop.stop)
+-                self._sender_listener_t.join()
+-            if should_launch_bootstrap_server(self.vllm_config) and hasattr(
+-                self, "bootstrap_server"
+-            ):
+-                self.bootstrap_server.shutdown()
+-        if not self.is_kv_producer and self.receiver_loop.is_running():
+-            self.receiver_loop.call_soon_threadsafe(self.receiver_loop.stop)
+-            self._mooncake_receiver_t.join()
++                sender_thread.join()
+ 
++            bootstrap = getattr(self, "bootstrap_server", None)
++            if bootstrap is not None:
++                bootstrap.shutdown()
++
++            receiver_thread = getattr(self, "_mooncake_receiver_t", None)
++            if receiver_thread is not None and receiver_thread.is_alive():
++                self.receiver_loop.call_soon_threadsafe(self.receiver_loop.stop)
++                receiver_thread.join()
++            self._shutdown_complete = True
++
+     async def register_worker_with_bootstrap(self):
+         host, port = get_mooncake_bootstrap_addr(self.vllm_config)
+         url = make_zmq_path("http", host, port) + "/register"
+@@ -1681,18 +1694,17 @@
+         """Background thread that listens for Mooncake requests, dispatches them
+         to a thread pool, and sends acknowledgments upon completion.
+         """
+-        sock = self.async_zmq_ctx.socket(zmq.ROUTER)
+-        self.side_channel_port = sock.bind_to_random_port(f"tcp://{self.hostname}")
+-        logger.debug(
+-            "Mooncake sender starting listening on path: tcp://%s:%d",
+-            self.hostname,
+-            self.side_channel_port,
+-        )
+-
+-        if self._named_control_handlers:
+-            self._named_control_listener_task = asyncio.current_task()
++        self._sender_listener_task = asyncio.current_task()
++        sock = None
+         sender_tasks: list[asyncio.Task] = []
+         try:
++            sock = self.async_zmq_ctx.socket(zmq.ROUTER)
++            self.side_channel_port = sock.bind_to_random_port(f"tcp://{self.hostname}")
++            logger.debug(
++                "Mooncake sender starting listening on path: tcp://%s:%d",
++                self.hostname,
++                self.side_channel_port,
++            )
+             await self.register_worker_with_bootstrap()
+ 
+             # Create async worker tasks that process items from the queue
+@@ -1726,9 +1738,12 @@
+             # Clean up worker tasks
+             for task in sender_tasks:
+                 task.cancel()
+-            await asyncio.gather(*sender_tasks, return_exceptions=True)
+-            sock.close()
+-            self._named_control_listener_task = None
++            try:
++                await asyncio.gather(*sender_tasks, return_exceptions=True)
++            finally:
++                if sock is not None:
++                    sock.close(linger=0)
++                self._sender_listener_task = None
+ 
+     def _decode_heartbeat(self, message: bytes) -> MooncakeLeaseHeartbeat | None:
+         try:
+@@ -1753,8 +1768,8 @@
+                 send_meta.expire_time = max(send_meta.expire_time, new_expire_time)
+         return MooncakeXferResponse(status=MooncakeXferResponseStatus.FINISH)
+ 
+-    async def _stop_named_control_listener(self) -> None:
+-        listener = self._named_control_listener_task
++    async def _stop_sender_listener(self) -> None:
++        listener = self._sender_listener_task
+         if listener is not None:
+             listener.cancel()
+             await asyncio.gather(listener, return_exceptions=True)
+@@ -2353,7 +2368,29 @@
+         return ret_value
+ 
+     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+-        """Register the KV Cache data in mooncake."""
++        """Register native memory and wait until the sender is reachable."""
++        with self._shutdown_lock:
++            if self._shutdown_complete:
++                raise RuntimeError("Mooncake worker has already shut down.")
++            startup = self._register_kv_caches(kv_caches)
++        if startup is None:
++            return
++        fut, ready_event, ready_timeout = startup
++        deadline = time.monotonic() + ready_timeout
++        while not ready_event.wait(timeout=1.0):
++            if fut.done():
++                fut.result()
++                raise RuntimeError(
++                    "Mooncake sender listener exited before becoming ready."
++                )
++            if time.monotonic() > deadline:
++                fut.cancel()
++                raise RuntimeError(
++                    "Mooncake sender listener did not become ready within "
++                    f"{ready_timeout:.0f}s."
++                )
++
++    def _register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+         logger.info("Registering KV_Caches. use_mla: %s", self.use_mla)
+ 
+         kv_data_ptrs: list[int] = []
+@@ -2580,19 +2617,7 @@
+         fut = asyncio.run_coroutine_threadsafe(
+             self._mooncake_sender_listener(ready_event), self.sender_loop
+         )
+-        deadline = time.monotonic() + ready_timeout
+-        while not ready_event.wait(timeout=1.0):
+-            if fut.done():
+-                fut.result()
+-                raise RuntimeError(
+-                    "Mooncake sender listener exited before becoming ready."
+-                )
+-            if time.monotonic() > deadline:
+-                fut.cancel()
+-                raise RuntimeError(
+-                    "Mooncake sender listener did not become ready within "
+-                    f"{ready_timeout:.0f}s."
+-                )
++        return fut, ready_event, ready_timeout
+ 
+     def unregister_kv_caches(self) -> None:
+         if self._kv_unregistered or not self.seen_base_addresses:

@@ -115,26 +115,28 @@ def _configure_host_pool(args: argparse.Namespace, dp: bool, dcp: int, runtime: 
     args.kv_transfer_config = replace(transfer, kv_connector_extra_config=options)
 
 
-def _configure_dcp8_speculation(args: argparse.Namespace, *, full_glm: bool = False) -> None:
+def _configure_native_mtp3(
+    args: argparse.Namespace, *, draft_dcp: int, full_glm: bool
+) -> bool:
     if any(
         option is not None
         for option in (args.spec_method, args.spec_model, args.spec_tokens)
     ):
-        raise ValueError("DCP8 MTP3 requires --speculative-config")
+        raise ValueError(f"DCP{draft_dcp} MTP3 requires --speculative-config")
     requested = args.speculative_config
     if requested is None:
         if full_glm:
             raise ValueError(
-                'Full GLM-5.3 requires --speculative-config '
+                'GLM-5.3-NVFP4 requires --speculative-config '
                 '{"method":"mtp","num_speculative_tokens":3}'
             )
-        return
+        return False
 
     mtp3 = {
         "method": "mtp",
         "num_speculative_tokens": 3,
         "draft_tensor_parallel_size": 8,
-        "draft_decode_context_parallel_size": 8,
+        "draft_decode_context_parallel_size": draft_dcp,
     }
     if (
         not isinstance(requested, dict)
@@ -148,14 +150,60 @@ def _configure_dcp8_speculation(args: argparse.Namespace, *, full_glm: bool = Fa
         )
     ):
         raise ValueError(
-            'DCP8 supports native MTP3 via --speculative-config '
-            '{"method":"mtp","num_speculative_tokens":3} with draft TP8/DCP8'
+            f'DCP{draft_dcp} supports native MTP3 via --speculative-config '
+            f'{{"method":"mtp","num_speculative_tokens":3}} with draft TP8/DCP{draft_dcp}'
         )
     args.speculative_config = mtp3
-    if not full_glm:
+    return True
+
+
+def _configure_dcp8_speculation(args: argparse.Namespace, *, full_glm: bool = False) -> None:
+    enabled = _configure_native_mtp3(args, draft_dcp=8, full_glm=full_glm)
+    if enabled and not full_glm:
         args.attention_config = replace(
             args.attention_config, enable_glm_flash_dcp8_mtp3=True
         )
+
+
+def _configure_dcp8_cache(args: argparse.Namespace, kind: CheckpointKind) -> None:
+    full_glm = kind == CheckpointKind.MODEL_OPT_MIXED
+    enable_apc = args.enable_prefix_caching is True
+    if enable_apc and (
+        kind not in (CheckpointKind.FLASH_NVFP4, CheckpointKind.MODEL_OPT_MIXED)
+        or args.speculative_config is None
+        or (args.max_num_seqs or 0) > (32 if full_glm else 16)
+    ):
+        raise ValueError(
+            "DCP8 APC requires native MTP3 and either GLM-5.3-Flash-NVFP4 "
+            "with up to 16 sequences or GLM-5.3-NVFP4 with up to 32 sequences."
+        )
+    _configure_dcp8_speculation(args, full_glm=full_glm)
+    _require(
+        args,
+        block_size=64 if full_glm else 256,
+        cp_kv_cache_interleave_size=4,
+        dcp_comm_backend="ag_rs",
+        distributed_executor_backend="mp",
+        enable_prefix_caching=enable_apc,
+        enable_extensible_kv_cache=False,
+    )
+    if enable_apc and not full_glm:
+        if args.mamba_cache_mode in (None, "none"):
+            args.mamba_cache_mode = "align"
+        _require(args, mamba_cache_mode="align", mamba_block_size=256)
+    else:
+        _require(args, mamba_cache_mode="none")
+
+
+def _configure_full_dcp1_cache(args: argparse.Namespace) -> None:
+    _configure_native_mtp3(args, draft_dcp=1, full_glm=True)
+    _require(
+        args,
+        block_size=64,
+        distributed_executor_backend="mp",
+        enable_prefix_caching=False,
+        enable_extensible_kv_cache=False,
+    )
 
 
 def _prepare_serve(args: argparse.Namespace) -> None:
@@ -183,33 +231,57 @@ def _prepare_serve(args: argparse.Namespace) -> None:
     args.model = args.model_tag or args.model
     model = inspect_checkpoint(Path(args.model))
     full_glm = model.kind == CheckpointKind.MODEL_OPT_MIXED
-    if full_glm and mode != (8, 1, 8):
-        raise ValueError("Full GLM-5.3 NVFP4 requires TP8 with DP1 and DCP8")
-    if model.kind == CheckpointKind.FLASH_FP8 and mode != (8, 1, 1):
-        raise ValueError("GLM-5.3-Flash FP8 requires TP8 with DP1 and DCP1")
+    if full_glm and mode not in ((8, 1, 1), (8, 1, 8)):
+        raise ValueError("GLM-5.3-NVFP4 requires TP8 with DP1 and DCP1 or DCP8")
+    if model.kind == CheckpointKind.FLASH_FP8:
+        if mode == (1, 8, 1):
+            if args.speculative_config != {"method": "mtp", "num_speculative_tokens": 3}:
+                raise ValueError(
+                    'GLM-5.3-Flash DP8 requires --speculative-config '
+                    '{"method":"mtp","num_speculative_tokens":3}'
+                )
+            _require(args, enable_prefix_caching=False)
+        elif mode == (8, 1, 8) and args.speculative_config is None:
+            raise ValueError(
+                'GLM-5.3-Flash FP8 DCP8 requires --speculative-config '
+                '{"method":"mtp","num_speculative_tokens":3}'
+            )
+
+    if model.kind in (CheckpointKind.FLASH_FP8, CheckpointKind.FLASH_NVFP4):
+        if mode == (8, 1, 8) and (args.max_num_seqs or 0) > 16:
+            graph = args.compilation_config
+            if not isinstance(graph, dict):
+                graph = vars(graph)
+            decode_sizes = graph.get("decode_cudagraph_capture_request_sizes")
+            legacy_sizes = (
+                args.cudagraph_capture_sizes or graph.get("cudagraph_capture_sizes")
+            )
+            explicit_c32 = (
+                32 in decode_sizes if decode_sizes is not None else 128 in (legacy_sizes or ())
+            )
+            if args.max_num_seqs != 32 or not explicit_c32:
+                raise ValueError(
+                    "Flash DCP8 admits either up to 16 sequences or explicit "
+                    "C32 with a 32-request decode graph (128 legacy graph tokens)."
+                )
 
     _, dp, dcp = mode
     _require(args, enable_expert_parallel=True, data_parallel_size_local=dp)
-    _require(args, kv_cache_dtype="fp8_ds_mla" if dcp == 8 else "fp8")
+    _require(args, kv_cache_dtype="fp8_ds_mla" if full_glm or dcp == 8 else "fp8")
     if dcp == 8:
-        _configure_dcp8_speculation(args, full_glm=full_glm)
-        _require(
-            args,
-            block_size=64 if full_glm else 256,
-            cp_kv_cache_interleave_size=4,
-            dcp_comm_backend="ag_rs",
-            distributed_executor_backend="mp",
-            enable_prefix_caching=False,
-            enable_extensible_kv_cache=False,
-            mamba_cache_mode="none",
-        )
+        _configure_dcp8_cache(args, model.kind)
+    elif full_glm:
+        _configure_full_dcp1_cache(args)
 
     attention = args.attention_config
     if full_glm:
         _require(args, dcp_q_replicate=False)
         if attention.enable_glm_flash_dcp8_mtp3:
             raise ValueError("Full GLM-5.3 uses the DeepseekV32 MTP layer")
-        attention = replace(attention, enable_glm53_full_dcp8=True)
+        if dcp == 8:
+            attention = replace(attention, enable_glm53_full_dcp8=True)
+        elif attention.enable_glm53_full_dcp8:
+            raise ValueError("The GLM-5.3-NVFP4 DCP8 layout requires DCP8")
     elif attention.enable_glm53_full_dcp8:
         raise ValueError("The full GLM-5.3 layout requires the full checkpoint")
 

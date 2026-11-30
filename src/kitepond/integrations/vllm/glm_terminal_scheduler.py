@@ -146,7 +146,7 @@ class GlmTerminalCheckpointScheduler(StockTerminalCheckpointScheduler):
             if lease is None or lease.step_index != self.current_step:
                 continue
             if (
-                req_id not in model_runner_output.req_id_to_index
+                req_id not in model_runner_output.req_ids
                 or req_id in self._terminal_frames
             ):
                 raise ValueError("GLM terminal frame lacks its exact native completion")

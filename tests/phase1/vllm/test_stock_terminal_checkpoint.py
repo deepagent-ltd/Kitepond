@@ -51,7 +51,8 @@ def capture(tmp_path):
                 "hidden_size": 16,
                 "word_embed_proj_dim": 16,
                 "ffn_dim": 32,
-                "num_attention_heads": 2,
+                "num_attention_heads": 4,
+                "num_key_value_heads": 1,
                 "num_hidden_layers": 1,
                 "max_position_embeddings": 128,
                 "pad_token_id": 0,
@@ -71,9 +72,11 @@ def capture(tmp_path):
         host_layers=("source",),
         device_layers=("index",),
         verify_native_checkpoint=None,
+        parallel_config=None,
     ):
         cfg = VllmConfig(
             model_config=model,
+            **({"parallel_config": parallel_config} if parallel_config else {}),
             cache_config=CacheConfig(block_size=BLOCK, enable_prefix_caching=False),
             scheduler_config=SchedulerConfig(
                 max_model_len=128,
@@ -108,7 +111,13 @@ def capture(tmp_path):
             ),
             KVCacheGroupSpec(
                 ["resident"],
-                HiSparseResidentSpec(block_size=BLOCK, page_size=4 * BLOCK),
+                HiSparseResidentSpec(
+                    block_size=BLOCK,
+                    page_size=4 * BLOCK,
+                    dcp_sharded=(
+                        cfg.parallel_config.decode_context_parallel_size > 1
+                    ),
+                ),
                 enable_kv_transfer=False,
             ),
             KVCacheGroupSpec(
@@ -190,7 +199,6 @@ def submit(scheduler, owner, request_id="r", *, arm=True):
     step = scheduler.schedule()
     output = ModelRunnerOutput(
         req_ids=[request_id],
-        req_id_to_index={request_id: 0},
         sampled_token_ids=[[33]],
     )
     return request, step, output

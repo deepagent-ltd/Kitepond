@@ -26,7 +26,10 @@ TOKEN_ENV = "KITEPOND_GLM_COLD_HTTP_TOKEN"
 MAX_CONTROL_BYTES = 32 * 1024
 CONTROL_TIMEOUT_SECONDS = 10
 _OPERATIONS = frozenset(
-    {"reserve", "read_ready", "confirm_ready", "status", SETTLEMENT_OPERATION}
+    {
+        "reserve", "read_ready", "confirm_ready", "confirm_resident_ready",
+        "status", SETTLEMENT_OPERATION,
+    }
 )
 _HEX = frozenset("0123456789abcdef")
 
@@ -56,6 +59,20 @@ def check_ready_batch(payload: dict) -> ReadyAttempt:
     ):
         raise ValueError("Invalid READY quorum")
     return attempt
+
+
+def check_resident_ready(payload: dict) -> ReadyAttempt:
+    if (
+        not isinstance(payload, dict)
+        or payload.keys() != {"attempt", "owner", "valid_tokens", "mac"}
+        or type(payload["owner"]) is not int
+        or not 0 <= payload["owner"] < 4
+        or type(payload["valid_tokens"]) is not int
+        or not 0 < payload["valid_tokens"] < 2**31
+        or not is_control_token(payload["mac"])
+    ):
+        raise ValueError("Invalid resident P READY")
+    return ReadyAttempt(**payload["attempt"])
 
 
 def _json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -104,6 +121,8 @@ def _parse_body(raw: bytearray) -> tuple[str, dict]:
         ReadyAttempt(**payload)
     elif operation == "confirm_ready":
         check_ready_batch(payload)
+    elif operation == "confirm_resident_ready":
+        check_resident_ready(payload)
     elif payload:
         raise ValueError("Read-only control takes no request fields")
     return operation, payload
@@ -158,6 +177,7 @@ async def private_control_ingress(
     token_env: str,
     parse_body,
     byte_limit: int = MAX_CONTROL_BYTES,
+    control_factory=ConnectorControlTransport,
 ):
     """Share the narrow loopback-only HTTP transport for explicit control routes."""
     if request.scope["path"] != path:
@@ -221,7 +241,7 @@ async def private_control_ingress(
 
     engine = getattr(request.app.state, "engine_client", None)
     try:
-        control = ConnectorControlTransport(
+        control = control_factory(
             getattr(engine, "engine_core", None), namespace=namespace
         )
     except ConnectorControlUnavailable:

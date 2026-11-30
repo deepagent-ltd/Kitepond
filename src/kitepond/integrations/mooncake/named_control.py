@@ -41,6 +41,8 @@ class GlmWindowControlScope:
     key: bytes = field(repr=False)
     reverse: bool = False
     forward_abort: bool = False
+    prefill_dp_owner: int | None = None
+    decode_dp_owner: int | None = None
 
     def __post_init__(self) -> None:
         if (
@@ -55,12 +57,70 @@ class GlmWindowControlScope:
             or len(self.key) != _SIGNATURE_BYTES
             or type(self.reverse) is not bool
             or type(self.forward_abort) is not bool
+            or any(
+                owner is not None and (type(owner) is not int or not 0 <= owner < 4)
+                for owner in (self.prefill_dp_owner, self.decode_dp_owner)
+            )
+            or (
+                self.prefill_dp_owner is not None and self.decode_dp_owner is not None
+            )
         ):
             raise ValueError("Invalid GLM control boot, rank or local key")
 
     @property
     def namespace(self) -> str:
+        if self.prefill_dp_owner is not None:
+            direction = "reverse" if self.reverse else "forward"
+            return f"kitepond.glm-dp-{direction}-v1.p{self.prefill_dp_owner}.d{self.rank}"
+        if self.decode_dp_owner is not None:
+            direction = "reverse" if self.reverse else "forward"
+            return (
+                f"kitepond.glm-dp-decode-{direction}-v1."
+                f"p{self.rank}.d{self.decode_dp_owner}"
+            )
         return _REVERSE_NAMESPACE if self.reverse else NAMESPACE
+
+    def _is_prefill_owner(self, worker) -> bool:
+        return (
+            worker.tp_size == 1
+            and worker.tp_rank == 0
+            and worker.dp_rank == self.prefill_dp_owner
+        )
+
+    def _is_decode_rank(self, worker) -> bool:
+        return worker.tp_size == 4 and worker.tp_rank == self.rank
+
+    def _is_tp_prefill_rank(self, worker) -> bool:
+        return self._is_decode_rank(worker) and worker.dp_rank == 0
+
+    def _is_dp_decode_owner(self, worker) -> bool:
+        return (
+            worker.tp_size == 1
+            and worker.tp_rank == 0
+            and worker.dp_rank == self.decode_dp_owner
+        )
+
+    def matches_source(self, worker) -> bool:
+        if self.decode_dp_owner is not None:
+            if self.reverse:
+                return self._is_dp_decode_owner(worker)
+            return self._is_tp_prefill_rank(worker)
+        if self.prefill_dp_owner is None:
+            return worker.tp_rank == self.rank
+        if self.reverse:
+            return self._is_decode_rank(worker)
+        return self._is_prefill_owner(worker)
+
+    def matches_destination(self, worker) -> bool:
+        if self.decode_dp_owner is not None:
+            if self.reverse:
+                return self._is_tp_prefill_rank(worker)
+            return self._is_dp_decode_owner(worker)
+        if self.prefill_dp_owner is None:
+            return worker.tp_rank == self.rank
+        if self.reverse:
+            return self._is_prefill_owner(worker)
+        return self._is_decode_rank(worker)
 
     @property
     def supports_abort(self) -> bool:
@@ -72,12 +132,21 @@ class GlmWindowControlScope:
             or attempt.source_boot_id
             != (self.decode_boot_id if self.reverse else self.source_boot_id)
             or attempt.rank != self.rank
-            or (self.reverse and attempt.mla_rank_digests is not None)
+            or (
+                (
+                    self.reverse
+                    or self.prefill_dp_owner is not None
+                    or self.decode_dp_owner is not None
+                )
+                and attempt.mla_rank_digests is not None
+            )
         ):
             raise ValueError("GLM control changed its qualified source rank")
 
     @property
     def _domain(self) -> bytes:
+        if self.prefill_dp_owner is not None or self.decode_dp_owner is not None:
+            return self.namespace.encode("ascii") + b"\x00"
         if self.reverse:
             return b"kitepond/glm-terminal-return-v1\x00"
         return _AUTH_DOMAIN
@@ -114,7 +183,12 @@ class GlmWindowControlScope:
         return (
             operation in ("fetch", "commit")
             or (self.supports_abort and operation in ("abort", "settle"))
-            or (not self.reverse and operation == "prepare_mla")
+            or (
+                not self.reverse
+                and self.prefill_dp_owner is None
+                and self.decode_dp_owner is None
+                and operation == "prepare_mla"
+            )
         )
 
     def open(self, direction, packet):
@@ -197,7 +271,7 @@ class GlmWindowControlHandler:
         forward_abort = scope.forward_abort and not scope.reverse
         if (
             worker.is_kv_consumer
-            or worker.tp_rank != scope.rank
+            or not scope.matches_source(worker)
             or not callable(source)
             or not callable(binder)
             or (admit_source is not None and not callable(admit_source))
@@ -539,7 +613,7 @@ def bind_glm_window_peer(
 
     if (
         worker.is_kv_producer
-        or worker.tp_rank != scope.rank
+        or not scope.matches_destination(worker)
         or type(source_address) is not str
         or not source_address.startswith("tcp://")
     ):
@@ -573,7 +647,7 @@ async def connect_glm_window_peer(
     resolve = getattr(worker, "resolve_named_control_peer", None)
     if (
         worker.is_kv_producer
-        or worker.tp_rank != scope.rank
+        or not scope.matches_destination(worker)
         or not callable(resolve)
         or type(remote_engine_id) is not str
         or not remote_engine_id
@@ -581,8 +655,13 @@ async def connect_glm_window_peer(
         or not bootstrap_address.startswith(("http://", "https://"))
     ):
         raise ValueError("GLM Mooncake control requires its native bootstrap route")
+    route = {}
+    if scope.prefill_dp_owner is not None:
+        route["remote_tp_rank"] = scope.rank if scope.reverse else 0
+    elif scope.decode_dp_owner is not None:
+        route["remote_tp_rank"] = 0 if scope.reverse else scope.rank
     source_address = await asyncio.wait_for(
-        resolve(remote_engine_id, bootstrap_address), discovery_timeout
+        resolve(remote_engine_id, bootstrap_address, **route), discovery_timeout
     )
     with bind_glm_window_peer(worker, source_address, scope) as peer:
         yield peer

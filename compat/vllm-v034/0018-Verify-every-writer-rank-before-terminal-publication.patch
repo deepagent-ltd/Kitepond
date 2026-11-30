@@ -1,0 +1,250 @@
+From 46230a0a4a562d88400cdd439a75b5b17ab562f6 Mon Sep 17 00:00:00 2001
+From: deepagent-ai <deepagent-ai@deepagent.ltd>
+Date: Sat, 28 Nov 2026 13:49:05 +0000
+Subject: [PATCH] Require actual native rank completion for every terminal
+ HiSparse write
+
+Carry writer-rank identity from the existing DMA completion event. Keep normal spills and host copies unchanged and leave partial/foreign terminal receipts unreadable.
+---
+ .../kv_connector/v1/hisparse/connector.py     | 39 ++++++++++++++++---
+ .../kv_connector/v1/hisparse/worker.py        | 26 +++++++++----
+ vllm/v1/hisparse/coordinator.py               | 28 ++++++++++++-
+ vllm/v1/hisparse/types.py                     |  4 ++
+ 4 files changed, 82 insertions(+), 15 deletions(-)
+
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/connector.py
+index 088add9..2eb1189 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/connector.py
+@@ -4,7 +4,7 @@
+ 
+ from __future__ import annotations
+ 
+-from dataclasses import dataclass
++from dataclasses import dataclass, field
+ from typing import TYPE_CHECKING, Any
+ 
+ import torch
+@@ -68,6 +68,9 @@ class HiSparseConnectorWorkerMetadata(KVConnectorWorkerMetadata):
+     enqueued_transfer_counts: dict[int, int]
+     completed_transfer_counts: dict[int, int]
+     completed_host_copy_dst_ids: tuple[int, ...] = ()
++    completed_terminal_transfer_ranks: dict[int, frozenset[int]] = field(
++        default_factory=dict
++    )
+ 
+     def aggregate(self, other: KVConnectorWorkerMetadata) -> KVConnectorWorkerMetadata:
+         assert isinstance(other, HiSparseConnectorWorkerMetadata)
+@@ -78,6 +81,11 @@ class HiSparseConnectorWorkerMetadata(KVConnectorWorkerMetadata):
+                 combined[transfer_id] = combined.get(transfer_id, 0) + count
+             return combined
+ 
++        terminal_ranks = self.completed_terminal_transfer_ranks.copy()
++        for transfer_id, ranks in other.completed_terminal_transfer_ranks.items():
++            terminal_ranks[transfer_id] = (
++                terminal_ranks.get(transfer_id, frozenset()) | ranks
++            )
+         return HiSparseConnectorWorkerMetadata(
+             enqueued_transfer_counts=add_counts(
+                 self.enqueued_transfer_counts, other.enqueued_transfer_counts
+@@ -89,6 +97,7 @@ class HiSparseConnectorWorkerMetadata(KVConnectorWorkerMetadata):
+             completed_host_copy_dst_ids=tuple(
+                 {*self.completed_host_copy_dst_ids, *other.completed_host_copy_dst_ids}
+             ),
++            completed_terminal_transfer_ranks=terminal_ranks,
+         )
+ 
+ 
+@@ -217,6 +226,7 @@ class HiSparseConnectorScheduler:
+         self.coordinator.update_spills(
+             metadata.enqueued_transfer_counts,
+             metadata.completed_transfer_counts,
++            metadata.completed_terminal_transfer_ranks,
+         )
+ 
+ 
+@@ -273,12 +283,26 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
+ 
+     def bind_kv_cache_manager(self, kv_cache_manager: KVCacheManager) -> None:
+         assert self.connector_scheduler is not None
+-        self.connector_scheduler.bind_coordinator(
+-            get_hisparse_coordinator(
+-                kv_cache_manager,
+-                import_step_tokens=self.connector_scheduler.import_step_tokens,
+-            )
++        coordinator = get_hisparse_coordinator(
++            kv_cache_manager,
++            import_step_tokens=self.connector_scheduler.import_step_tokens,
+         )
++        parallel = self._vllm_config.parallel_config
++        if (
++            parallel.pipeline_parallel_size == 1
++            and parallel.prefill_context_parallel_size == 1
++            and parallel.nnodes_within_dp == 1
++        ):
++            if self._kv_cache_config.hisparse_shared_host_pool:
++                # The worker registers TP rank zero as this shared pool's writer.
++                coordinator.terminal_writer_ranks = frozenset({0})
++            elif (
++                parallel.decode_context_parallel_size == parallel.tensor_parallel_size
++            ):
++                coordinator.terminal_writer_ranks = frozenset(
++                    range(parallel.tensor_parallel_size)
++                )
++        self.connector_scheduler.bind_coordinator(coordinator)
+ 
+     @property
+     def requires_kv_delivery(self) -> bool:
+@@ -384,6 +408,9 @@ class HiSparseConnector(KVConnectorBase_V1, SupportsHMA):
+             enqueued_transfer_counts={transfer_id: 1 for transfer_id in enqueued},
+             completed_transfer_counts={transfer_id: 1 for transfer_id in completed},
+             completed_host_copy_dst_ids=tuple(host_copies),
++            completed_terminal_transfer_ranks=(
++                self.connector_worker.take_terminal_writer_acks(completed)
++            ),
+         )
+ 
+     def shutdown(self) -> None:
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py b/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py
+index cdd9f39..97a1e99 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py
+@@ -433,6 +433,7 @@ class HiSparseConnectorWorker:
+         self._completed_host_copy_dst_ids: list[int] = []
+         self._post_forward_transfers: list[SparseKVPageTransfer] = []
+         self._enqueued_transfer_ids: list[int] = []
++        self._terminal_transfer_ids: set[int] = set()
+         self._pending_transfer_events: deque[tuple[torch.Event, tuple[int, ...]]] = (
+             deque()
+         )
+@@ -542,13 +543,14 @@ class HiSparseConnectorWorker:
+         # A terminal transfer copies an already accepted pinned page, after
+         # the preceding step's draft mirrors. It must do a real DMA even when
+         # the normal post-forward path can acknowledge eager row mirrors.
+-        self._enqueue_transfers(
+-            [
+-                transfer
+-                for transfer in transfers
+-                if not transfer.restore and transfer.materialize_host
+-            ]
+-        )
++        terminal_transfers = [
++            transfer for transfer in transfers if transfer.materialize_host
++        ]
++        self._enqueue_transfers(terminal_transfers)
++        if self.is_host_writer:
++            self._terminal_transfer_ids.update(
++                transfer.transfer_id for transfer in terminal_transfers
++            )
+         self._pending_invalid_block_ids.extend(metadata.source_block_ids)
+         if request_state_indices is not None:
+             self.set_request_state_indices(request_state_indices)
+@@ -1090,6 +1092,16 @@ class HiSparseConnectorWorker:
+             completed.extend(transfer_ids)
+         return enqueued, completed
+ 
++    def take_terminal_writer_acks(
++        self, completed: list[int]
++    ) -> dict[int, frozenset[int]]:
++        terminal_ids = self._terminal_transfer_ids.intersection(completed)
++        if not terminal_ids:
++            return {}
++        self._terminal_transfer_ids.difference_update(terminal_ids)
++        writer_rank = frozenset({get_tensor_model_parallel_rank()})
++        return {transfer_id: writer_rank for transfer_id in terminal_ids}
++
+     def shutdown(self) -> None:
+         if not self._initialized:
+             return
+diff --git a/vllm/v1/hisparse/coordinator.py b/vllm/v1/hisparse/coordinator.py
+index dc2b170..ee261e1 100644
+--- a/vllm/v1/hisparse/coordinator.py
++++ b/vllm/v1/hisparse/coordinator.py
+@@ -83,6 +83,7 @@ class _PendingSpill:
+     expected_worker_completions: int = 0
+     worker_completions: int = 0
+     enqueue_applied: bool = False
++    terminal_completed_ranks: set[int] | None = None
+ 
+ 
+ class HiSparseCoordinator:
+@@ -110,6 +111,7 @@ class HiSparseCoordinator:
+         self.import_step_tokens = import_step_tokens
+         self.num_reprefillable_tokens = num_reprefillable_tokens
+         self.max_model_len = max_model_len
++        self.terminal_writer_ranks: frozenset[int] = frozenset()
+         groups = kv_cache_config.kv_cache_groups
+ 
+         resident_managers: list[HiSparseResidentManager] = []
+@@ -514,6 +516,8 @@ class HiSparseCoordinator:
+         state = self.request_states.get(request_id)
+         if manager is None or not self.resident_managers or state is None:
+             raise ValueError("HiSparse terminal host owner is not live")
++        if not self.terminal_writer_ranks:
++            raise ValueError("HiSparse terminal host writers are not bound")
+         num_pages = cdiv(num_tokens, manager.block_size)
+         blocks = manager.req_to_blocks.get(request_id, ())[:num_pages]
+         if (
+@@ -706,6 +710,7 @@ class HiSparseCoordinator:
+             host_block=host_block,
+             resident_blocks=tuple(blocks),
+             restore=restore,
++            terminal_completed_ranks=set() if materialize_host else None,
+         )
+         state.pending_pages[page_idx] = spill_id
+         self.spills_to_send.append(plan)
+@@ -864,15 +869,34 @@ class HiSparseCoordinator:
+         self,
+         enqueued_counts: Mapping[int, int],
+         completed_counts: Mapping[int, int],
++        terminal_completed_ranks: Mapping[int, frozenset[int]] | None = None,
+     ) -> None:
+         for spill_id, count in enqueued_counts.items():
+             pending = self.pending_spills.get(spill_id)
+-            if pending is not None and pending.expected_worker_completions == 0:
++            if (
++                pending is not None
++                and pending.terminal_completed_ranks is None
++                and pending.expected_worker_completions == 0
++            ):
+                 pending.expected_worker_completions = count
+         for spill_id, count in completed_counts.items():
+             pending = self.pending_spills.get(spill_id)
+-            if pending is not None:
++            if pending is not None and pending.terminal_completed_ranks is None:
+                 pending.worker_completions += count
++        for spill_id, ranks in (terminal_completed_ranks or {}).items():
++            pending = self.pending_spills.get(spill_id)
++            if pending is None:
++                continue
++            if (
++                pending.terminal_completed_ranks is None
++                or not ranks
++                or not ranks.issubset(self.terminal_writer_ranks)
++            ):
++                raise ValueError("Invalid HiSparse terminal host writer ACK")
++            pending.terminal_completed_ranks.update(ranks)
++            if pending.terminal_completed_ranks == self.terminal_writer_ranks:
++                pending.expected_worker_completions = len(self.terminal_writer_ranks)
++                pending.worker_completions = len(pending.terminal_completed_ranks)
+ 
+         self._apply_enqueued_spills()
+         self._complete_host_writes()
+diff --git a/vllm/v1/hisparse/types.py b/vllm/v1/hisparse/types.py
+index 8b9dce8..da21db8 100644
+--- a/vllm/v1/hisparse/types.py
++++ b/vllm/v1/hisparse/types.py
+@@ -19,6 +19,10 @@ class SparseKVPageTransfer:
+     # A final dirty page needs a real copy even when row mirrors are enabled.
+     materialize_host: bool = False
+ 
++    def __post_init__(self) -> None:
++        if self.restore and self.materialize_host:
++            raise ValueError("A terminal host write cannot restore a device page")
++
+ 
+ @dataclass(frozen=True)
+ class SparseKVRowMirror:
+-- 
+2.43.0
+

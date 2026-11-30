@@ -164,10 +164,11 @@ class DecodeReceiveProofs(HiSparseConnectorWorkerMetadata):
         base = super().aggregate(other)
         incoming = other.receipts if isinstance(other, DecodeReceiveProofs) else ()
         return DecodeReceiveProofs(
-            base.enqueued_transfer_counts,
-            base.completed_transfer_counts,
-            base.completed_host_copy_dst_ids,
-            self.receipts + incoming,
+            enqueued_transfer_counts=base.enqueued_transfer_counts,
+            completed_transfer_counts=base.completed_transfer_counts,
+            completed_host_copy_dst_ids=base.completed_host_copy_dst_ids,
+            completed_terminal_transfer_ranks=base.completed_terminal_transfer_ranks,
+            receipts=self.receipts + incoming,
         )
 
 
@@ -264,8 +265,9 @@ class DecodeReceiveMailbox:
             self._unreported.clear()
         base = base or HiSparseConnectorWorkerMetadata({}, {})
         return DecodeReceiveProofs(
-            base.enqueued_transfer_counts,
-            base.completed_transfer_counts,
-            base.completed_host_copy_dst_ids,
-            pending,
+            enqueued_transfer_counts=base.enqueued_transfer_counts,
+            completed_transfer_counts=base.completed_transfer_counts,
+            completed_host_copy_dst_ids=base.completed_host_copy_dst_ids,
+            completed_terminal_transfer_ranks=base.completed_terminal_transfer_ranks,
+            receipts=pending,
         )

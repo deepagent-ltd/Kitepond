@@ -19,8 +19,10 @@ from kitepond.models.glm5next.shared_mla import (
 )
 
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
+from vllm.outputs import RequestError
 from vllm.v1.core.sched.scheduler import Scheduler
-from vllm.v1.request import Request
+from vllm.v1.request import Request, RequestStatus
+from vllm.v1.token_buffer import TokenBuffer
 
 from .glm_cold_prefill_admission import (
     ColdPrefillAdmission,
@@ -28,7 +30,11 @@ from .glm_cold_prefill_admission import (
     ColdPrefillOffer,
     ColdPrefillPrompt,
 )
-from .glm_prefill_bootstrap import stage_native_glm_k0_request
+from .glm_prefill_bootstrap import (
+    PRIVATE_MIXED_DECODE,
+    _Profile,
+    stage_native_glm_k0_request,
+)
 from .glm_settlement import OPERATION as SETTLEMENT_OPERATION
 from .glm_settlement import observe_glm_owner_settlement
 from .hisparse_attachment import HiSparseConnector
@@ -38,6 +44,27 @@ _ADMISSION_CONFIG = "kitepond_glm_cold_prefill"
 _KEY_ENV = "KITEPOND_GLM_COLD_PREFILL_KEY_FILE"
 _OFFER_PARAM = "kitepond_cold_prefill_offer"
 _NAMESPACE = "kitepond.glm-cold-prefill.v1"
+_GRAMMAR_DEADLINE_ERROR = "kitepond_prefill_grammar_deadline"
+
+
+def _read_cold_prefill_key() -> bytes:
+    path = os.environ.get(_KEY_ENV)
+    if not path or not Path(path).is_absolute():
+        raise ValueError("Cold prefill needs an absolute private control key file")
+    flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    with os.fdopen(os.open(path, flags), "rb") as handle:
+        info = os.fstat(handle.fileno())
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.geteuid()
+            or stat.S_IMODE(info.st_mode) not in {0o400, 0o600}
+            or info.st_size != 32
+        ):
+            raise ValueError(
+                "Cold prefill key must be a private 32-byte local file"
+            )
+        key = handle.read(33)
+    return key
 
 
 @dataclass(frozen=True)
@@ -61,22 +88,7 @@ class _Deployment:
             or owner.stage != stage
         ):
             raise ValueError("Cold prefill requires its explicit synchronous role")
-        path = os.environ.get(_KEY_ENV)
-        if not path or not Path(path).is_absolute():
-            raise ValueError("Cold prefill needs an absolute private control key file")
-        flags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
-        with os.fdopen(os.open(path, flags), "rb") as handle:
-            info = os.fstat(handle.fileno())
-            if (
-                not stat.S_ISREG(info.st_mode)
-                or info.st_uid != os.geteuid()
-                or stat.S_IMODE(info.st_mode) not in {0o400, 0o600}
-                or info.st_size != 32
-            ):
-                raise ValueError(
-                    "Cold prefill key must be a private 32-byte local file"
-                )
-            key = handle.read(33)
+        key = _read_cold_prefill_key()
         directory = None
         if stage == "prefill":
             k0 = options.get("kitepond_glm_prefill_k0")
@@ -117,13 +129,13 @@ def _native_prompt(request: Request, epoch: int) -> ColdPrefillPrompt:
     tokens = request.prompt_token_ids
     if (
         not isinstance(params, dict)
-        or not isinstance(tokens, list)
+        or type(tokens) not in (list, TokenBuffer)
         or len(tokens) != request.num_prompt_tokens
         or request.resumable
     ):
         raise ValueError("Cold prefill transport needs one native raw-token request")
     return ColdPrefillPrompt.from_tokens(
-        request.request_id, params["transfer_id"], epoch, tokens
+        request.request_id, params["transfer_id"], epoch, list(tokens)
     )
 
 
@@ -286,6 +298,7 @@ class GlmColdDecodeAdmissionMixin:
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._cold_decode_config = None
+        self._cold_resident_prefill_owner = None
         self._cold_mla_rpc = None
         self._cold_mla_decisions: dict[str, tuple[str, ...] | None] = {}
         mla_preflight = (self.vllm_config.additional_config or {}).get(
@@ -300,6 +313,18 @@ class GlmColdDecodeAdmissionMixin:
         deployment = _Deployment.from_scheduler(self, "decode", self._cold_decode_owner)
         assert deployment is not None
         self._cold_decode_config = deployment
+        if PRIVATE_MIXED_DECODE in self.vllm_config.additional_config:
+            profile = _Profile.from_config(self.vllm_config)
+            self._cold_resident_prefill_owner = profile.prefill_dp_owner
+            if (
+                self._cold_resident_prefill_owner is not None
+                and (
+                    deployment.control.p_boot_id != profile.p_boot_id
+                    or deployment.control.d_identity != (profile.d_engine_id, profile.d_boot_id)
+                    or self._cold_mla_preflight
+                )
+            ):
+                raise ValueError("Resident P admission changed its native D owner or boot")
         self._cold_decode_authority = self._cold_decode_owner.authority
         if self._cold_decode_authority is None:
             raise ValueError(
@@ -311,6 +336,7 @@ class GlmColdDecodeAdmissionMixin:
             context_limit=self.vllm_config.model_config.max_model_len,
             max_pending=deployment.max_pending,
             arm_timeout_seconds=deployment.arm_timeout_seconds,
+            resident_prefill_owner=self._cold_resident_prefill_owner,
         )
         self._cold_decode_offered: dict[str, ColdPrefillOffer] = {}
         self._cold_decode_verified: set[str] = set()
@@ -360,11 +386,23 @@ class GlmColdDecodeAdmissionMixin:
         )
         return None if proof is None else proof.rank_digests
 
+    def _expire_unstaged_resident_offer(self, request_id, offer) -> bool:
+        if (
+            request_id in self._cold_decode_staged
+            or not self._cold_decode_admission.expire_resident_offer(offer)
+        ):
+            return False
+        self._cold_decode_verified.discard(request_id)
+        del self._cold_decode_offered[request_id]
+        return True
+
     def _cold_decode_handler(self, operation, payload):
         if operation == SETTLEMENT_OPERATION and not payload:
             return observe_glm_owner_settlement(self, self._cold_decode_owner)
         admission = self._cold_decode_admission
         if operation == "status" and not payload:
+            for request_id, offer in tuple(self._cold_decode_offered.items()):
+                self._expire_unstaged_resident_offer(request_id, offer)
             return {
                 "stage": "decode",
                 "max_pending": self._cold_decode_config.max_pending,
@@ -383,6 +421,23 @@ class GlmColdDecodeAdmissionMixin:
                 "status": "offered",
                 "offer": self._cold_decode_config.control.export_offer(offer),
             }
+        if operation == "confirm_resident_ready":
+            if payload.keys() != {"attempt", "owner", "valid_tokens", "mac"}:
+                raise ValueError("Invalid resident P READY payload")
+            attempt = ReadyAttempt(**payload["attempt"])
+            offer = self._cold_decode_offered.get(attempt.request_id)
+            if (
+                offer is None or offer.attempt != attempt
+                or attempt.request_id in self._cold_decode_staged
+            ):
+                raise ValueError("Resident READY has no current issued D reservation")
+            if self._expire_unstaged_resident_offer(attempt.request_id, offer):
+                raise ValueError("Resident READY offer expired before confirmation")
+            admission.verify_resident_ready(
+                offer, payload["owner"], payload["valid_tokens"], payload["mac"],
+            )
+            self._cold_decode_verified.add(attempt.request_id)
+            return {"status": "ready"}
         if operation != "confirm_ready" or payload.keys() != {
             "attempt",
             "receipts",
@@ -437,10 +492,13 @@ class GlmColdDecodeAdmissionMixin:
                 raise ValueError(
                     "Native D request does not match its authenticated prefill"
                 )
+            if self._expire_unstaged_resident_offer(request.request_id, offer):
+                raise ValueError("Resident P offer expired before native D admission")
             self._cold_decode_owner.stage_host_grant(
                 request,
                 offer.grant,
                 imported_tokens=offer.imported_tokens,
+                unpublished_prefill=self._cold_resident_prefill_owner is not None,
                 mla_rank_digests=self._cold_mla_decisions.get(request.request_id),
             )
             self._cold_decode_staged[request.request_id] = offer
@@ -456,7 +514,32 @@ class GlmColdDecodeAdmissionMixin:
             self._cold_decode_verified.discard(request_id)
             self._cold_mla_decisions.pop(request_id, None)
 
+    def _handle_blocked_waiting_request(self, request):
+        if request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR:
+            error = self.grammar_compile_error_reqs.get(request.request_id)
+            if error is not None and error.code == _GRAMMAR_DEADLINE_ERROR:
+                return False
+        return super()._handle_blocked_waiting_request(request)
+
     def schedule(self, *args, **kwargs):
+        if self._cold_resident_prefill_owner is not None:
+            for request_id, offer in self._cold_decode_staged.items():
+                request = self.requests.get(request_id)
+                if (
+                    request is not None
+                    and request.status == RequestStatus.WAITING_FOR_STRUCTURED_OUTPUT_GRAMMAR
+                    and self._cold_decode_admission.resident_offer_expired(offer)
+                ):
+                    # Native request-error handling notifies the client and
+                    # retires the untouched grant via request_finished.
+                    self.grammar_compile_error_reqs.setdefault(
+                        request_id,
+                        RequestError(
+                            code=_GRAMMAR_DEADLINE_ERROR,
+                            message="The prefill lease expired while waiting for tool grammar.",
+                            retryable=True,
+                        ),
+                    )
         result = super().schedule(*args, **kwargs)
         if self._cold_decode_config is not None:
             for request_id, offer in tuple(self._cold_decode_staged.items()):

@@ -30,7 +30,7 @@ from kitepond.models.glm5next.shared_region import NativeHiSparseMemfdRegion
 from test_glm_cold_restore import _cache
 
 from vllm import SamplingParams
-from vllm.config import CUDAGraphMode
+from vllm.config import CUDAGraphMode, VllmConfig
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
     HiSparseConnectorMetadata,
 )
@@ -41,6 +41,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector im
     MooncakeConnectorMetadata,
 )
 from vllm.v1.core.sched.output import SchedulerOutput
+from vllm.v1.kv_cache_interface import KVCacheConfig
 from vllm.v1.request import Request
 from vllm.v1.worker.gpu.kv_connector import ActiveKVConnector
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator as stock
@@ -122,6 +123,8 @@ def test_native_k0_shift_then_fenced_ready(tmp_path, imported_tokens):
         native_owner = mooncake_connector.MooncakeConnectorScheduler.__new__(
             mooncake_connector.MooncakeConnectorScheduler
         )
+        native_owner.kv_cache_config = KVCacheConfig(1, [], [], hash_block_size=1)
+        native_owner.vllm_config = VllmConfig()
         native_owner._truncate_mamba_request_for_prefill(request)
         route.verify_truncation(request)
         assert request.prompt_token_ids == [11, 22, 33, 44, 55]
@@ -153,7 +156,11 @@ def test_native_k0_shift_then_fenced_ready(tmp_path, imported_tokens):
         native = GlmK0MTP.__new__(GlmK0MTP)
         native._kitepond_k0 = runtime
         native.num_speculative_steps = 3
-        native.max_model_len = 64
+        native.vllm_config = SimpleNamespace(
+            model_config=SimpleNamespace(max_model_len=64), parallel_config=None,
+            attention_config=native_owner.vllm_config.attention_config,
+        )
+        native.can_reuse_target_attn_metadata = True
         native.max_num_reqs = 4
         native.pcp_manager = None
         native.dp_size = 1

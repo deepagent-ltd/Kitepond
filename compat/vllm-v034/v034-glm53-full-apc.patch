@@ -1,0 +1,150 @@
+diff --git a/vllm/v1/hisparse/dcp_layout.py b/vllm/v1/hisparse/dcp_layout.py
+--- a/vllm/v1/hisparse/dcp_layout.py
++++ b/vllm/v1/hisparse/dcp_layout.py
+@@ -191,6 +191,36 @@
+     )
+ 
+ 
++def full_dcp8_apc_enabled(config: VllmConfig) -> bool:
++    """Publish committed Full GLM-5.3 pages through the local HiSparse pool."""
++    cache = config.cache_config
++    attention = config.attention_config
++    sparse = attention.hisparse_config
++    model = config.model_config
++    spec = config.speculative_config
++    connector = config.kv_transfer_config
++    return (
++        cache.enable_prefix_caching
++        and cache.mamba_cache_mode == "none"
++        and attention.enable_glm53_full_dcp8
++        and not attention.enable_glm_flash_dcp8_mtp3
++        and sparse is not None
++        and sparse.enable_dcp8
++        and model is not None
++        and model.architecture == "GlmMoeDsaForCausalLM"
++        and model.quantization == "modelopt_mixed"
++        and spec is not None
++        and spec.method == "mtp"
++        and spec.num_speculative_tokens == 3
++        and config.scheduler_config.enable_chunked_prefill
++        and config.scheduler_config.max_num_seqs <= 32
++        and _matches_dcp_topology(config, 8)
++        and connector is not None
++        and connector.kv_connector == "HiSparseConnector"
++        and connector.kv_role == "kv_both"
++    )
++
++
+ def validate_hisparse_dcp8_config(config: VllmConfig) -> None:
+     """Validate the supported host-backed DCP8 layouts before allocation."""
+     hisparse = config.attention_config.hisparse_config
+@@ -235,7 +265,10 @@
+         not cache.user_specified_block_size
+         or cache.block_size != physical_rows
+         or cache.cache_dtype != "fp8_ds_mla"
+-        or (cache.enable_prefix_caching and not flash_apc)
++        or (
++            cache.enable_prefix_caching
++            and not (flash_apc or full_dcp8_apc_enabled(config))
++        )
+         or cache.enable_extensible_kv_cache is not False
+         or not hisparse.eager_host_mirror
+         or cache.kv_cache_dtype_skip_layers
+@@ -247,7 +280,7 @@
+             f"HiSparse DCP8 requires explicit B{physical_rows}, "
+             "fp8_ds_mla, eager host "
+             "mirroring and hybrid KV management with extensible KV cache disabled. "
+-            "APC requires the qualified Flash NVFP4 MTP3 layout with aligned KDA state."
++            "APC requires a supported GLM-5.3 NVFP4 MTP3 layout."
+         )
+ 
+     kv = config.kv_transfer_config
+@@ -370,7 +403,7 @@
+         or not cache.user_specified_block_size
+         or cache.block_size != 64
+         or cache.cache_dtype != "fp8_ds_mla"
+-        or cache.enable_prefix_caching
++        or (cache.enable_prefix_caching and not full_dcp8_apc_enabled(config))
+         or cache.enable_extensible_kv_cache is not False
+         or (sparse is None and config.kv_transfer_config is not None)
+         or (
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/connector.py
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/connector.py
+@@ -36,7 +36,10 @@
+ from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
+ from vllm.v1.core.sched.output import SchedulerOutput
+ from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
+-from vllm.v1.hisparse.dcp_layout import flash_dcp8_apc_enabled
++from vllm.v1.hisparse.dcp_layout import (
++    flash_dcp8_apc_enabled,
++    full_dcp8_apc_enabled,
++)
+ from vllm.v1.hisparse.layout import get_hisparse_steady_state_concurrency
+ from vllm.v1.hisparse.types import (
+     SparseKVOffloadCommand,
+@@ -263,9 +266,10 @@
+         kv_cache_config: KVCacheConfig,
+     ) -> None:
+         super().__init__(vllm_config, role, kv_cache_config)
++        self._restore_local_partial_tail = flash_dcp8_apc_enabled(vllm_config)
+         self._publication_rank_count = (
+             vllm_config.parallel_config.decode_context_parallel_size
+-            if flash_dcp8_apc_enabled(vllm_config)
++            if self._restore_local_partial_tail or full_dcp8_apc_enabled(vllm_config)
+             else 0
+         )
+         if kv_cache_config.hisparse_host_num_blocks is None:
+@@ -311,6 +315,7 @@
+             kv_cache_manager,
+             import_step_tokens=self.connector_scheduler.import_step_tokens,
+             publication_rank_count=self._publication_rank_count,
++            restore_local_partial_tail=self._restore_local_partial_tail,
+         )
+         parallel = self._vllm_config.parallel_config
+         if (
+diff --git a/vllm/v1/hisparse/coordinator.py b/vllm/v1/hisparse/coordinator.py
+--- a/vllm/v1/hisparse/coordinator.py
++++ b/vllm/v1/hisparse/coordinator.py
+@@ -121,11 +121,12 @@
+         import_step_tokens: int = 0,
+         host_pool_provider: HiSparseHostPoolProvider | None = None,
+         publication_rank_count: int = 0,
++        restore_local_partial_tail: bool = False,
+     ) -> None:
+         # Spec decode step tokens an import needs beyond its sequence.
+         self.import_step_tokens = import_step_tokens
+         self.publication_rank_mask = (1 << publication_rank_count) - 1
+-        self.restore_local_partial_tail = self.publication_rank_mask != 0
++        self.restore_local_partial_tail = restore_local_partial_tail
+         self.num_reprefillable_tokens = num_reprefillable_tokens
+         self.max_model_len = max_model_len
+         self.terminal_writer_ranks: frozenset[int] = frozenset()
+@@ -1178,6 +1179,7 @@
+     import_step_tokens: int | None = None,
+     host_pool_provider: HiSparseHostPoolProvider | None = None,
+     publication_rank_count: int | None = None,
++    restore_local_partial_tail: bool | None = None,
+ ) -> HiSparseCoordinator:
+     """Return the coordinator shared by a KV cache manager's HiSparse groups.
+ 
+@@ -1198,6 +1200,11 @@
+                 != (1 << publication_rank_count) - 1
+             ):
+                 raise ValueError("HiSparse already bound a different APC rank count.")
++            if (
++                restore_local_partial_tail is not None
++                and coordinator.restore_local_partial_tail != restore_local_partial_tail
++            ):
++                raise ValueError("HiSparse already bound a different APC tail mode.")
+             return coordinator
+     coordinator = HiSparseCoordinator(
+         kv_cache_manager.kv_cache_config,
+@@ -1207,6 +1214,7 @@
+         import_step_tokens=import_step_tokens or 0,
+         host_pool_provider=host_pool_provider,
+         publication_rank_count=publication_rank_count or 0,
++        restore_local_partial_tail=bool(restore_local_partial_tail),
+     )
+     if coordinator.host_manager is None:
+         raise ValueError("No HiSparse cache group is configured.")

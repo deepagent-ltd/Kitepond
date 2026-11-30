@@ -42,7 +42,6 @@ def test_terminal_host_tail_remains_unreadable_until_every_native_write_settles(
         step,
         ModelRunnerOutput(
             req_ids=[request.request_id],
-            req_id_to_index={request.request_id: 0},
             sampled_token_ids=[[33]],
         ),
     )
@@ -150,9 +149,6 @@ def test_terminal_kpool_readback_preserves_only_the_physically_accepted_rows(cap
         step,
         ModelRunnerOutput(
             req_ids=tuple(step.num_scheduled_tokens),
-            req_id_to_index={
-                key: index for index, key in enumerate(step.num_scheduled_tokens)
-            },
             sampled_token_ids=[[33] for _ in step.num_scheduled_tokens],
         ),
     )

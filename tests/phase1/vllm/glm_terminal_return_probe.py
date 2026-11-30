@@ -37,6 +37,7 @@ from kitepond.integrations.vllm.glm_return_bootstrap import (
 from kitepond.integrations.vllm.glm_terminal_return import (
     GlmNativeTerminalReturnWindows,
 )
+from kitepond.integrations.vllm.glm_warm_control import NAMESPACE
 from kitepond.integrations.vllm.glm_warm_decode_scheduler import GlmDecodeWarmReturns
 from kitepond.integrations.vllm.glm_warm_prefill_scheduler import (
     WARM_ADMISSION_PARAM,
@@ -63,11 +64,13 @@ from vllm.config import CacheConfig, KVTransferConfig, VllmConfig
 from vllm.config.scheduler import SchedulerConfig
 from vllm.distributed.kv_transfer.kv_connector.utils import KVOutputAggregator
 from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
+from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import worker as hisparse_worker
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_connector import (
     MooncakeConnector,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiConnector
 from vllm.sampling_params import SamplingParams
+from vllm.v1.engine.core import EngineCore
 from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
 from vllm.v1.outputs import KVConnectorOutput, ModelRunnerOutput
 from vllm.v1.request import Request, RequestStatus
@@ -101,6 +104,7 @@ class CpuMooncakeMemory:
 
 def _p_scheduler(engine, *, warm=None):
     cache = deepcopy(engine.scheduler.kv_cache_manager.kv_cache_config)
+    cache.hash_block_size = BLOCK
     config = VllmConfig(
         model_config=deepcopy(engine.vllm_config.model_config),
         cache_config=CacheConfig(
@@ -198,6 +202,13 @@ def ready_worker_pids():
             process.wait(timeout=5)
 
 
+def _native_control(scheduler, operation, payload):
+    core = object.__new__(EngineCore)
+    core.scheduler = scheduler
+    core.batch_queue = None
+    return core.kv_connector_control(NAMESPACE, operation, payload)
+
+
 def _p_native_destination(engine, source, *, warm=None):
     lease, manifest = source.lease, source.manifest
     p = _p_scheduler(engine, warm=warm)
@@ -284,9 +295,9 @@ def _p_native_destination(engine, source, *, warm=None):
         body = {"source": source_record, "offer": signed_offer}
         corrupt = {**source_record, "mac": "0" * 64}
         with pytest.raises(ValueError, match="not authenticated"):
-            p._warm_p_handler("warm_authorize", {**body, "source": corrupt})
-        issued_nonce = p._warm_p_handler("warm_authorize", body)
-        assert p._warm_p_handler("warm_authorize", body) == issued_nonce
+            _native_control(p, "warm_authorize", {**body, "source": corrupt})
+        issued_nonce = _native_control(p, "warm_authorize", body)
+        assert _native_control(p, "warm_authorize", body) == issued_nonce
         request.kv_transfer_params[WARM_ADMISSION_PARAM] = issued_nonce["nonce"]
         p.add_request(request)
         assert request.num_prompt_tokens == original_tokens - 1
@@ -300,7 +311,8 @@ def _p_native_destination(engine, source, *, warm=None):
     assert request.status is RequestStatus.WAITING_FOR_REMOTE_KVS
     reservation = p.terminal_return_destination(request)
     if warm is not None:
-        response = p._warm_p_handler(
+        response = _native_control(
+            p,
             "warm_destination", {"request_id": request.request_id}
         )
         assert (
@@ -441,7 +453,8 @@ def test_native_prefill_return_holds_d_until_all_four_p_read_fences(
         permit_record = json.loads(
             json.dumps(p._warm_control.seal("transfer", transfer))
         )
-        assert p._warm_p_handler(
+        assert _native_control(
+            p,
             "warm_submit", {"transfer": permit_record, "timeout": 3}
         ) == {
             "submitted": True,
@@ -454,7 +467,6 @@ def test_native_prefill_return_holds_d_until_all_four_p_read_fences(
             step,
             ModelRunnerOutput(
                 req_ids=[],
-                req_id_to_index={},
                 kv_connector_output=output,
             ),
         )
@@ -482,6 +494,10 @@ def test_native_prefill_return_holds_d_until_all_four_p_read_fences(
     }
     observed_ranks = []
     p_workers = []
+    # This transaction uses CPU-backed rank windows. No CUDA HiSparse
+    # registration or kernels are invoked by the worker metadata methods.
+    assert not torch.cuda.is_available()
+    monkeypatch.setattr(hisparse_worker, "get_hisparse_backend", object)
     for rank in range(4):
         connector = HiSparseConnector(
             p.vllm_config, KVConnectorRole.WORKER, p.kv_cache_manager.kv_cache_config
@@ -490,6 +506,7 @@ def test_native_prefill_return_holds_d_until_all_four_p_read_fences(
         native = connector.connector_worker
         native._enqueued_transfer_ids = []
         native._pending_transfer_events = deque()
+        native._terminal_transfer_ids = set()
         native._completed_host_copy_dst_ids = []
         mooncake = object.__new__(MooncakeConnector)
         mooncake.connector_worker = SimpleNamespace(
@@ -654,6 +671,29 @@ def test_native_prefill_return_holds_d_until_all_four_p_read_fences(
                             native_views._tail_positions[name][block].tolist()
                             == expected
                         )
+                # Both mapped addresses refer to the same actual D-owned
+                # host pages selected by this signed return. Probe the forward
+                # alias on a real CPU byte, then undo it before continuing the
+                # native transaction. This does not generate a model READY.
+                for layer in target.layers.values():
+                    if layer.identity.cache_role is not CacheRole.MLA:
+                        continue
+                    assert layer.block_ids == reservation.grant.writable_pages
+                    page = layer.block_ids[-1]
+                    p_tail = layer.tensor[page].view(-1)[-1:]
+                    d_tensor = _mla_view(
+                        rank_regions[rank][0], layer.identity.model_role
+                    )
+                    d_tail = d_tensor[page].view(-1)[-1:]
+                    assert p_tail.data_ptr() != d_tail.data_ptr()
+                    same = p_tail.clone()
+                    assert torch.equal(d_tail, same)
+                    marker = (int(same.item()) + 1) % 255
+                    try:
+                        p_tail.fill_(marker)
+                        assert int(d_tail.item()) == marker
+                    finally:
+                        p_tail.copy_(same)
                 for part in target.manifest():
                     actual = target.read_chunk(part)
                     assert torch.equal(actual, source.read_chunk(part))
@@ -690,7 +730,6 @@ def test_native_prefill_return_holds_d_until_all_four_p_read_fences(
             worker_outputs = [
                 ModelRunnerOutput(
                     req_ids=[],
-                    req_id_to_index={},
                     kv_connector_output=KVConnectorOutput(
                         kv_connector_worker_meta=child.build_connector_worker_meta()
                     ),
@@ -873,3 +912,34 @@ def test_native_prefill_return_holds_d_until_all_four_p_read_fences(
         p_request.request_id: p_request.num_prompt_tokens - BOUNDARY
     }
     assert p_resume.scheduled_new_reqs[0].num_computed_tokens == BOUNDARY
+
+
+def test_p_d_worker_metadata_preserve_terminal_dma_rank_identity():
+    from kitepond.integrations.vllm.decode_receive import DecodeReceiveMailbox
+    from kitepond.integrations.vllm.prefill_return_receive import PrefillReturnProofs
+    from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
+        HiSparseConnectorWorkerMetadata,
+    )
+
+    first = HiSparseConnectorWorkerMetadata(
+        enqueued_transfer_counts={9: 1},
+        completed_transfer_counts={9: 1},
+        completed_host_copy_dst_ids=(4,),
+        completed_terminal_transfer_ranks={9: frozenset({0})},
+    )
+    second = HiSparseConnectorWorkerMetadata(
+        enqueued_transfer_counts={9: 1},
+        completed_transfer_counts={9: 1},
+        completed_host_copy_dst_ids=(6,),
+        completed_terminal_transfer_ranks={9: frozenset({1})},
+    )
+    decode = DecodeReceiveMailbox(0, "boot").drain(first).aggregate(second)
+    prefill = PrefillReturnProofs(
+        enqueued_transfer_counts={},
+        completed_transfer_counts={},
+        completed_terminal_transfer_ranks={9: frozenset({0})},
+    ).aggregate(second)
+    assert decode.completed_terminal_transfer_ranks == {9: frozenset({0, 1})}
+    assert prefill.completed_terminal_transfer_ranks == {9: frozenset({0, 1})}
+    assert decode.receipts == () and prefill.fences == ()
+    assert set(decode.completed_host_copy_dst_ids) == {4, 6}

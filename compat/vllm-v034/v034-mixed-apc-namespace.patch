@@ -1,0 +1,47 @@
+diff --git a/vllm/v1/request.py b/vllm/v1/request.py
+--- a/vllm/v1/request.py
++++ b/vllm/v1/request.py
+@@ -243,6 +243,9 @@
+         self.update_block_hashes()
+ 
+         self.prefix_cache_hit_limit = self.get_prefix_cache_hit_limit()
++        # A connector can own a request's incoming KV while isolating it
++        # from the local prefix-cache namespace.
++        self.cache_local_prefix = True
+ 
+         # Used for streaming
+         self.resumable = resumable
+diff --git a/vllm/v1/core/kv_cache_manager.py b/vllm/v1/core/kv_cache_manager.py
+--- a/vllm/v1/core/kv_cache_manager.py
++++ b/vllm/v1/core/kv_cache_manager.py
+@@ -251,7 +251,11 @@
+ 
+     def prefix_cache_lookup_enabled(self, request: Request) -> bool:
+         """Whether a local prefix cache lookup may be run for this request."""
+-        return self.enable_caching and request.prefix_cache_hit_limit != 0
++        return (
++            self.enable_caching
++            and request.cache_local_prefix
++            and request.prefix_cache_hit_limit != 0
++        )
+ 
+     def get_num_cached_tokens(self, request: Request) -> int:
+         """How many of a request's tokens are already in the prefix cache.
+@@ -632,7 +636,7 @@
+ 
+         # P/D: delay caching blocks if we have to recv from
+         # remote. Update state for locally cached blocks.
+-        if delay_cache_blocks:
++        if delay_cache_blocks or not request.cache_local_prefix:
+             return self.create_kv_cache_blocks(new_blocks)
+ 
+         # NOTE(woosuk): We want to commit (cache) up to num_local_computed_tokens
+@@ -823,7 +827,7 @@
+                 that are already cached and tokens to be cached.
+ 
+         """
+-        if self.enable_caching:
++        if self.enable_caching and request.cache_local_prefix:
+             self.coordinator.cache_blocks(request, num_computed_tokens)
+ 
+     def create_kv_cache_blocks(

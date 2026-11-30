@@ -1,0 +1,56 @@
+From 8aeb6a1f2fd2b2830ae308fc28227c4f394c89a1 Mon Sep 17 00:00:00 2001
+From: deepagent-ai <deepagent-ai@deepagent.ltd>
+Date: Fri, 27 Nov 2026 17:28:55 +0000
+Subject: [PATCH] Admit the validated compact Flash FP8 layout for native DCP8
+ MTP3
+
+---
+ vllm/v1/hisparse/dcp_layout.py | 11 +++++------
+ 1 file changed, 5 insertions(+), 6 deletions(-)
+
+diff --git a/vllm/v1/hisparse/dcp_layout.py b/vllm/v1/hisparse/dcp_layout.py
+index 4b028e0..1017e2c 100644
+--- a/vllm/v1/hisparse/dcp_layout.py
++++ b/vllm/v1/hisparse/dcp_layout.py
+@@ -204,7 +204,7 @@ def validate_hisparse_dcp8_config(config: VllmConfig) -> None:
+         )
+ 
+     if attention.enable_glm_flash_dcp8_mtp3:
+-        _validate_glm_flash_dcp8_mtp3(config, is_flash_nvfp4, physical_rows)
++        _validate_glm_flash_dcp8_mtp3(config, physical_rows, packed_row_bytes)
+ 
+ 
+ def validate_glm53_full_dcp8_mtp3(config: VllmConfig) -> None:
+@@ -279,7 +279,7 @@ def validate_glm53_full_dcp8_mtp3(config: VllmConfig) -> None:
+ 
+ 
+ def _validate_glm_flash_dcp8_mtp3(
+-    config: VllmConfig, is_flash_nvfp4: bool, physical_rows: int
++    config: VllmConfig, physical_rows: int, packed_row_bytes: int
+ ) -> None:
+     """Admit only the qualified native proposer on the compact host layout."""
+     model = config.model_config
+@@ -287,8 +287,7 @@ def _validate_glm_flash_dcp8_mtp3(
+     sparse = config.attention_config.hisparse_config
+     draft = spec.draft_model_config if spec is not None else None
+     if (
+-        not is_flash_nvfp4
+-        or physical_rows != 256
++        (physical_rows, packed_row_bytes) != (256, 528)
+         or sparse is None
+         or not sparse.pack_hot_groups
+         or sparse.indexer_block_size != 2048
+@@ -321,8 +320,8 @@ def _validate_glm_flash_dcp8_mtp3(
+         or spec.model != (model.model_weights or model.model)
+     ):
+         raise ValueError(
+-            "GLM Flash HiSparse DCP8 MTP3 requires compact NVFP4 with packed "
+-            "B256 source and B2048 indexer blocks, FULL_AND_PIECEWISE graphs, "
++            "GLM Flash HiSparse DCP8 MTP3 requires compact Flash NVFP4 or FP8, "
++            "packed B256 source and B2048 indexer blocks, FULL_AND_PIECEWISE graphs, "
+             "standard fixed three-token MTP from the same checkpoint's single "
+             "draft layer with draft TP8/DCP8, and at most 131072 context tokens, "
+             "16 sequences, and 2048 batched tokens."
+-- 
+2.43.0
+

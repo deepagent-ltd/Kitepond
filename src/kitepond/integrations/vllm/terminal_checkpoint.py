@@ -11,7 +11,7 @@ import threading
 import time
 from collections import deque
 from collections.abc import Callable
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from typing import TYPE_CHECKING
 
 from kitepond.integrations.vllm.checkpoint import CheckpointReadReceipt
@@ -128,7 +128,7 @@ class _Hold:
 
 
 class StockTerminalCheckpoints:
-    """Retain the D scheduler's real host and device allocation references."""
+    """Retain the D scheduler's authoritative native cache allocations."""
 
     def __init__(
         self,
@@ -142,6 +142,8 @@ class StockTerminalCheckpoints:
         verify_settlement: Callable[[TerminalReadPermit, CheckpointReadReceipt], None]
         | None = None,
         clock: Callable[[], int] = time.monotonic_ns,
+        source_retention_ns: int | None = None,
+        _resident_device_only: bool = False,
     ) -> None:
         if type(max_leases) is not int or max_leases <= 0:
             raise ValueError("Terminal pin capacity must be a positive integer")
@@ -149,8 +151,14 @@ class StockTerminalCheckpoints:
             isinstance(v, str) and v for v in (source_engine_id, source_boot_id)
         ):
             raise ValueError("Native terminal ownership needs a local engine and boot")
+        if source_retention_ns is not None and (
+            type(source_retention_ns) is not int or source_retention_ns <= 0
+        ):
+            raise ValueError("Terminal source retention must be a positive duration")
+        self._source_retention_ns = source_retention_ns
         self._identity = (source_engine_id, source_boot_id)
         self._manager = manager
+        self._resident_device_only = _resident_device_only
         self._max_leases = max_leases
         self._on_release = on_release
         self._verify_checkpoint = verify_checkpoint
@@ -199,6 +207,15 @@ class StockTerminalCheckpoints:
             raise ValueError("Native terminal pin cannot arm this request")
         self._armed[req_id] = (request, identity)
 
+    def disarm(self, identity: TerminalTransferIdentity) -> bool:
+        """Drop an enrolled request before it creates any allocator pin."""
+        self._require_owner()
+        armed = self._armed.get(identity.request_id)
+        if armed is None or armed[1] != identity:
+            return False
+        del self._armed[identity.request_id]
+        return True
+
     def require_available_schedule(self) -> None:
         self._require_owner()
         if self._scheduled is not None:
@@ -238,9 +255,10 @@ class StockTerminalCheckpoints:
         if request is not armed[0]:
             raise ValueError("Native terminal completion changed the request object")
         identity = armed[1]
+        now = self._clock()
         if (
             request.status not in _TERMINAL
-            or identity.deadline_monotonic_ns <= self._clock()
+            or identity.deadline_monotonic_ns <= now
         ):
             del self._armed[req_id]
             return None
@@ -252,7 +270,7 @@ class StockTerminalCheckpoints:
             or model_output is None
             or scheduled[1] <= 0
             or scheduled[0].num_scheduled_tokens.get(req_id, 0) <= 0
-            or req_id not in model_output.req_id_to_index
+            or req_id not in model_output.req_ids
             or request.num_in_flight_tokens
             or request.num_stale_output_tokens
             or not 0 < common < visible
@@ -260,6 +278,12 @@ class StockTerminalCheckpoints:
             raise ValueError("Terminal request lacks its actual finished model step")
 
         groups, refs = self._native_groups(req_id)
+        if self._source_retention_ns is not None:
+            # Set the transfer deadline before the owner or workers
+            # prove the lease digest. The earlier one bounded generation.
+            identity = replace(
+                identity, deadline_monotonic_ns=now + self._source_retention_ns
+            )
         lease = TerminalPinLease(
             identity=identity,
             step_index=scheduled[1],
@@ -294,7 +318,16 @@ class StockTerminalCheckpoints:
                 strict=True,
             )
         ):
-            if isinstance(group.kv_cache_spec, (HiSparseResidentSpec, HiSparseHotSpec)):
+            hisparse_device = isinstance(
+                group.kv_cache_spec, (HiSparseResidentSpec, HiSparseHotSpec)
+            )
+            if self._resident_device_only and (
+                hisparse_device
+                or group.host_resident
+                or group.role is not KVCacheGroupRole.DEFAULT
+            ):
+                raise ValueError("Resident DP4 terminal cannot retain HiSparse groups")
+            if hisparse_device:
                 continue
             kind = "host" if group.host_resident else "device"
             if group.host_resident != (group.role is KVCacheGroupRole.HISPARSE_SOURCE):
@@ -322,9 +355,10 @@ class StockTerminalCheckpoints:
                     tuple(b.block_id for b in blocks),
                 )
             )
-        if set(pools) != {"host", "device"} or any(
-            not blocks for _, blocks in pools.values()
-        ):
+        locations = {"device"} if self._resident_device_only else {"host", "device"}
+        if set(pools) != locations or any(not blocks for _, blocks in pools.values()):
+            if self._resident_device_only:
+                raise ValueError("Resident DP4 terminal needs its native device pool")
             raise ValueError(
                 "Terminal pin needs both native HiSparse and device owners"
             )
@@ -342,6 +376,19 @@ class StockTerminalCheckpoints:
                 "Native terminal lease is stale or belongs to another attempt"
             )
         return hold
+
+    def is_expired_unopened(self, lease: TerminalPinLease) -> bool:
+        hold = self._require_live(lease)
+        return hold.permit is None and lease.identity.deadline_monotonic_ns <= self._clock()
+
+    def expired_unopened_leases(self) -> tuple[TerminalPinLease, ...]:
+        self._require_owner()
+        now = self._clock()
+        return tuple(
+            hold.lease
+            for hold in self._active.values()
+            if hold.permit is None and hold.lease.identity.deadline_monotonic_ns <= now
+        )
 
     def begin_reads(
         self, lease: TerminalPinLease, checkpoint_proof: object
@@ -363,6 +410,14 @@ class StockTerminalCheckpoints:
         hold.permit = permit
         if self._read_observer is not None:
             self._read_observer(lease, permit, checkpoint_proof)
+        return permit
+
+    def active_read_permit(self, lease: TerminalPinLease) -> TerminalReadPermit:
+        """Read, but never create or revive, this retained lease's own permit."""
+        permit = self._require_live(lease).permit
+        if permit is None:
+            raise ValueError("Native terminal lease has no active read permit")
+        self.require_read_open(lease, permit)
         return permit
 
     def require_read_open(
@@ -442,7 +497,7 @@ class StockTerminalCheckpointScheduler(Scheduler):
     _terminal_checkpoints: StockTerminalCheckpoints | None = None
 
     def bind_terminal_checkpoints(
-        self, *, source_boot_id: str, **verifiers
+        self, *, source_boot_id: str, resident_dp_owner: int | None = None, **verifiers
     ) -> StockTerminalCheckpoints:
         transfer = self.vllm_config.kv_transfer_config
         if (
@@ -455,6 +510,23 @@ class StockTerminalCheckpointScheduler(Scheduler):
             raise ValueError(
                 "Terminal pin needs one synchronous native scheduler owner"
             )
+        if resident_dp_owner is not None:
+            parallel = self.vllm_config.parallel_config
+            if (
+                type(resident_dp_owner) is not int
+                or not 0 <= resident_dp_owner < 4
+                or parallel.data_parallel_size != 4
+                or parallel.data_parallel_rank != resident_dp_owner
+                or parallel.tensor_parallel_size != 1
+                or parallel.pipeline_parallel_size != 1
+                or parallel.prefill_context_parallel_size != 1
+                or parallel.decode_context_parallel_size != 1
+                or not parallel.enable_expert_parallel
+                or not transfer.is_kv_consumer
+                or not callable(verifiers.get("verify_checkpoint"))
+                or not callable(verifiers.get("verify_settlement"))
+            ):
+                raise ValueError("Resident terminal requires its enrolled native DP4 owner")
         self._terminal_native_can_release: dict[str, bool] = {}
         owner = StockTerminalCheckpoints(
             self.kv_cache_manager,
@@ -462,6 +534,7 @@ class StockTerminalCheckpointScheduler(Scheduler):
             source_engine_id=transfer.engine_id,
             source_boot_id=source_boot_id,
             on_release=self._release_terminal_request,
+            _resident_device_only=resident_dp_owner is not None,
             **verifiers,
         )
         self._terminal_checkpoints = owner

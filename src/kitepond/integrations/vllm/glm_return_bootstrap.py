@@ -34,9 +34,15 @@ from vllm.distributed.kv_transfer.kv_connector.v1.multi_connector import MultiCo
 
 from .glm_decode_bootstrap import GlmColdImportProfile, GlmDecodeImportRuntime
 from .glm_prefill_bootstrap import MooncakeConnector as GlmMooncakeConnector
+from .glm_mixed_return_state import (
+    DecodeTerminalRankUnopened,
+    MixedPrefillNeverOpened,
+    MixedPrefillReservation,
+)
 from .glm_terminal_return import (
     GlmNativeTerminalReturnWindows,
     GlmTerminalReturn,
+    matches_terminal_destination,
     open_fenced_terminal_rank_writer,
 )
 
@@ -76,6 +82,7 @@ class _RankSource:
     source: FencedTerminalSource
     writer: NativeRankWindowWriter | None = None
     result: DecodeTerminalRankResult | None = None
+    unopened: DecodeTerminalRankUnopened | None = None
 
 
 class GlmDecodeTerminalSources:
@@ -126,7 +133,11 @@ class GlmDecodeTerminalSources:
             type(transfer) is not GlmTerminalReturn
             or transfer.destination.boot_id != self.scope.source_boot_id
             or transfer.lease.identity.source_boot_id != self.scope.decode_boot_id
-            or transfer.destination.grant.engine_id != self.worker.engine_id
+            or transfer.lease.identity.source_engine_id != self.worker.engine_id
+            or not matches_terminal_destination(transfer.lease, transfer.destination)
+            or (type(transfer.destination) is MixedPrefillReservation)
+            != (self.scope.prefill_dp_owner is not None)
+            or (self.scope.prefill_dp_owner is not None and transfer.destination.owner != self.scope.prefill_dp_owner)
         ):
             raise ValueError("GLM reverse registration belongs to another deployment")
         attempt = transfer.attempt(self.scope.rank)
@@ -153,7 +164,7 @@ class GlmDecodeTerminalSources:
     async def _open(self, attempt, destination) -> NativeRankWindowWriter | None:
         self._require_sender()
         route = self._routes.get(attempt)
-        if route is None or destination[0] != self._prefill_host:
+        if route is None or route.unopened is not None or destination[0] != self._prefill_host:
             return None
         if route.writer is None:
             route.writer = open_fenced_terminal_rank_writer(
@@ -184,6 +195,32 @@ class GlmDecodeTerminalSources:
             raise ValueError("GLM terminal rank changed its settled receipt")
         route.result = result
 
+    async def withdraw_unopened(
+        self, transfer: GlmTerminalReturn, proof: MixedPrefillNeverOpened,
+    ) -> DecodeTerminalRankUnopened:
+        """Seal the native rank only if no writer was ever admitted."""
+        self._require_sender()
+        destination = transfer.destination
+        attempt = transfer.attempt(self.scope.rank)
+        route = self._routes.get(attempt)
+        if (
+            self.scope.prefill_dp_owner is None
+            or type(destination) is not MixedPrefillReservation
+            or destination.owner != self.scope.prefill_dp_owner
+            or type(proof) is not MixedPrefillNeverOpened
+            or proof != MixedPrefillNeverOpened(
+                destination.request_id, destination.sha256, transfer.permit.sha256,
+            )
+            or route is None or route.transfer != transfer
+            or route.writer is not None or route.result is not None
+        ):
+            raise ValueError("GLM D still needs a real native writer settlement")
+        result = DecodeTerminalRankUnopened(attempt, proof)
+        if route.unopened is not None and route.unopened != result:
+            raise ValueError("GLM D changed its unopened rank disposition")
+        route.unopened = result
+        return result
+
     async def result(
         self, attempt: RankWindowAttempt
     ) -> DecodeTerminalRankResult | None:
@@ -204,6 +241,9 @@ class GlmDecodeTerminalSources:
         self._require_sender()
         route = self._routes.get(attempt)
         if route is not None:
+            if route.unopened is not None:
+                del self._routes[attempt]
+                return
             if route.result is None:
                 raise ValueError("GLM reverse route still awaits its native peer fence")
             await self.retire(route.result)
@@ -336,7 +376,7 @@ class MooncakeConnector(GlmMooncakeConnector):
             views,
             self.window_scope(),
             profile,
-            p_engine_id=self._profile.p_engine_id,
+            p_engine_id=self._profile.prefill_worker_engine_id,
             model_sha256=host["model_sha256"],
             config_sha256=config_fingerprint(
                 config.model_config.hf_text_config.to_dict()

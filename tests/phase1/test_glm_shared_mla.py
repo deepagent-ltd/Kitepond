@@ -72,6 +72,7 @@ def _assert_scheduler_choice(
 
     scheduler = object.__new__(TestScheduler)
     scheduler.requests = {}
+    scheduler._cold_resident_prefill_owner = None
     scheduler._cold_mla_preflight = True
     scheduler._cold_mla_decisions = {}
     scheduler._cold_decode_config = SimpleNamespace(control=control)
@@ -91,8 +92,9 @@ def _assert_scheduler_choice(
         calls.append(method)
         return [candidate.get(rank) for rank in range(4)]
 
-    def stage(request, grant, *, imported_tokens, mla_rank_digests):
+    def stage(request, grant, *, imported_tokens, unpublished_prefill, mla_rank_digests):
         nonlocal accepted
+        assert unpublished_prefill is False
         assert owner.ready_for_adoption(offer.grant) and not scheduler.requests
         assert grant is offer.grant and imported_tokens == offer.imported_tokens
         assert request.request_id == offer.prompt.request_id

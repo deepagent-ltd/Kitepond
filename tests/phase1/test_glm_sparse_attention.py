@@ -19,8 +19,11 @@ def test_rank_local_attention_passes_native_rows_and_clears_empty_rank_lse(
         assert kwargs["seq_lens"] is valid
         assert kwargs["return_lse"] is True and kwargs["return_lse_base"] == "base2"
         assert kwargs["backend"] == "sparse"
+        lse = kwargs["lse"]
+        assert lse.shape == (2, 64) and lse.dtype == torch.float32
         kwargs["out"].fill_(3)
-        return kwargs["out"], torch.ones((2, 64), dtype=torch.float32)
+        lse.fill_(1)
+        return kwargs["out"], lse
 
     monkeypatch.setattr(
         sparse_attention, "flashinfer_trtllm_batch_decode_with_kv_cache_mla", kernel

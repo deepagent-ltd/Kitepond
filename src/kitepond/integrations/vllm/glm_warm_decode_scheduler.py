@@ -10,12 +10,18 @@ from dataclasses import asdict, dataclass, field
 from threading import get_ident
 from typing import TYPE_CHECKING
 
+from vllm.v1.request import RequestStatus
+
+from .glm_mixed_return_state import (
+    DecodeTerminalRankUnopened, MixedPrefillNeverOpened, MixedPrefillReservation,
+)
 from .glm_return_bootstrap import DecodeTerminalRankResult
 from .glm_terminal_manifest import GlmTerminalManifest, SignedTerminalRank
 from .glm_terminal_return import (
     GlmTerminalReturn,
     PrefillTerminalReservation,
     TerminalReturnSettlements,
+    matches_terminal_destination,
 )
 from .terminal_checkpoint import TerminalPinLease, TerminalTransferIdentity
 
@@ -61,7 +67,7 @@ class GlmDecodeWarmReturns:
         self,
         scheduler,
         worker_rpc: SynchronousStepRPC,
-        require_destination: Callable[[PrefillTerminalReservation], None],
+        require_destination: Callable[[PrefillTerminalReservation | MixedPrefillReservation], None],
     ) -> None:
         owner = scheduler._terminal_checkpoints
         capture = scheduler._terminal_capture
@@ -139,7 +145,7 @@ class GlmDecodeWarmReturns:
     def prepare(
         self,
         source: GlmPublishedTerminalSource,
-        destination: PrefillTerminalReservation,
+        destination: PrefillTerminalReservation | MixedPrefillReservation,
     ) -> GlmTerminalReturn:
         """Reserve one verified D lease for the exact allocated P request."""
         self._require_owner()
@@ -147,19 +153,12 @@ class GlmDecodeWarmReturns:
             raise ValueError("Native warm transfer needs its published terminal source")
         req_id = source.lease.identity.request_id
         current = self._sources.get(req_id)
-        if current != source or type(destination) is not PrefillTerminalReservation:
+        if current != source or not matches_terminal_destination(source.lease, destination):
             raise ValueError("Native warm transfer changed the published source")
         assert current is not None
         route = self._returns.get(req_id)
         if route is None:
             self._destination(destination)
-            identity = current.lease.identity
-            if (
-                destination.grant.engine_id,
-                destination.grant.boot_id,
-                destination.grant.epoch,
-            ) != (identity.source_engine_id, identity.source_boot_id, identity.epoch):
-                raise ValueError("Native warm target belongs to another D authority")
             permit = self._owner.begin_reads(current.lease, current.manifest)
             transfer = self.settlements.prepare(
                 current.lease, permit, current.manifest, destination
@@ -174,6 +173,18 @@ class GlmDecodeWarmReturns:
                 raise ValueError("Native warm D registration needs four workers")
             route.registered = True
         return route.transfer
+
+    def require_peer_destination(self, lease, permit, destination_sha256) -> None:
+        """Authorize only the destination registered with the current four D workers."""
+        self._require_owner()
+        route = self._returns.get(lease.identity.request_id)
+        if (
+            route is None or not route.registered or route.complete
+            or type(route.transfer.destination) is not MixedPrefillReservation
+            or (route.transfer.lease, route.transfer.permit) != (lease, permit)
+            or route.transfer.destination.sha256 != destination_sha256
+        ):
+            raise ValueError("Native warm D has not registered this destination and permit")
 
     def poll(self, transfer: GlmTerminalReturn) -> GlmReturnStatus:
         """Advance the real D read lease only via its authenticated rank receipts."""
@@ -217,10 +228,56 @@ class GlmDecodeWarmReturns:
             route.complete,
         )
 
+    def withdraw_unopened(
+        self, transfer: GlmTerminalReturn, proof: MixedPrefillNeverOpened,
+    ) -> GlmReturnStatus:
+        """Close the source quorum through the actual four D workers."""
+        self._require_owner()
+        route = self._returns.get(transfer.lease.identity.request_id)
+        destination = transfer.destination
+        if (
+            route is None or route.transfer != transfer or not route.registered
+            or type(destination) is not MixedPrefillReservation
+            or type(proof) is not MixedPrefillNeverOpened
+            or proof != MixedPrefillNeverOpened(
+                destination.request_id, destination.sha256, transfer.permit.sha256,
+            )
+            or any(status != "abort_settled" for status in route.statuses.values())
+        ):
+            raise ValueError("Native warm D cannot withdraw an unproven writer")
+        if not route.complete:
+            results = self._rpc("kitepond_withdraw_unopened_terminal_return", route.transfer, proof)
+            if (
+                len(results) != 4
+                or any(type(item) is not DecodeTerminalRankUnopened for item in results)
+                or {item.attempt.rank for item in results} != _RANKS
+                or any(item.receiver != proof or item.attempt != transfer.attempt(item.attempt.rank) for item in results)
+            ):
+                raise ValueError("Native warm D unopened quorum changed a source rank")
+            for item in results:
+                if item.attempt.rank not in route.statuses:
+                    route.complete = self.settlements.accept_native_unopened_result(route.transfer, item)
+                    route.statuses[item.attempt.rank] = "abort_settled"
+        return GlmReturnStatus(tuple(sorted(route.statuses)), tuple(sorted(route.statuses)), route.complete)
+
     def _expire_source(self, request_id: str, lease: TerminalPinLease) -> None:
-        if self._owner.expire(lease):
-            self._sources.pop(request_id, None)
-            self._rpc("kitepond_discard_terminal_frame", lease)
+        if not self._owner.is_expired_unopened(lease):
+            # A source with a read permit follows the existing four-rank
+            # settlement path. Expiry closes it to any new reads.
+            self._owner.expire(lease)
+            return
+        fence = self._capture.terminal_host_prefix
+        if fence is not None and fence.has_pending_writes(lease):
+            return
+        try:
+            retired = self._rpc("kitepond_discard_terminal_frame", lease)
+        except TimeoutError:
+            return
+        if len(retired) != len(_RANKS) or any(type(value) is not bool for value in retired):
+            raise ValueError("Expected four native frame retirement dispositions")
+        if not self._owner.expire(lease):
+            raise RuntimeError("An unopened expired native terminal changed during retirement")
+        self._sources.pop(request_id, None)
 
     def cancel(self, source: GlmPublishedTerminalSource) -> bool:
         self._require_owner()
@@ -248,18 +305,20 @@ class GlmDecodeWarmReturns:
     def tick(self) -> None:
         """Drain active worker receipts on the native loop with bounded cadence."""
         self._require_owner()
-        if not self._sources:
-            return
         now = time.monotonic_ns()
         if now < self._next_poll_ns:
             return
+        expired_unopened = self._owner.expired_unopened_leases()
+        if not self._sources and not expired_unopened:
+            return
         self._next_poll_ns = now + _SETTLE_INTERVAL_NS
-        for req_id, source in tuple(self._sources.items()):
-            route = self._returns.get(req_id)
-            if route is not None and route.registered and not route.complete:
+        for route in tuple(self._returns.values()):
+            if route.registered and not route.complete:
                 self.poll(route.transfer)
-            elif route is None and source.lease.identity.deadline_monotonic_ns <= now:
-                self._expire_source(req_id, source.lease)
+        for lease in expired_unopened:
+            request_id = lease.identity.request_id
+            if request_id not in self._returns:
+                self._expire_source(request_id, lease)
 
 
 class GlmWarmDecodeMixin:
@@ -283,6 +342,17 @@ class GlmWarmDecodeMixin:
         ):
             return parent
 
+        from .glm_prefill_bootstrap import PRIVATE_MIXED_DECODE, _Profile
+
+        mixed = None
+        profile = None
+        if PRIVATE_MIXED_DECODE in additional:
+            profile = _Profile.from_config(self.vllm_config)
+            if profile.prefill_dp_owner is not None:
+                from .glm_private_mixed_warm import GlmPrivateMixedWarmDecodeControl
+
+                mixed = GlmPrivateMixedWarmDecodeControl
+
         def bind(rpc):
             if parent is not None:
                 parent[1](rpc)
@@ -293,14 +363,31 @@ class GlmWarmDecodeMixin:
                 raise ValueError(
                     "Native warm D requires its existing authenticated admission"
                 )
-            loop = GlmDecodeWarmReturns(self, rpc, self._require_warm_destination)
-            self.bind_terminal_transport_settlement(loop.settlements.verify)
-            self._warm_decode_returns = loop
-            self._warm_decode_control = GlmWarmControl(deployment.control)
+            if mixed is not None:
+                if (
+                    deployment.control.p_boot_id != profile.p_boot_id
+                    or deployment.control.d_identity != (profile.d_engine_id, profile.d_boot_id)
+                ):
+                    raise ValueError("Mixed D warm control changed its native startup boots")
+                adapter = mixed(
+                    self, rpc, deployment.control,
+                    p_engine_id=profile.prefill_worker_engine_id,
+                    p_dp_owner=profile.prefill_dp_owner,
+                )
+                adapter.bind_terminal_settlement()
+                self._warm_decode_mixed = adapter
+                self._warm_decode_returns = adapter.loop
+                self._warm_decode_control = adapter.messages
+            else:
+                loop = GlmDecodeWarmReturns(self, rpc, self._require_warm_destination)
+                self.bind_terminal_transport_settlement(loop.settlements.verify)
+                self._warm_decode_returns = loop
+                self._warm_decode_control = GlmWarmControl(deployment.control)
             self._warm_decode_intents = {}
             self._cold_decode_owner.bind_control(NAMESPACE, self._warm_d_handler)
 
-        return ((*(() if parent is None else parent[0]), *_D_CONTROL), bind)
+        extra = () if mixed is None else mixed.worker_methods
+        return ((*(() if parent is None else parent[0]), *_D_CONTROL, *extra), bind)
 
     def _warm_d_handler(self, operation, payload):
         loop = self.native_glm_warm_returns
@@ -350,6 +437,14 @@ class GlmWarmDecodeMixin:
                 loop.arm(identity)
             self._warm_decode_intents[identity.request_id] = identity
             return {"armed": True}
+        mixed = getattr(self, "_warm_decode_mixed", None)
+        source_cancel = operation == "warm_cancel" and payload.keys() == {"source"}
+        if mixed is not None and not source_cancel:
+            result = mixed.handle(operation, payload)
+            if operation == "warm_release" and result == {"released": True}:
+                transfer = messages.open("mixed_transfer", payload["transfer"], allow_expired=True)
+                self._warm_decode_intents.pop(transfer.lease.identity.request_id, None)
+            return result
         if operation == "warm_prepare" and payload.keys() == {"source", "destination"}:
             source = messages.open("source", payload["source"])
             destination = messages.open("destination", payload["destination"])
@@ -391,9 +486,24 @@ class GlmWarmDecodeMixin:
         if identity is not None:
             loop.arm(identity)
 
+    def _connector_finished(self, request):
+        result = super()._connector_finished(request)
+        if (
+            self._warm_decode_returns is not None
+            and not request.num_computed_tokens
+            and request.status in (RequestStatus.FINISHED_ABORTED, RequestStatus.FINISHED_ERROR)
+            and request.request_id in self._warm_decode_intents
+            and self._terminal_checkpoints.lease_for(request.request_id) is None
+        ):
+            # Native terminal retirement already discarded the unopened arm.
+            self._warm_decode_intents.pop(request.request_id)
+        return result
+
     def _require_warm_destination(
         self, destination: PrefillTerminalReservation
     ) -> None:
+        if type(destination) is not PrefillTerminalReservation:
+            raise ValueError("Native warm D mixed routing is not enabled")
         offers = getattr(self, "_cold_decode_offered", {})
         authority = getattr(self, "_cold_decode_authority", None)
         offer = offers.get(destination.request_id)
@@ -404,6 +514,23 @@ class GlmWarmDecodeMixin:
             or not authority.retains(offer.grant)
         ):
             raise ValueError("Native warm P target has no active D reservation")
+
+    def get_quiescent_callback(self):
+        inherited = getattr(super(), "get_quiescent_callback", None)
+        registration = inherited() if callable(inherited) else None
+        loop = self._warm_decode_returns
+        if loop is None:
+            return registration
+        if registration is None:
+            return 250_000_000, loop.tick
+        interval_ns, advance_other_stores = registration
+
+        def advance():
+            result = advance_other_stores()
+            loop.tick()
+            return result
+
+        return interval_ns, advance
 
     def schedule(self, *args, **kwargs):
         loop = self._warm_decode_returns

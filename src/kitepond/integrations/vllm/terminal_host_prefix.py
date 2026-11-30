@@ -45,6 +45,16 @@ class NativeTerminalHostPrefix:
             block_ids=self._blocks(lease),
         )
 
+    def has_pending_writes(self, lease: TerminalPinLease) -> bool:
+        # Apply the same live request, accepted extent and block checks used
+        # by the native writer before reading its in-flight page state.
+        state, _ = self.coordinator._terminal_prefix_pages(
+            lease.identity.request_id,
+            lease.requested_common_tokens,
+            self._blocks(lease),
+        )
+        return bool(state.pending_pages)
+
     def require_durable(self, lease: TerminalPinLease) -> None:
         """Authorize read access only after actual connector completion."""
         if not self.coordinator.has_durable_host_prefix(

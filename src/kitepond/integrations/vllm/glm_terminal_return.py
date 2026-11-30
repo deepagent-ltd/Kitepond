@@ -8,6 +8,7 @@ import time
 from dataclasses import asdict, dataclass, field
 from threading import get_ident
 from typing import TYPE_CHECKING, Literal
+from weakref import ReferenceType
 
 import torch
 from kitepond.backends.fsl2 import digest
@@ -35,6 +36,11 @@ from vllm.v1.request import RequestStatus
 
 from .borrowed_host import BorrowedHostMetadata
 from .checkpoint import CheckpointReadReceipt
+from .glm_mixed_return_state import (
+    DecodeTerminalRankUnopened,
+    MixedPrefillNeverOpened,
+    MixedPrefillReservation,
+)
 from .glm_live_receive import _NativeGlmSink
 from .glm_terminal_manifest import GlmTerminalManifest
 from .hisparse_attachment import HiSparseConnector
@@ -129,7 +135,8 @@ class PrefillTerminalReservation:
                     "Native P terminal return cache group has no reservation"
                 )
             if group.host_resident:
-                pool = blocks[0].pool
+                pool_ref = blocks[0].pool
+                pool = pool_ref() if isinstance(pool_ref, ReferenceType) else None
                 if (
                     not isinstance(pool, BorrowedHostMetadata)
                     or (pool.engine_id, pool.boot_id)
@@ -167,12 +174,35 @@ class PrefillTerminalReservation:
         )
 
 
+def matches_terminal_destination(lease, destination) -> bool:
+    identity = lease.identity
+    if type(destination) is MixedPrefillReservation:
+        return (
+            destination.source_lease_sha256 == lease.sha256
+            and destination.boundary == lease.requested_common_tokens
+            and destination.request_id == destination.forward_attempt.request_id
+            and destination.request_id != identity.request_id
+            and destination.forward_attempt.epoch == identity.epoch + 1
+            and destination.forward_attempt.transfer_id != identity.transfer_id
+            and destination.engine_id != identity.source_engine_id
+            and destination.boot_id != identity.source_boot_id
+            and type(destination.owner) is int and 0 <= destination.owner < 4
+            and bool(destination.groups)
+            and all(group.location == "device" for group in destination.groups)
+        )
+    if type(destination) is PrefillTerminalReservation:
+        return (
+            destination.grant.engine_id, destination.grant.boot_id, destination.grant.epoch
+        ) == (identity.source_engine_id, identity.source_boot_id, identity.epoch)
+    return False
+
+
 @dataclass(frozen=True)
 class GlmTerminalReturn:
     lease: TerminalPinLease
     permit: TerminalReadPermit
     manifest: GlmTerminalManifest
-    destination: PrefillTerminalReservation
+    destination: PrefillTerminalReservation | MixedPrefillReservation
 
     def records(self, rank: int) -> tuple[dict, ...]:
         if type(rank) is not int or not 0 <= rank < 4:
@@ -221,7 +251,7 @@ class TerminalReturnSettlements:
         lease: TerminalPinLease,
         permit: TerminalReadPermit,
         manifest: GlmTerminalManifest,
-        destination: PrefillTerminalReservation,
+        destination: PrefillTerminalReservation | MixedPrefillReservation,
     ) -> GlmTerminalReturn:
         self._require_owner()
         self._owner.require_read_open(lease, permit)
@@ -229,10 +259,7 @@ class TerminalReturnSettlements:
             type(manifest) is not GlmTerminalManifest
             or manifest.lease_sha256 != lease.sha256
             or manifest.sha256 != permit.manifest_sha256
-            or type(destination) is not PrefillTerminalReservation
-            or (destination.grant.engine_id, destination.grant.boot_id)
-            != (lease.identity.source_engine_id, lease.identity.source_boot_id)
-            or destination.grant.epoch != lease.identity.epoch
+            or not matches_terminal_destination(lease, destination)
         ):
             raise ValueError("Native terminal return changed its approved transfer")
         transfer = GlmTerminalReturn(lease, permit, manifest, destination)
@@ -333,6 +360,29 @@ class TerminalReturnSettlements:
         else:
             self._owner.cancel(transfer.lease)
         return self._settle(transfer, receipt)
+
+    def accept_native_unopened_result(
+        self, transfer: GlmTerminalReturn, result: DecodeTerminalRankUnopened,
+    ) -> bool:
+        self._require_owner()
+        active = self._active.get(transfer.permit.sha256)
+        destination = transfer.destination
+        if (
+            type(result) is not DecodeTerminalRankUnopened
+            or type(destination) is not MixedPrefillReservation
+            or active is None or active.transfer is not transfer
+            or self._observed is not None
+            or result.attempt != transfer.attempt(result.attempt.rank)
+            or result.attempt.rank in active.commits
+            or result.receiver != MixedPrefillNeverOpened(
+                destination.request_id, destination.sha256, transfer.permit.sha256,
+            )
+        ):
+            raise ValueError("Native D unopened result lacks the same P destination")
+        self._owner.cancel(transfer.lease)
+        return self._settle(transfer, CheckpointReadReceipt(
+            transfer.permit.sha256, result.attempt.rank, "abort_settled", 0,
+        ))
 
     def _settle(
         self, transfer: GlmTerminalReturn, receipt: CheckpointReadReceipt
