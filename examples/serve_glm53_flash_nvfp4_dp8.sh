@@ -28,7 +28,7 @@ exec kitepond serve "$model" --enable \
     --gpu-memory-utilization 0.90 --max-model-len 131072 --max-num-seqs 16 \
     --max-num-batched-tokens 2048 --enable-chunked-prefill --scheduler-reserve-full-isl \
     --compilation-config "$capture" --kv-cache-dtype fp8 \
-    --all2all-backend allgather_reducescatter --no-enable-prefix-caching \
+    --all2all-backend allgather_reducescatter --enable-prefix-caching \
     --attention-backend FLASHINFER_MLA_SPARSE_SM120 --disable-flashinfer-autotune \
     --language-model-only --mamba-cache-mode none --cudagraph-metrics \
     --tool-call-parser glm47 --reasoning-parser glm47 --enable-auto-tool-choice \
