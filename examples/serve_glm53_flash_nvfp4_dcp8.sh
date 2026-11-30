@@ -37,7 +37,7 @@ transfer=$(printf '{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_c
 provider='{"hisparse_host_buffer_provider":"kitepond.hisparse_host_dcp8.acquire"}'
 
 exec kitepond serve "$model" --enable \
-    --served-model-name glm-5.3-flash --host 127.0.0.1 --port "$port" --api-server-count 1 \
+    --served-model-name GLM-5.3-Flash-NVFP4 --host 127.0.0.1 --port "$port" --api-server-count 1 \
     --tensor-parallel-size 8 --decode-context-parallel-size 8 --enable-expert-parallel \
     --data-parallel-size 1 --data-parallel-size-local 1 --data-parallel-backend mp \
     --pipeline-parallel-size 1 --prefill-context-parallel-size 1 \

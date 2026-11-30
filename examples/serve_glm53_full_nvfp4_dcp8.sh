@@ -3,7 +3,7 @@
 set -euo pipefail
 
 if [[ $# != 1 ]]; then
-    printf 'Usage: %s FULL_GLM_MODEL_DIRECTORY\n' "$0" >&2
+    printf 'Usage: %s MODEL_DIR\n' "$0" >&2
     exit 2
 fi
 
@@ -12,7 +12,7 @@ transfer='{"kv_connector":"HiSparseConnector","kv_role":"kv_both","kv_connector_
 speculation='{"method":"mtp","num_speculative_tokens":3}'
 
 exec kitepond serve "$1" --enable \
-    --served-model-name glm-5.3 --host 127.0.0.1 --port 8000 \
+    --served-model-name GLM-5.3-NVFP4 --host 127.0.0.1 --port 8000 \
     --tensor-parallel-size 8 --decode-context-parallel-size 8 --enable-expert-parallel \
     --cp-kv-cache-interleave-size 4 --dcp-comm-backend ag_rs --no-dcp-q-replicate \
     --distributed-executor-backend mp --block-size 64 --kv-cache-dtype fp8_ds_mla \

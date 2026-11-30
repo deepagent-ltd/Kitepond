@@ -430,4 +430,3 @@ def _same_blocks(expected, actual):
         len(left) == len(right) and all(a is b for a, b in zip(left, right, strict=True))
         for left, right in zip(expected, actual, strict=True)
     )
-
