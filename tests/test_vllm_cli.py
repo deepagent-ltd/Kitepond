@@ -116,12 +116,26 @@ class DCP8CacheTests(TestCase):
         self.assertEqual((args.block_size, args.mamba_cache_mode, args.mamba_block_size), (256, "align", 256))
         self.assertTrue(args.attention_config.enable_glm_flash_dcp8_mtp3)
 
+    def test_full_nvfp4_apc_preserves_b64_and_the_native_draft(self):
+        args = self.make_args(max_num_seqs=32)
+        _configure_dcp8_cache(args, CheckpointKind.MODEL_OPT_MIXED)
+        self.assertTrue(args.enable_prefix_caching)
+        self.assertEqual(
+            (args.block_size, args.mamba_cache_mode, args.mamba_block_size),
+            (64, "none", None),
+        )
+        self.assertEqual(
+            args.speculative_config["draft_decode_context_parallel_size"], 8
+        )
+        self.assertFalse(args.attention_config.enable_glm_flash_dcp8_mtp3)
+
     def test_other_models_and_unqualified_shapes_keep_their_existing_guard(self):
         for kind, overrides in (
             (CheckpointKind.FLASH_FP8, {}),
-            (CheckpointKind.MODEL_OPT_MIXED, {}),
             (CheckpointKind.FLASH_NVFP4, {"max_num_seqs": 17}),
             (CheckpointKind.FLASH_NVFP4, {"speculative_config": None}),
+            (CheckpointKind.MODEL_OPT_MIXED, {"max_num_seqs": 33}),
+            (CheckpointKind.MODEL_OPT_MIXED, {"speculative_config": None}),
         ):
             with self.subTest(kind=kind, overrides=overrides), self.assertRaisesRegex(ValueError, "DCP8 APC"):
                 _configure_dcp8_cache(self.make_args(**overrides), kind)
