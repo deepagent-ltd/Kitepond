@@ -32,6 +32,7 @@ def flash_fp8_cli(monkeypatch, tmp_path):
 
 
 DCP8 = ["--tensor-parallel-size", "8", "--decode-context-parallel-size", "8"]
+DP8 = ["--data-parallel-size", "8", "--data-parallel-size-local", "8"]
 MTP3 = ["--speculative-config", '{"method":"mtp","num_speculative_tokens":3}']
 
 
@@ -53,10 +54,28 @@ def test_public_flash_fp8_dcp8_resolves_only_the_native_mtp3_layout(flash_fp8_cl
     assert sparse.enable_dcp8 and sparse.pack_hot_groups and sparse.indexer_block_size == 2048
 
 
+def test_public_flash_fp8_dp8_admits_native_mtp3(flash_fp8_cli):
+    args = flash_fp8_cli.parse_args(
+        ["/models/flash-fp8", *DP8, *MTP3, "--no-enable-prefix-caching"]
+    )
+    vllm_cli._prepare_serve(args)
+
+    assert args.speculative_config == {"method": "mtp", "num_speculative_tokens": 3}
+    assert args.tensor_parallel_size == args.decode_context_parallel_size == 1
+    assert args.data_parallel_size == args.data_parallel_size_local == 8
+    assert args.enable_expert_parallel
+    assert args.kv_cache_dtype == "fp8"
+    assert args.enable_prefix_caching is False
+    assert not args.attention_config.enable_glm_flash_dcp8_mtp3
+    sparse = args.attention_config.hisparse_config
+    assert not sparse.enable_dcp8 and sparse.indexer_block_size == 8192
+
+
 @pytest.mark.parametrize(
     ("flags", "message"),
     [
-        (["--data-parallel-size", "8", *MTP3], "Flash FP8 requires TP8"),
+        (DP8, "GLM-5.3-Flash DP8 requires --speculative-config"),
+        ([*DP8, *MTP3, "--enable-prefix-caching"], "--enable-prefix-caching=True conflicts"),
         (DCP8, "Flash FP8 DCP8 requires --speculative-config"),
         ([*DCP8, "--speculative-config", '{"method":"mtp","num_speculative_tokens":5}'],
          "DCP8 supports native MTP3"),

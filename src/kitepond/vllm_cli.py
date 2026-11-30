@@ -216,9 +216,14 @@ def _prepare_serve(args: argparse.Namespace) -> None:
     if full_glm and mode != (8, 1, 8):
         raise ValueError("Full GLM-5.3 NVFP4 requires TP8 with DP1 and DCP8")
     if model.kind == CheckpointKind.FLASH_FP8:
-        if mode not in ((8, 1, 1), (8, 1, 8)):
-            raise ValueError("GLM-5.3-Flash FP8 requires TP8 with DP1 and DCP1 or DCP8")
-        if mode == (8, 1, 8) and args.speculative_config is None:
+        if mode == (1, 8, 1):
+            if args.speculative_config != {"method": "mtp", "num_speculative_tokens": 3}:
+                raise ValueError(
+                    'GLM-5.3-Flash DP8 requires --speculative-config '
+                    '{"method":"mtp","num_speculative_tokens":3}'
+                )
+            _require(args, enable_prefix_caching=False)
+        elif mode == (8, 1, 8) and args.speculative_config is None:
             raise ValueError(
                 'GLM-5.3-Flash FP8 DCP8 requires --speculative-config '
                 '{"method":"mtp","num_speculative_tokens":3}'
