@@ -1,0 +1,1422 @@
+From ff387a63465cfde48a03cca2f5ae5ed5ca6a2c0d Mon Sep 17 00:00:00 2001
+From: deepagent-ai <deepagent-ai@deepagent.ltd>
+Date: Thu, 3 Dec 2026 00:23:37 +0800
+Subject: [PATCH] Pack owner-sharded Qwen HiSparse index pages in a typed pool
+
+---
+ .../kv_connector/v1/offloading/config.py      |  17 ++-
+ .../kv_connector/v1/offloading/scheduler.py   |  48 ++++--
+ .../kv_connector/v1/offloading/worker.py      |  31 +++-
+ vllm/v1/core/kv_cache_coordinator.py          |  67 ++++++++-
+ vllm/v1/core/kv_cache_manager.py              |  41 +++--
+ vllm/v1/core/kv_cache_planning.py             |  44 ++++--
+ vllm/v1/core/kv_cache_utils.py                |  19 ++-
+ vllm/v1/core/sched/scheduler.py               |  21 ++-
+ vllm/v1/hisparse/binding.py                   |   8 +-
+ vllm/v1/hisparse/coordinator.py               |   4 +-
+ vllm/v1/hisparse/layout.py                    | 118 +++++++++++++--
+ vllm/v1/hisparse/qwen_index_pool.py           | 142 ++++++++++++++++++
+ vllm/v1/kv_cache_interface.py                 |  32 +++-
+ vllm/v1/worker/gpu/cudagraph_utils.py         |   3 +
+ vllm/v1/worker/gpu/input_batch.py             |  10 +-
+ vllm/v1/worker/gpu/model_runner.py            |  53 ++++++-
+ vllm/v1/worker/utils.py                       |  35 +++++
+ 17 files changed, 618 insertions(+), 75 deletions(-)
+ create mode 100644 vllm/v1/hisparse/qwen_index_pool.py
+
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/config.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/config.py
+index 7d5845a485..5ef35decc0 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/config.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/config.py
+@@ -9,6 +9,7 @@ from vllm.v1.core.kv_cache_utils import (
+     resolve_dcp_kv_block_size,
+     resolve_kv_cache_block_sizes,
+ )
++from vllm.v1.hisparse.qwen_index_pool import INDEX_PAGE_BYTES, OWNER_LAYERS
+ from vllm.v1.kv_cache_interface import (
+     AttentionSpec,
+     ChunkedLocalAttentionSpec,
+@@ -162,7 +163,14 @@ def build_offloading_config(
+         OffloadingGroupConfig(
+             group_id=group_id,
+             tokens_per_block=tokens_per_block,
+-            layer_names=tuple(group.layer_names),
++            # A worker stores only its 3 or 4 layers, but every rank shares
++            # the same format description. This also separates older full-index
++            # files from the owner-packed byte representation.
++            layer_names=(
++                tuple(f"qwen-owner-packed-v1.layer_{layer}" for layer in OWNER_LAYERS)
++                if kv_cache_config.uses_packed_index(group_id)
++                else tuple(group.layer_names)
++            ),
+             sliding_window_size_in_chunks=get_sliding_window_size_in_chunks(
+                 next(iter(iter_layer_specs(group.kv_cache_spec))),
+                 tokens_per_block * blocks_per_chunk,
+@@ -186,7 +194,10 @@ def build_offloading_config(
+         worker_kv_bytes_per_block = total_gpu_kv_bytes // kv_cache_config.num_blocks
+     elif kv_cache_config.num_blocks > 0:
+         worker_kv_bytes_per_block = sum(
+-            _group_kv_bytes_per_block(group) for _, group in selected_groups
++            INDEX_PAGE_BYTES
++            if kv_cache_config.uses_packed_index(group_id)
++            else _group_kv_bytes_per_block(group)
++            for group_id, group in selected_groups
+         )
+ 
+     replicated_layout = (
+@@ -205,6 +216,8 @@ def build_offloading_config(
+     )
+ 
+     canonical_layout = bool(extra_config.get("canonical_layout", False))
++    if canonical_layout and kv_cache_config.hisparse_index_parent_slots:
++        raise ValueError("Packed Qwen index offloading uses rank-local pages.")
+ 
+     # Only canonical pages can be parallelism-invariant: they are
+     # topology-free, so every config whose mappings derive portable, group by
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
+index f49b7c9f93..018dd647f3 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
+@@ -37,6 +37,7 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks
+ from vllm.v1.core.kv_cache_utils import eagle_proof_margin
+ from vllm.v1.core.sched.output import SchedulerOutput
+ from vllm.v1.core.single_type_kv_cache_manager import SingleTypeKVCacheManager
++from vllm.v1.hisparse.qwen_index_pool import index_operation_id
+ from vllm.v1.kv_cache_interface import (
+     KVCacheConfig,
+     KVCacheSpec,
+@@ -614,6 +615,11 @@ class OffloadingConnectorScheduler:
+         self.config = SchedulerOffloadConfig.from_spec(
+             spec, vllm_config, kv_cache_config
+         )
++        self._packed_index_groups = frozenset(
++            group.group_id
++            for group in spec.config.groups
++            if kv_cache_config.uses_packed_index(group.group_id)
++        )
+         self.manager: OffloadingManager = spec.get_manager()
+         self._connector_stats = OffloadingConnectorStats()
+         self.use_lookahead_block_hashes = vllm_config.num_hash_lookahead_tokens > 0
+@@ -1502,15 +1508,24 @@ class OffloadingConnectorScheduler:
+             position = boundary
+         return sources
+ 
++    def _fence_id(self, group_id: int, block_id: int) -> int:
++        # General groups share one physical namespace. Only the separate index
++        # pool can safely have the same numerical block ID at the same time.
++        if group_id in self._packed_index_groups:
++            return index_operation_id(block_id)
++        return block_id
++
+     def update_state_after_alloc(
+         self, request: Request, blocks: KVCacheBlocks, num_external_tokens: int
+     ):
+         # Track allocated block IDs regardless of num_external_tokens so
+         # re-allocation flush detection sees blocks allocated by other
+         # connectors in a MultiConnector setup.
+-        for group_blocks in blocks.blocks:
++        for group_id, group_blocks in enumerate(blocks.blocks):
+             self._current_batch_allocated_block_ids.update(
+-                block.block_id for block in group_blocks if block.block_id != 0
++                self._fence_id(group_id, block.block_id)
++                for block in group_blocks
++                if block.block_id != 0
+             )
+ 
+         if num_external_tokens == 0:
+@@ -1682,7 +1697,9 @@ class OffloadingConnectorScheduler:
+                     new_blocks = block_id_groups[group_config.group_idx]
+                     for bid in new_blocks:
+                         if bid != 0:
+-                            self._current_batch_allocated_block_ids.add(bid)
++                            self._current_batch_allocated_block_ids.add(
++                                self._fence_id(group_config.group_idx, bid)
++                            )
+ 
+         for copy in scheduler_output.kv_cache_block_copies or ():
+             self._current_batch_allocated_block_ids.add(copy.dst_block_id)
+@@ -1703,7 +1720,10 @@ class OffloadingConnectorScheduler:
+                     end = ends[i] if ends is not None else len(group_state.block_ids)
+                     for j in range(start, end):
+                         if (
+-                            group_state.block_ids[j]
++                            self._fence_id(
++                                self.config.kv_group_configs[grp_idx].group_idx,
++                                group_state.block_ids[j],
++                            )
+                             in self._current_batch_allocated_block_ids
+                         ):
+                             group_state.block_ids[j] = 0
+@@ -1749,13 +1769,14 @@ class OffloadingConnectorScheduler:
+ 
+                 job_id = self._generate_job_id()
+                 req_status.transfer_jobs.add(job_id)
+-                self._block_id_to_pending_jobs.setdefault(block_id, set()).add(job_id)
++                fence_id = self._fence_id(group_idx, block_id)
++                self._block_id_to_pending_jobs.setdefault(fence_id, set()).add(job_id)
+                 self._jobs[job_id] = TransferJobStatus(
+                     req_id=req_id,
+                     pending_count=self.config.num_workers,
+                     keys=(key,),
+                     is_store=True,
+-                    fenced_block_ids=[block_id],
++                    fenced_block_ids=[fence_id],
+                 )
+                 group_sizes = [0] * num_groups
+                 group_sizes[config_idx] = 1
+@@ -1900,14 +1921,18 @@ class OffloadingConnectorScheduler:
+ 
+             job_id = self._generate_job_id()
+             req_status.transfer_jobs.add(job_id)
+-            for block_id in source_blocks:
+-                self._block_id_to_pending_jobs.setdefault(block_id, set()).add(job_id)
++            fence_ids = [
++                self._fence_id(self.config.kv_group_configs[idx].group_idx, block_id)
++                for idx, block_id in zip(accepted_groups, source_blocks, strict=True)
++            ]
++            for fence_id in fence_ids:
++                self._block_id_to_pending_jobs.setdefault(fence_id, set()).add(job_id)
+             self._jobs[job_id] = TransferJobStatus(
+                 req_id=req_id,
+                 pending_count=self.config.num_workers,
+                 keys=tuple(dict.fromkeys(store_output.keys_to_store)),
+                 is_store=True,
+-                fenced_block_ids=source_blocks,
++                fenced_block_ids=fence_ids,
+             )
+             store_jobs[job_id] = TransferJob(
+                 req_id=req_id,
+@@ -2217,10 +2242,11 @@ class OffloadingConnectorScheduler:
+                         num_group_blocks += 1
+                         if block_id == 0:
+                             continue
++                        fence_id = self._fence_id(group_config.group_idx, block_id)
+                         if is_sliding_window:
+-                            fenced_block_ids.append(block_id)
++                            fenced_block_ids.append(fence_id)
+                         else:
+-                            deferred_fence_block_ids.append(block_id)
++                            deferred_fence_block_ids.append(fence_id)
+ 
+                 group_sizes.append(num_group_blocks)
+                 block_indices.append(start_gpu_block_idx or 0)
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
+index 0811d7ce8e..c6036021ad 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
+@@ -35,6 +35,7 @@ from vllm.v1.kv_offload.base import (
+     OffloadingWorker,
+ )
+ from vllm.v1.kv_offload.pointer_utils import resolve_device_pointers
++from vllm.v1.worker.utils import packed_index_slab_views
+ 
+ logger = init_logger(__name__)
+ 
+@@ -77,8 +78,10 @@ class OffloadingConnectorWorker:
+         selected_groups = tuple(
+             kv_cache_config.kv_cache_groups[group_id] for group_id in selected_group_ids
+         )
+-        mappings = derive_canonical_mappings(
+-            self.vllm_config, kv_cache_config, kv_caches
++        mappings = (
++            {}
++            if kv_cache_config.hisparse_index_parent_slots
++            else derive_canonical_mappings(self.vllm_config, kv_cache_config, kv_caches)
+         )
+ 
+         # layer_name -> (num_blocks, page_size_bytes) tensor
+@@ -87,9 +90,13 @@ class OffloadingConnectorWorker:
+         unpadded_page_size_bytes: dict[str, int] = {}
+         # layer_name -> size of page in bytes
+         page_size_bytes: dict[str, int] = {}
+-        for kv_cache_group in selected_groups:
++        for group_id, kv_cache_group in zip(
++            selected_group_ids, selected_groups, strict=True
++        ):
+             assert not kv_cache_group.host_resident
+-            num_blocks = kv_cache_config.num_blocks
++            if kv_cache_config.uses_packed_index(group_id):
++                continue
++            num_blocks = kv_cache_config.num_blocks_for_group(group_id)
+             group_layer_names = kv_cache_group.layer_names
+             group_kv_cache_spec = kv_cache_group.kv_cache_spec
+             if isinstance(group_kv_cache_spec, UniformTypeKVCacheSpecs):
+@@ -212,7 +219,21 @@ class OffloadingConnectorWorker:
+                     )
+ 
+         group_data_refs: list[list[CanonicalKVCacheRef]] = []
+-        for kv_cache_group in selected_groups:
++        for group_id, kv_cache_group in zip(
++            selected_group_ids, selected_groups, strict=True
++        ):
++            if kv_cache_config.uses_packed_index(group_id):
++                _, index_pages = packed_index_slab_views(
++                    kv_caches[kv_cache_group.layer_names[0]], kv_cache_config
++                )
++                page_bytes = index_pages.shape[1]
++                group_data_refs.append(
++                    [CanonicalKVCacheRef(len(block_tensors), page_bytes)]
++                )
++                block_tensors.append(
++                    CanonicalKVCacheTensor(index_pages.view(torch.int8), page_bytes)
++                )
++                continue
+             group_refs: list[CanonicalKVCacheRef] = []
+             for layer_name in kv_cache_group.layer_names:
+                 group_refs += block_data_refs[layer_name]
+diff --git a/vllm/v1/core/kv_cache_coordinator.py b/vllm/v1/core/kv_cache_coordinator.py
+index b28b0fab9a..a5fc6cd046 100644
+--- a/vllm/v1/core/kv_cache_coordinator.py
++++ b/vllm/v1/core/kv_cache_coordinator.py
+@@ -19,6 +19,8 @@ from vllm.v1.core.single_type_kv_cache_manager import (
+     SingleTypeKVCacheManager,
+     get_manager_for_kv_cache_spec,
+ )
++from vllm.v1.hisparse.block_pool import SharedEventQueueBlockPool
++from vllm.v1.hisparse.qwen_index_pool import GENERAL_PAGE_BYTES, INDEX_PAGE_BYTES
+ from vllm.v1.kv_cache_interface import (
+     AttentionSpec,
+     FullAttentionSpec,
+@@ -120,7 +122,7 @@ class KVCacheCoordinator(ABC):
+         self.num_reprefillable_tokens = max(0, num_prefill_lookahead - 1)
+ 
+         self.block_pool = BlockPool(
+-            num_gpu_blocks=kv_cache_config.num_blocks,
++            num_gpu_blocks=kv_cache_config.general_num_blocks,
+             enable_caching=enable_caching,
+             hash_block_size=hash_block_size,
+             enable_kv_cache_events=enable_kv_cache_events,
+@@ -128,6 +130,17 @@ class KVCacheCoordinator(ABC):
+             num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+         )
+ 
++        self.index_block_pool: BlockPool | None = None
++        if kv_cache_config.packed_index_num_blocks:
++            self.index_block_pool = SharedEventQueueBlockPool(
++                num_gpu_blocks=kv_cache_config.packed_index_num_blocks,
++                enable_caching=enable_caching,
++                hash_block_size=hash_block_size,
++                enable_kv_cache_events=enable_kv_cache_events,
++                num_hash_lookahead_tokens=num_hash_lookahead_tokens,
++                event_owner=self.block_pool,
++            )
++
+         # KV cache group indices that get the EAGLE last-block drop.
+         self.eagle_group_ids: set[int] = {
+             i for i, g in enumerate(kv_cache_config.kv_cache_groups) if g.is_eagle_group
+@@ -165,7 +178,7 @@ class KVCacheCoordinator(ABC):
+                 kv_cache_spec=kv_cache_group.kv_cache_spec,
+                 max_in_flight_tokens=max_in_flight_tokens,
+                 max_model_len=max_model_len,
+-                block_pool=self.block_pool,
++                block_pool=self._get_device_block_pool(i),
+                 role=kv_cache_group.role,
+                 enable_caching=enable_caching,
+                 kv_cache_group_id=i,
+@@ -193,6 +206,36 @@ class KVCacheCoordinator(ABC):
+             self.retention_interval, self.scheduler_block_size, kv_cache_config
+         )
+ 
++    def _get_device_block_pool(self, group_id: int) -> BlockPool:
++        if self.kv_cache_config.uses_packed_index(group_id):
++            assert self.index_block_pool is not None
++            return self.index_block_pool
++        return self.block_pool
++
++    def packed_index_pool_receipt(self) -> dict[str, dict[str, int]]:
++        """Report reserved slab and live occupancy per device partition."""
++        index_pool = self.index_block_pool
++        if index_pool is None:
++            return {}
++
++        def describe(pool: BlockPool, stride: int, offset: int) -> dict[str, int]:
++            free = pool.get_num_free_blocks()
++            return {
++                "pages": pool.num_gpu_blocks,
++                "free_pages": free,
++                "active_pages": pool.num_gpu_blocks - free - 1,
++                "stride_bytes": stride,
++                "byte_offset": offset,
++                "reserved_bytes": pool.num_gpu_blocks * stride,
++                "active_bytes": (pool.num_gpu_blocks - free - 1) * stride,
++            }
++
++        offset = self.block_pool.num_gpu_blocks * GENERAL_PAGE_BYTES
++        return {
++            "general": describe(self.block_pool, GENERAL_PAGE_BYTES, 0),
++            "index": describe(index_pool, INDEX_PAGE_BYTES, offset),
++        }
++
+     def get_num_blocks_to_allocate(
+         self,
+         request_id: str,
+@@ -204,6 +247,8 @@ class KVCacheCoordinator(ABC):
+         num_tokens_main_model: int,
+         apply_admission_cap: bool = False,
+         prefill_end: int = 0,
++        reserved_index_blocks: int = 0,
++        index_demand_only: bool = False,
+     ) -> int:
+         """Get the number of device blocks needed to be allocated for the request.
+ 
+@@ -225,6 +270,8 @@ class KVCacheCoordinator(ABC):
+                 per-request admission cap (SWA / chunked-local). Set only by
+                 the full-sequence admission gate; per-step allocation must
+                 leave it False so the predictor matches `allocate_new_blocks`.
++            reserved_index_blocks: Index pages held free for other async loads.
++            index_demand_only: Predict demand in the index pool with no free-page check.
+             prefill_end: The token index the request's prefill ends at, the
+                 same value the scheduler splits chunks against. Under sparse
+                 retention Mamba reserves a prefill checkpoint only on the chunk
+@@ -239,10 +286,13 @@ class KVCacheCoordinator(ABC):
+         if self.retention_interval != 0:
+             prefill_end = 0
+         for i, manager in enumerate(self.single_type_managers):
++            is_index = manager.block_pool is self.index_block_pool
++            if index_demand_only and not is_index:
++                continue
+             if isinstance(manager, CrossAttentionManager):
+                 # For cross-attention, we issue a single static allocation
+                 # of blocks based on the number of encoder input tokens.
+-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
++                required = manager.get_num_blocks_to_allocate(
+                     request_id,
+                     num_encoder_tokens,
+                     [],
+@@ -252,7 +302,7 @@ class KVCacheCoordinator(ABC):
+                     apply_admission_cap=apply_admission_cap,
+                 )
+             else:
+-                num_blocks_to_allocate += manager.get_num_blocks_to_allocate(
++                required = manager.get_num_blocks_to_allocate(
+                     request_id,
+                     num_tokens,
+                     new_computed_blocks[i],
+@@ -262,6 +312,15 @@ class KVCacheCoordinator(ABC):
+                     apply_admission_cap=apply_admission_cap,
+                     prefill_end=prefill_end,
+                 )
++            if index_demand_only:
++                return required
++            if is_index:
++                free = manager.block_pool.get_num_free_blocks() - reserved_index_blocks
++                if required > free:
++                    # Same failure signal used by HiSparse source admission.
++                    return self.block_pool.num_gpu_blocks + 1
++            else:
++                num_blocks_to_allocate += required
+         return num_blocks_to_allocate
+ 
+     def allocate_new_computed_blocks(
+diff --git a/vllm/v1/core/kv_cache_manager.py b/vllm/v1/core/kv_cache_manager.py
+index 3fb3e3df09..16f3867292 100644
+--- a/vllm/v1/core/kv_cache_manager.py
++++ b/vllm/v1/core/kv_cache_manager.py
+@@ -16,6 +16,7 @@ from vllm.v1.core.kv_cache_coordinator import (
+ from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
+ from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy, trim_null_head
+ from vllm.v1.core.single_type_kv_cache_manager import MambaManager
++from vllm.v1.hisparse.qwen_index_pool import index_operation_id
+ from vllm.v1.kv_cache_interface import (
+     AttentionSpec,
+     CrossAttentionSpec,
+@@ -207,7 +208,7 @@ class KVCacheManager:
+         # Watermark: minimum number of KV cache blocks to keep free when
+         # admitting waiting/preempted requests, to avoid frequent preemptions.
+         assert watermark >= 0.0, "watermark must be non-negative"
+-        self.watermark_blocks = int(watermark * kv_cache_config.num_blocks)
++        self.watermark_blocks = int(watermark * kv_cache_config.general_num_blocks)
+         self.kv_cache_event_metadata = tuple(
+             (
+                 get_kv_cache_spec_kind(group.kv_cache_spec).value,
+@@ -233,6 +234,14 @@ class KVCacheManager:
+             The KV cache usage (between 0.0 and 1.0).
+ 
+         """
++        packed = self.coordinator.packed_index_pool_receipt()
++        if packed:
++            active_bytes = sum(pool["active_bytes"] for pool in packed.values())
++            usable_bytes = sum(
++                pool["reserved_bytes"] - pool["stride_bytes"]
++                for pool in packed.values()
++            )
++            return active_bytes / usable_bytes
+         return self.block_pool.get_usage()
+ 
+     def make_prefix_cache_stats(self) -> PrefixCacheStats | None:
+@@ -410,6 +419,7 @@ class KVCacheManager:
+         num_encoder_tokens: int = 0,
+         full_sequence_must_fit: bool = False,
+         reserved_blocks: int = 0,
++        reserved_index_blocks: int = 0,
+         has_scheduled_reqs: bool = True,
+         skip_zeroing_group_ids: tuple[int, ...] = (),
+     ) -> KVCacheBlocks | None:
+@@ -442,6 +452,7 @@ class KVCacheManager:
+                 made if it fits within (free blocks - reserved_blocks). Used to gate
+                 async KV-connector loads so their initial allocation cannot consume
+                 blocks an already in-flight (prefilling) sequence is relying on.
++            reserved_index_blocks: Free index pages reserved for other sequences.
+             has_scheduled_reqs: Whether any requests are already scheduled to run
+                 this step, controls whether watermark is applied.
+             skip_zeroing_group_ids: Groups whose external-token blocks will be
+@@ -563,6 +574,7 @@ class KVCacheManager:
+                 num_tokens_main_model=full_num_tokens,
+                 apply_admission_cap=True,
+                 prefill_end=prefill_end,
++                reserved_index_blocks=reserved_index_blocks,
+             )
+             required_blocks = num_blocks_to_allocate + watermark_blocks
+             if required_blocks > self.block_pool.get_num_free_blocks():
+@@ -598,6 +610,7 @@ class KVCacheManager:
+             num_local_computed_tokens=num_local_computed_tokens,
+             num_tokens_main_model=num_tokens_main_model,
+             prefill_end=prefill_end,
++            reserved_index_blocks=reserved_index_blocks,
+         )
+ 
+         # Keep `reserved_blocks` free for other in-flight sequences, and an
+@@ -859,7 +872,11 @@ class KVCacheManager:
+         """Drain and return new attention block IDs for zeroing."""
+         ids: list[int] = []
+         for mgr in self.coordinator.single_type_managers:
+-            ids.extend(mgr.take_new_block_ids())
++            local_ids = mgr.take_new_block_ids()
++            if self.kv_cache_config.uses_packed_index(mgr.kv_cache_group_id):
++                ids.extend(index_operation_id(block_id) for block_id in local_ids)
++            else:
++                ids.extend(local_ids)
+         return ids
+ 
+     def record_blocks_for_zeroing(self, request_id: str, start_token: int) -> None:
+@@ -880,17 +897,17 @@ class KVCacheManager:
+         self,
+     ) -> tuple[list[KVCacheBlockCopy], list[KVCacheBlock]]:
+         """Drain pending copies and return their retained endpoints."""
+-        pending_copies: list[tuple[KVCacheBlock, KVCacheBlock]] = []
++        copies: list[KVCacheBlockCopy] = []
++        retained_blocks: list[KVCacheBlock] = []
+         for mgr in self.coordinator.single_type_managers:
+-            pending_copies.extend(mgr.take_pending_cow_copies())
+-        copies = [
+-            KVCacheBlockCopy(
+-                src_block_id=source_block.block_id,
+-                dst_block_id=cow_block.block_id,
+-            )
+-            for source_block, cow_block in pending_copies
+-        ]
+-        retained_blocks = [block for pair in pending_copies for block in pair]
++            packed = self.kv_cache_config.uses_packed_index(mgr.kv_cache_group_id)
++            for source, dest in mgr.take_pending_cow_copies():
++                src_id, dst_id = source.block_id, dest.block_id
++                if packed:
++                    src_id = index_operation_id(src_id)
++                    dst_id = index_operation_id(dst_id)
++                copies.append(KVCacheBlockCopy(src_id, dst_id))
++                retained_blocks.extend((source, dest))
+         return copies, retained_blocks
+ 
+     def take_boundary_state_offloads(
+diff --git a/vllm/v1/core/kv_cache_planning.py b/vllm/v1/core/kv_cache_planning.py
+index de51a25cae..509d76d47d 100644
+--- a/vllm/v1/core/kv_cache_planning.py
++++ b/vllm/v1/core/kv_cache_planning.py
+@@ -22,6 +22,7 @@ from vllm.v1.core.kv_cache_utils import (
+     _kv_cache_device_name,
+     update_kv_cache_capacity,
+ )
++from vllm.v1.hisparse import qwen_index_pool
+ from vllm.v1.hisparse.layout import (
+     get_hisparse_host_pool_bytes,
+     get_hisparse_kv_cache_config,
+@@ -34,6 +35,7 @@ from vllm.v1.kv_cache_interface import (
+     FullAttentionSpec,
+     HiddenStateCacheSpec,
+     KVCacheConfig,
++    KVCacheGroupRole,
+     KVCacheGroupSpec,
+     KVCacheLayout,
+     KVCacheSpec,
+@@ -302,6 +304,8 @@ def _pool_bytes_per_block(
+     `available_memory` into `num_blocks`. Used to compute the effective KV cache
+     capacity once `num_gpu_blocks_override` is applied.
+     """
++    if qwen_index_pool.enabled_percent(vllm_config) is not None:
++        return qwen_index_pool.GENERAL_PAGE_BYTES
+     return _get_kv_cache_bytes_per_block(
+         [group for group in kv_cache_groups if not group.host_resident],
+         vllm_config.cache_config.get_resolved_kv_cache_layout(),
+@@ -1324,16 +1328,28 @@ def _max_memory_usage_bytes_from_groups(
+         builder, vllm_config, kv_cache_groups
+     )
+     total_blocks = 0
++    index_blocks = 0
++    percent = qwen_index_pool.enabled_percent(vllm_config)
+     for group in kv_cache_groups:
+         spec = group.kv_cache_spec
+         if isinstance(spec, UniformTypeKVCacheSpecs):
+-            total_blocks += spec.max_memory_usage_pages(vllm_config)
++            required = spec.max_memory_usage_pages(vllm_config)
+         else:
+-            total_blocks += cdiv(
++            required = cdiv(
+                 spec.max_memory_usage_bytes(vllm_config),
+                 spec.page_size_bytes,
+             )
++        if percent is not None and group.role is KVCacheGroupRole.HISPARSE_INDEXER:
++            index_blocks += required
++        else:
++            total_blocks += required
+ 
++    if percent is not None:
++        # Each typed pool reserves its own null block. Use the same partition
++        # as worker placement when deciding whether the request fits.
++        total_blocks = qwen_index_pool.min_parent_slots(
++            total_blocks + 1, index_blocks + 1, percent
++        )
+     return bytes_per_block * total_blocks
+ 
+ 
+@@ -1643,14 +1659,19 @@ def get_kv_cache_configs(
+     # Reserve the null block BlockPool permanently holds back, so auto-fit and
+     # the capacity check both plan against usable blocks. Allocation below
+     # still uses the full memory.
+-    check_memory = [
+-        (
+-            avail_mem - _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
+-            if groups
+-            else avail_mem
+-        )
+-        for groups, avail_mem in zip(projected_groups_per_worker, available_memory)
+-    ]
++    if qwen_index_pool.enabled_percent(vllm_config) is not None:
++        # The packed placement already reserves both null pages in its fit cost.
++        check_memory = available_memory
++    else:
++        check_memory = [
++            (
++                avail_mem
++                - _pool_bytes_per_block_from_builder(builder, vllm_config, groups)
++                if groups
++                else avail_mem
++            )
++            for groups, avail_mem in zip(projected_groups_per_worker, available_memory)
++        ]
+ 
+     if vllm_config.model_config.original_max_model_len == -1:
+         _auto_fit_max_model_len(
+@@ -1727,6 +1748,9 @@ def get_global_kv_cache_groups(
+     """Group the layers of the whole model (all workers' specs merged)."""
+     builder = get_kv_cache_config_builder(vllm_config)
+ 
++    if qwen_index_pool.enabled_percent(vllm_config) is not None:
++        qwen_index_pool.validate_owner_inventory(kv_cache_specs)
++
+     # Merge the KV cache specs of all workers. Different PP stages may have
+     # different layer names, and different TP ranks of the same PP stage should
+     # have the same KV cache spec.
+diff --git a/vllm/v1/core/kv_cache_utils.py b/vllm/v1/core/kv_cache_utils.py
+index 6e22b2ef84..043689c03f 100644
+--- a/vllm/v1/core/kv_cache_utils.py
++++ b/vllm/v1/core/kv_cache_utils.py
+@@ -1096,16 +1096,26 @@ def get_max_concurrency_for_kv_cache_config(
+     """
+     num_blocks_per_request = 0
+     host_blocks_per_request = 0
+-    for group in kv_cache_config.kv_cache_groups:
++    index_blocks_per_request = 0
++    for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
+         required = cdiv(
+             group.kv_cache_spec.max_memory_usage_bytes(vllm_config),
+             group.kv_cache_spec.page_size_bytes,
+         )
+         if group.host_resident:
+             host_blocks_per_request += required
++        elif kv_cache_config.uses_packed_index(group_id):
++            index_blocks_per_request += required
+         else:
+             num_blocks_per_request += required
+-    limits = [kv_cache_config.num_blocks / num_blocks_per_request]
++    general_blocks = kv_cache_config.general_num_blocks
++    if index_blocks_per_request:
++        general_blocks -= 1
++    limits = [general_blocks / num_blocks_per_request]
++    if index_blocks_per_request:
++        limits.append(
++            (kv_cache_config.packed_index_num_blocks - 1) / index_blocks_per_request
++        )
+     if host_blocks_per_request:
+         assert kv_cache_config.hisparse_host_num_blocks is not None
+         limits.append(
+@@ -1125,6 +1135,11 @@ def generate_scheduler_kv_cache_config(
+         cfg.hisparse_host_num_blocks == kv_cache_configs[0].hisparse_host_num_blocks
+         for cfg in kv_cache_configs
+     )
++    assert all(
++        cfg.hisparse_index_parent_slots
++        == kv_cache_configs[0].hisparse_index_parent_slots
++        for cfg in kv_cache_configs
++    )
+     # Worker configs share scheduler geometry and the resolved zeroing
+     # decision, so use an arbitrary one to initialize the scheduler.
+     cfg = copy.deepcopy(kv_cache_configs[0])
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 3dd7aa3d00..ea1cb801e0 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -374,10 +374,16 @@ class Scheduler(SchedulerInterface):
+             if self.num_spec_tokens
+             else 0
+         )
++        self._spec_decode_index_step_blocks = sum(
++            cdiv(num_spec_decode_tokens, manager.block_size)
++            for manager in self.kv_cache_manager.coordinator.single_type_managers
++            if kv_cache_config.uses_packed_index(manager.kv_cache_group_id)
++        )
+         self._spec_decode_step_blocks = sum(
+             cdiv(num_spec_decode_tokens, manager.block_size)
+             for manager in self.kv_cache_manager.coordinator.single_type_managers
+             if not isinstance(manager.kv_cache_spec, MambaSpec)
++            and not kv_cache_config.uses_packed_index(manager.kv_cache_group_id)
+         )
+         # Bind after construction so connectors can access the cache manager.
+         if self.connector is not None:
+@@ -1480,6 +1486,7 @@ class Scheduler(SchedulerInterface):
+                     )
+ 
+                 reserved_blocks = 0
++                reserved_index_blocks = 0
+                 if load_kv_async:
+                     # An async load holds its blocks for the whole transfer with
+                     # no forward progress and isn't preemptible here. Admit it
+@@ -1490,6 +1497,14 @@ class Scheduler(SchedulerInterface):
+                         self._inflight_prefill_reserved_blocks()
+                         + self._spec_decode_step_blocks
+                     )
++                    if self.kv_cache_config.hisparse_index_parent_slots:
++                        reserved_index_blocks = (
++                            self._spec_decode_index_step_blocks
++                            + sum(
++                                self._request_remaining_blocks(req, index_only=True)
++                                for req in self._inflight_prefills
++                            )
++                        )
+ 
+                 # Replayed tokens are already counted in the adopted hit; a
+                 # chunk that ends inside the replayed range needs no new slots.
+@@ -1510,6 +1525,7 @@ class Scheduler(SchedulerInterface):
+                     num_encoder_tokens=num_encoder_tokens,
+                     full_sequence_must_fit=self.scheduler_reserve_full_isl,
+                     reserved_blocks=reserved_blocks,
++                    reserved_index_blocks=reserved_index_blocks,
+                     has_scheduled_reqs=bool(self.running),
+                 )
+ 
+@@ -3535,7 +3551,9 @@ class Scheduler(SchedulerInterface):
+             )
+         return delay_free or partial_tail_delay, kv_xfer_params
+ 
+-    def _request_remaining_blocks(self, request: Request) -> int:
++    def _request_remaining_blocks(
++        self, request: Request, *, index_only: bool = False
++    ) -> int:
+         """Blocks `request` still needs to hold its full sequence and be promoted."""
+         full_num_tokens = min(request.num_tokens, self.max_model_len)
+         num_tokens = full_num_tokens
+@@ -3551,6 +3569,7 @@ class Scheduler(SchedulerInterface):
+             num_tokens_main_model=full_num_tokens,
+             apply_admission_cap=True,
+             prefill_end=max(request.num_prompt_tokens, request.num_tokens - 1),
++            index_demand_only=index_only,
+         )
+ 
+     def _set_kv_fetch_stage(self, request: Request, stage: str | None) -> None:
+diff --git a/vllm/v1/hisparse/binding.py b/vllm/v1/hisparse/binding.py
+index 0958043cc5..5f73bcf3c4 100644
+--- a/vllm/v1/hisparse/binding.py
++++ b/vllm/v1/hisparse/binding.py
+@@ -291,7 +291,7 @@ def bind_hisparse_kv_caches(
+                     kv_caches[cache_name],
+                     byte_offset=byte_offset,
+                     block_stride=tensor_config.block_stride,
+-                    num_blocks=kv_cache_config.num_blocks,
++                    num_blocks=kv_cache_config.general_num_blocks,
+                     block_size=group.kv_cache_spec.block_size,
+                     block_table=residency[resident_source_index],
+                     slot_mapping=block_tables.slot_mappings[group_id],
+@@ -325,7 +325,7 @@ def bind_hisparse_kv_caches(
+                     raw_tensor,
+                     byte_offset=byte_offset,
+                     block_stride=tensor_config.block_stride,
+-                    num_blocks=kv_cache_config.num_blocks,
++                    num_blocks=kv_cache_config.general_num_blocks,
+                     block_size=group.kv_cache_spec.block_size,
+                     block_table=block_tables.input_block_tables[group_id],
+                     owner=None if handle is cache_handle else cache_handle.runtime,
+@@ -410,7 +410,7 @@ def rebind_hisparse_device_caches(
+                         kv_caches[cache_name],
+                         byte_offset=byte_offset,
+                         block_stride=tensor_config.block_stride,
+-                        num_blocks=kv_cache_config.num_blocks,
++                        num_blocks=kv_cache_config.general_num_blocks,
+                         block_size=spec.block_size,
+                         block_table=cache_handle.block_table,
+                         slot_mapping=cache_handle.slot_mapping,
+@@ -428,7 +428,7 @@ def rebind_hisparse_device_caches(
+                         raw_tensor,
+                         byte_offset=byte_offset,
+                         block_stride=tensor_config.block_stride,
+-                        num_blocks=kv_cache_config.num_blocks,
++                        num_blocks=kv_cache_config.general_num_blocks,
+                         block_size=spec.block_size,
+                         block_table=runtime.hot_block_table,
+                         owner=None if reader_runtime is runtime else runtime,
+diff --git a/vllm/v1/hisparse/coordinator.py b/vllm/v1/hisparse/coordinator.py
+index 97a5960e5d..5addb4f461 100644
+--- a/vllm/v1/hisparse/coordinator.py
++++ b/vllm/v1/hisparse/coordinator.py
+@@ -166,7 +166,9 @@ class HiSparseCoordinator:
+             # Requests start reading from host once the shared pool runs this
+             # low, so admissions find evictable pages rather than pinned ones.
+             hot_cost = sum(manager.blocks_per_request for manager in hot_managers)
+-            self.transition_watermark = max(hot_cost, kv_cache_config.num_blocks // 10)
++            self.transition_watermark = max(
++                hot_cost, kv_cache_config.general_num_blocks // 10
++            )
+ 
+         # Host copies handed to the worker, by destination block id, until it
+         # reports having run them.
+diff --git a/vllm/v1/hisparse/layout.py b/vllm/v1/hisparse/layout.py
+index 54f2aa4347..132f408969 100644
+--- a/vllm/v1/hisparse/layout.py
++++ b/vllm/v1/hisparse/layout.py
+@@ -10,6 +10,7 @@ from vllm.config.kv_transfer import hisparse_host_pool_gib
+ from vllm.logger import init_logger
+ from vllm.utils.math_utils import cdiv
+ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
++from vllm.v1.hisparse import qwen_index_pool
+ from vllm.v1.hisparse.runtime import (
+     ResolvedHiSparseConfig,
+     get_hisparse_host_block_stride,
+@@ -25,8 +26,8 @@ from vllm.v1.kv_cache_interface import (
+     KVCacheGroupSpec,
+     KVCacheSpec,
+     KVCacheTensor,
+-    MLAAttentionSpec,
+     MambaSpec,
++    MLAAttentionSpec,
+     SparseCacheRole,
+     UniformTypeKVCacheSpecs,
+     compute_layout_strides,
+@@ -101,9 +102,12 @@ def _pack_qsa_gdn_groups(
+         return regular_groups
+ 
+     # Planning the regular groups alone cannot see HiSparse's final stride.
+-    stride = _get_kv_cache_bytes_per_block(
+-        [*sparse_device_groups, *regular_groups], layout
+-    )
++    if qwen_index_pool.enabled_percent(vllm_config) is not None:
++        stride = qwen_index_pool.GENERAL_PAGE_BYTES
++    else:
++        stride = _get_kv_cache_bytes_per_block(
++            [*sparse_device_groups, *regular_groups], layout
++        )
+     packed: list[KVCacheGroupSpec] = []
+     last_group_by_spec: dict[tuple[MambaSpec, bool], int] = {}
+     for group in regular_groups:
+@@ -136,7 +140,8 @@ def _pack_qsa_gdn_groups(
+                 target,
+                 layer_names=layers,
+                 kv_cache_spec=UniformTypeKVCacheSpecs(
+-                    block_size=spec.block_size, kv_cache_specs=dict.fromkeys(layers, spec)
++                    block_size=spec.block_size,
++                    kv_cache_specs=dict.fromkeys(layers, spec),
+                 ),
+             )
+             continue
+@@ -215,11 +220,15 @@ def _lay_out_hisparse_groups(
+     )
+ 
+     hot_group_budget = indexer_group_spec.page_size_bytes
+-    qsa_dcp4 = (
+-        vllm_config.parallel_config.decode_context_parallel_size == 4
+-        and all(
+-            not isinstance(spec, MLAAttentionSpec) for spec in source_specs.values()
++    if qwen_index_pool.enabled_percent(vllm_config) is not None:
++        # Profiling builds groups on each worker before the global projection.
++        # A rank owning 3 or 4 index layers has the same hot/SSM grouping as
++        # the original 13-layer index.
++        hot_group_budget = (
++            len(qwen_index_pool.OWNER_LAYERS) * qwen_index_pool.INDEX_LAYER_PAGE_BYTES
+         )
++    qsa_dcp4 = vllm_config.parallel_config.decode_context_parallel_size == 4 and all(
++        not isinstance(spec, MLAAttentionSpec) for spec in source_specs.values()
+     )
+     source_page_sizes = {spec.page_size_bytes for spec in source_specs.values()}
+     if qsa_dcp4 and len(source_page_sizes) == 1:
+@@ -299,7 +308,9 @@ def _lay_out_hisparse_groups(
+     device_groups = [indexer_group, *resident_groups, *hot_groups]
+     regular_groups = groups[1:]
+     if qsa_dcp4:
+-        regular_groups = _pack_qsa_gdn_groups(vllm_config, device_groups, regular_groups)
++        regular_groups = _pack_qsa_gdn_groups(
++            vllm_config, device_groups, regular_groups
++        )
+     return [source_group, *device_groups, *regular_groups]
+ 
+ 
+@@ -428,13 +439,78 @@ def get_hisparse_kv_cache_config(
+     layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
+     validate_kv_cache_layout(layout, device_groups)
+     bytes_per_block = _get_kv_cache_bytes_per_block(device_groups, layout)
++    percent = qwen_index_pool.enabled_percent(vllm_config)
++    if percent is not None:
++        # Even though the index group owns fewer local layers, preserve the
++        # parent stride and layout of all other cache groups.
++        if (
++            layout != KVCacheLayout.BLNHC
++            or bytes_per_block > qwen_index_pool.GENERAL_PAGE_BYTES
++        ):
++            raise ValueError(
++                "Qwen index pool requires the existing BLNHC parent stride."
++            )
++        bytes_per_block = qwen_index_pool.GENERAL_PAGE_BYTES
+     num_blocks = may_override_num_blocks(
+         vllm_config, available_memory // bytes_per_block
+     )
+     size = bytes_per_block * num_blocks
+-    kv_cache_tensors = _build_hisparse_kv_cache_tensors(
+-        device_groups, num_blocks, size, layout, bytes_per_block
+-    )
++    index_parents = 0
++    if percent is None:
++        kv_cache_tensors = _build_hisparse_kv_cache_tensors(
++            device_groups, num_blocks, size, layout, bytes_per_block
++        )
++    else:
++        general_slots, index_parents = qwen_index_pool.split_slots(num_blocks, percent)
++        general_groups = [
++            group
++            for group in device_groups
++            if group.role is not KVCacheGroupRole.HISPARSE_INDEXER
++        ]
++        (index_group,) = [
++            group
++            for group in device_groups
++            if group.role is KVCacheGroupRole.HISPARSE_INDEXER
++        ]
++        index_specs = index_group.kv_cache_spec
++        if (
++            not isinstance(index_specs, UniformTypeKVCacheSpecs)
++            or index_specs.block_size != qwen_index_pool.INDEX_BLOCK_TOKENS
++            or len(index_specs.kv_cache_specs) not in (3, 4)
++            or any(
++                spec.page_size_bytes != qwen_index_pool.INDEX_LAYER_PAGE_BYTES
++                for spec in index_specs.kv_cache_specs.values()
++            )
++        ):
++            raise ValueError(
++                "Qwen index pool requires 3 or 4 owner layers at 3328 tokens per page."
++            )
++        kv_cache_tensors = _build_hisparse_kv_cache_tensors(
++            general_groups, general_slots, size, layout, bytes_per_block
++        )
++        index_tensors = _build_hisparse_kv_cache_tensors(
++            [index_group],
++            qwen_index_pool.index_page_count(index_parents),
++            size,
++            layout,
++            qwen_index_pool.INDEX_PAGE_BYTES,
++        )
++        kv_cache_tensors.extend(
++            replace(
++                tensor,
++                offset=tensor.offset + general_slots * bytes_per_block,
++                packed_index=True,
++            )
++            for tensor in index_tensors
++        )
++        logger.info(
++            "Qwen packed HiSparse index: %d general pages at %d bytes and "
++            "%d index pages at %d bytes per rank.",
++            general_slots,
++            bytes_per_block,
++            qwen_index_pool.index_page_count(index_parents),
++            qwen_index_pool.INDEX_PAGE_BYTES,
++        )
+ 
+     host_groups = [hisparse_layout.source_group]
+     host_layout = KVCacheLayout.LBNHC
+@@ -470,6 +546,7 @@ def get_hisparse_kv_cache_config(
+         kv_cache_tensors=kv_cache_tensors,
+         kv_cache_groups=[*host_groups, *device_groups],
+         hisparse_host_num_blocks=hisparse_layout.host_num_blocks,
++        hisparse_index_parent_slots=index_parents,
+         hisparse_host_block_stride=hisparse_layout.host_block_stride,
+         hisparse_shared_host_pool=hisparse_layout.shared_host_pool,
+         prefix_cache_retention_interval=(
+@@ -490,20 +567,31 @@ def get_hisparse_steady_state_concurrency(
+     admission_blocks = 0
+     steady_blocks = 0
+     host_blocks = 0
+-    for group in kv_cache_config.kv_cache_groups:
++    index_blocks = 0
++    for group_id, group in enumerate(kv_cache_config.kv_cache_groups):
+         spec = group.kv_cache_spec
+         required = cdiv(spec.max_memory_usage_bytes(vllm_config), spec.page_size_bytes)
+         if group.host_resident:
+             host_blocks += required
+             continue
++        if kv_cache_config.uses_packed_index(group_id):
++            index_blocks += required
++            continue
+         admission_blocks += required
+         if isinstance(spec, HiSparseResidentSpec):
+             required = min(required, ACTIVE_TAIL_PAGES)
+         steady_blocks += required
+     assert kv_cache_config.hisparse_host_num_blocks is not None
+-    num_blocks = kv_cache_config.num_blocks
++    num_blocks = kv_cache_config.general_num_blocks
++    if kv_cache_config.hisparse_index_parent_slots:
++        num_blocks -= 1  # The pool keeps one null block.
+     if num_blocks < admission_blocks:
+         gpu_concurrency = num_blocks / admission_blocks
+     else:
+         gpu_concurrency = 1 + (num_blocks - admission_blocks) / steady_blocks
++    if index_blocks:
++        gpu_concurrency = min(
++            gpu_concurrency,
++            (kv_cache_config.packed_index_num_blocks - 1) / index_blocks,
++        )
+     return min(gpu_concurrency, kv_cache_config.hisparse_host_num_blocks / host_blocks)
+diff --git a/vllm/v1/hisparse/qwen_index_pool.py b/vllm/v1/hisparse/qwen_index_pool.py
+new file mode 100644
+index 0000000000..4f9fdf4b9e
+--- /dev/null
++++ b/vllm/v1/hisparse/qwen_index_pool.py
+@@ -0,0 +1,142 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++"""Opt-in block-outermost allocation for owner-sharded Qwen compressed keys."""
++
++import os
++import re
++from collections.abc import Mapping, Sequence
++from typing import TYPE_CHECKING
++
++if TYPE_CHECKING:
++    from vllm.config import VllmConfig
++    from vllm.v1.kv_cache_interface import KVCacheSpec
++
++POOL_PERCENT_ENV = "KITEPOND_QWEN_QSA_INDEX_POOL_PERCENT"
++OWNER_ENV = "KITEPOND_QSA_INDEX_OWNER"
++INDEX_BLOCK_TOKENS = 3328
++INDEX_LAYER_PAGE_BYTES = 106496
++INDEX_PAGE_BYTES = 425984
++GENERAL_PAGE_BYTES = 1703936
++OWNER_LAYERS = (*range(3, 48, 4), 48)
++
++
++def enabled_percent(config: "VllmConfig") -> int | None:
++    value = os.environ.get(POOL_PERCENT_ENV)
++    if value is None:
++        return None
++    try:
++        percent = int(value)
++    except ValueError:
++        raise ValueError(f"{POOL_PERCENT_ENV} must be an integer in 1..49.") from None
++    if not 1 <= percent <= 49 or os.environ.get(OWNER_ENV) != "1":
++        raise ValueError(f"{POOL_PERCENT_ENV} requires 1..49 and {OWNER_ENV}=1.")
++
++    transfer = config.kv_transfer_config
++    connector_names = (
++        ()
++        if transfer is None
++        else (
++            tuple(
++                child.get("kv_connector")
++                for child in transfer.kv_connector_extra_config.get("connectors", [])
++            )
++            if transfer.kv_connector == "MultiConnector"
++            else (transfer.kv_connector,)
++        )
++    )
++    if (
++        connector_names.count("HiSparseConnector") != 1
++        or connector_names.count("OffloadingConnector") > 1
++        or any(
++            name not in ("HiSparseConnector", "OffloadingConnector")
++            for name in connector_names
++        )
++    ):
++        raise ValueError(
++            "Packed index pool only supports HiSparse and native CPU offloading."
++        )
++    parallel = config.parallel_config
++    cache = config.cache_config
++    model = config.model_config
++    spec = config.speculative_config
++    if (
++        list(model.architectures) != ["Qwen4ExpForConditionalGeneration"]
++        or config.device_config.device_type != "cuda"
++        or parallel.distributed_executor_backend != "mp"
++        or parallel.tensor_parallel_size != 8
++        or parallel.decode_context_parallel_size != 4
++        or parallel.cp_kv_cache_interleave_size != 1
++        or parallel.data_parallel_size != 1
++        or parallel.pipeline_parallel_size != 1
++        or parallel.prefill_context_parallel_size != 1
++        or not parallel.enable_expert_parallel
++        or cache.cache_dtype not in ("fp8", "fp8_e4m3")
++        or not cache.enable_prefix_caching
++        or cache.enable_extensible_kv_cache
++        or config.attention_config.indexer_kv_dtype != "fp8"
++        or config.attention_config.hisparse_config is None
++        or spec is None
++        or spec.num_speculative_tokens != 3
++    ):
++        raise ValueError(
++            "Qwen index pool requires Qwen4Exp TP8/EP8/DCP4 MTP3 FP8 APC HiSparse."
++        )
++    return percent
++
++
++def split_slots(num_blocks: int, percent: int) -> tuple[int, int]:
++    """Return general slots and index parent slots in the original slab units."""
++    if num_blocks < 3:
++        raise ValueError("Qwen index pool requires at least three parent slots.")
++    index_parents = max(1, num_blocks * percent // 100)
++    return num_blocks - index_parents, index_parents
++
++
++def min_parent_slots(general_pages: int, index_pages: int, percent: int) -> int:
++    """Minimum original slab size that fits both partitions, nulls included."""
++    index_parents = (index_pages + 3) // 4
++    index_slots = (index_parents * 100 + percent - 1) // percent
++    lo, hi = 3, max(3, index_slots, (general_pages * 100 + 99) // (100 - percent))
++    while lo < hi:
++        mid = (lo + hi) // 2
++        general, index = split_slots(mid, percent)
++        if general >= general_pages and index_page_count(index) >= index_pages:
++            hi = mid
++        else:
++            lo = mid + 1
++    return lo
++
++
++def index_page_count(index_parents: int) -> int:
++    return index_parents * (GENERAL_PAGE_BYTES // INDEX_PAGE_BYTES)
++
++
++def worker_index_layers(specs: Mapping[str, "KVCacheSpec"]) -> tuple[int, ...]:
++    layers = []
++    for layer in specs:
++        if not layer.endswith(".compressed_key_cache"):
++            continue
++        match = re.search(r"\.layers\.(\d+)\.", layer)
++        if match is None:
++            raise ValueError(f"Unknown compressed-key layer name {layer!r}.")
++        layers.append(int(match.group(1)))
++    return tuple(sorted(layers))
++
++
++def validate_owner_inventory(
++    worker_specs: Sequence[Mapping[str, "KVCacheSpec"]],
++) -> None:
++    rank_layers = [worker_index_layers(specs) for specs in worker_specs]
++    expected = [OWNER_LAYERS[rank % 4 :: 4] for rank in range(8)]
++    if rank_layers != expected:
++        raise ValueError(
++            "Qwen index pool requires compressed-key cache specs to follow the "
++            f"owner collective's DCP4 rank assignments: got {rank_layers}, "
++            f"expected {expected}."
++        )
++
++
++def index_operation_id(block_id: int) -> int:
++    """Use a disjoint namespace for block clears, COW and offload fences."""
++    return -block_id - 1
+diff --git a/vllm/v1/kv_cache_interface.py b/vllm/v1/kv_cache_interface.py
+index 9f6e89b4b8..0f0f34aaae 100644
+--- a/vllm/v1/kv_cache_interface.py
++++ b/vllm/v1/kv_cache_interface.py
+@@ -1587,6 +1587,7 @@ class KVCacheTensor:
+     block_stride: int
+     offset: int = 0  # byte offset of layers[0]'s block 0
+     host_resident: bool = False
++    packed_index: bool = False
+ 
+ 
+ class KVCacheGroupRole(StrEnum):
+@@ -1646,6 +1647,9 @@ class KVCacheConfig:
+     hisparse_host_block_stride: int | None = None
+     """Physical bytes between consecutive HiSparse host blocks."""
+ 
++    hisparse_index_parent_slots: int = 0
++    """Parent slots reserved for packed HiSparse index pages."""
++
+     hisparse_shared_host_pool: bool = False
+     """Whether local TP ranks share one physical HiSparse host pool."""
+ 
+@@ -1724,10 +1728,36 @@ class KVCacheConfig:
+             if group.host_resident
+         )
+ 
++    @property
++    def general_num_blocks(self) -> int:
++        return self.num_blocks - self.hisparse_index_parent_slots
++
++    @property
++    def packed_index_num_blocks(self) -> int:
++        from vllm.v1.hisparse.qwen_index_pool import index_page_count
++
++        return index_page_count(self.hisparse_index_parent_slots)
++
++    def uses_packed_index(self, group_id: int) -> bool:
++        return bool(
++            self.hisparse_index_parent_slots
++            and self.kv_cache_groups[group_id].role is KVCacheGroupRole.HISPARSE_INDEXER
++        )
++
++    def num_blocks_for_group(self, group_id: int) -> int:
++        if self.uses_packed_index(group_id):
++            return self.packed_index_num_blocks
++        if self.kv_cache_groups[group_id].host_resident:
++            assert self.hisparse_host_num_blocks is not None
++            return self.hisparse_host_num_blocks
++        return self.general_num_blocks
++
+     def num_blocks_of(self, tensor: KVCacheTensor) -> int:
+         """Number of blocks addressable by the pool backing ``tensor``."""
++        if tensor.packed_index:
++            return self.packed_index_num_blocks
+         if not tensor.host_resident:
+-            return self.num_blocks
++            return self.general_num_blocks
+         assert self.hisparse_host_num_blocks is not None
+         return self.hisparse_host_num_blocks
+ 
+diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagraph_utils.py
+index f3304bbda8..5637921d7c 100644
+--- a/vllm/v1/worker/gpu/cudagraph_utils.py
++++ b/vllm/v1/worker/gpu/cudagraph_utils.py
+@@ -1110,6 +1110,7 @@ def _init_minimal_kv_cache_for_profiling(runner: "GPUModelRunner") -> None:
+     """Allocate the smallest KV cache that still lets every graph be captured."""
+     from vllm.v1.core.kv_cache_config_builder import get_kv_cache_config_builder
+     from vllm.v1.core.kv_cache_planning import get_kv_cache_groups_from_builder
++    from vllm.v1.hisparse.qwen_index_pool import enabled_percent
+ 
+     kv_cache_spec = runner.get_kv_cache_spec()
+     builder = get_kv_cache_config_builder(runner.vllm_config)
+@@ -1121,6 +1122,8 @@ def _init_minimal_kv_cache_for_profiling(runner: "GPUModelRunner") -> None:
+         min(runner.max_num_reqs, runner.compilation_config.max_cudagraph_capture_size)
+         or 1
+     )
++    if enabled_percent(runner.vllm_config) is not None:
++        min_blocks = max(min_blocks, 3)
+     minimal_config = builder.get_kv_cache_config_from_groups(
+         runner.vllm_config, kv_cache_groups, num_blocks=min_blocks
+     )
+diff --git a/vllm/v1/worker/gpu/input_batch.py b/vllm/v1/worker/gpu/input_batch.py
+index b204089161..9307076fee 100644
+--- a/vllm/v1/worker/gpu/input_batch.py
++++ b/vllm/v1/worker/gpu/input_batch.py
+@@ -232,7 +232,7 @@ def set_dummy_context(
+     input_batch: InputBatch,
+     block_tables: "BlockTables",
+     context_len: int,
+-    num_kv_blocks: int,
++    num_kv_blocks: int | Sequence[int],
+     max_model_len: int,
+     input_block_tables: Sequence[torch.Tensor] | None = None,
+ ) -> None:
+@@ -261,7 +261,11 @@ def set_dummy_context(
+     input_batch.positions.copy_(torch.from_numpy(local_pos + context_len))
+ 
+     seq_len = context_len + query_len
+-    for block_table, block_size in zip(input_block_tables, block_tables.block_sizes):
++    if isinstance(num_kv_blocks, int):
++        num_kv_blocks = [num_kv_blocks] * len(input_block_tables)
++    for block_table, block_size, group_blocks in zip(
++        input_block_tables, block_tables.block_sizes, num_kv_blocks, strict=True
++    ):
+         num_blocks = min(cdiv(seq_len, block_size), block_table.shape[1])
+         # Spans are disjoint until the pool runs out, then they wrap and share
+         # blocks: profiling only needs the reads to be realistic, not distinct.
+@@ -271,7 +275,7 @@ def set_dummy_context(
+                 dtype=block_table.dtype,
+                 device=block_table.device,
+             )
+-            % num_kv_blocks
++            % group_blocks
+         )
+         block_table[:num_reqs, :num_blocks] = block_ids.view(num_reqs, num_blocks)
+ 
+diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
+index 87ff46596b..f991bcf0f2 100644
+--- a/vllm/v1/worker/gpu/model_runner.py
++++ b/vllm/v1/worker/gpu/model_runner.py
+@@ -197,6 +197,8 @@ from vllm.v1.worker.utils import (
+     clear_layer_kv_caches,
+     copy_kv_cache_blocks_inplace,
+     get_uniform_decode_token_count,
++    packed_index_slab_views,
++    split_packed_index_operations,
+ )
+ from vllm.v1.worker.workspace import lock_workspace, use_workspace_lane
+ 
+@@ -233,6 +235,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         # Lazily initialized in _init_kv_zero_meta() when the KV cache needs
+         # zeroing (e.g. hybrid models with fp8 KV cache).
+         self.kv_block_zeroer: KVBlockZeroer | None = None
++        self.packed_index_slab: tuple[torch.Tensor, torch.Tensor] | None = None
+ 
+         self.vocab_size = self.model_config.get_vocab_size()
+         self.max_model_len = self.model_config.max_model_len
+@@ -855,6 +858,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         self.kv_caches = [
+             cache for cache in kv_caches_dict.values() if cache.device == self.device
+         ]
++        self.packed_index_slab = (
++            packed_index_slab_views(self.kv_caches[0], self.kv_cache_config)
++            if self.kv_cache_config.hisparse_index_parent_slots and not is_profiling
++            else None
++        )
+         self.model_state.initialize_kv_cache(self.kv_cache_config, self.block_tables)
+         self.replayssm_block_copy_tensors = get_replayssm_block_copy_tensors(
+             self.compilation_config.static_forward_context
+@@ -878,10 +886,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         """Build KV-block zeroing metadata; invoked from gpu_worker."""
+         self.kv_block_zeroer = KVBlockZeroer(
+             self.device,
+-            attn_groups_iter=(g for groups in self.attn_groups for g in groups),
++            attn_groups_iter=(
++                group
++                for groups in self.attn_groups
++                for group in groups
++                if not self.kv_cache_config.uses_packed_index(group.kv_cache_group_id)
++            ),
+             kernel_block_sizes=self.kernel_block_sizes,
+             static_forward_context=self.compilation_config.static_forward_context,
+-            num_blocks=self.kv_cache_config.num_blocks,
++            num_blocks=self.kv_cache_config.general_num_blocks,
+         )
+ 
+     @torch.inference_mode()
+@@ -1363,11 +1376,35 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         # stale NaN/data from corrupting attention or SSM computation.
+         if scheduler_output.new_block_ids_to_zero:
+             assert self.kv_block_zeroer is not None
+-            self.kv_block_zeroer.zero_block_ids(scheduler_output.new_block_ids_to_zero)
++            block_ids = scheduler_output.new_block_ids_to_zero
++            if self.packed_index_slab is not None:
++                _, index_slab = self.packed_index_slab
++                index_ids = [-block_id - 1 for block_id in block_ids if block_id < 0]
++                if index_ids:
++                    indices = async_tensor_h2d(
++                        index_ids, device=self.device, dtype=torch.int64
++                    )
++                    index_slab.index_fill_(0, indices, 0)
++                block_ids = [block_id for block_id in block_ids if block_id >= 0]
++            self.kv_block_zeroer.zero_block_ids(block_ids)
+ 
+         # Apply copy-on-write block copies for partial prefix-cache hits, after
+         # zeroing new blocks and before the forward pass reads them.
+-        if scheduler_output.kv_cache_block_copies:
++        if (
++            scheduler_output.kv_cache_block_copies
++            and self.packed_index_slab is not None
++        ):
++            general_slab, index_slab = self.packed_index_slab
++            general, index = split_packed_index_operations(
++                scheduler_output.kv_cache_block_copies
++            )
++            copy_kv_cache_blocks_inplace(
++                [general_slab, *self.replayssm_block_copy_tensors],
++                general_slab.shape[0],
++                general,
++            )
++            copy_kv_cache_blocks_inplace([index_slab], index_slab.shape[0], index)
++        elif scheduler_output.kv_cache_block_copies:
+             copy_kv_cache_blocks_inplace(
+                 [*self.kv_caches, *self.replayssm_block_copy_tensors],
+                 self.kv_cache_config.num_blocks,
+@@ -1978,6 +2015,13 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+                 if context_len:
+                     if self.extensible_kv_cache is not None:
+                         num_blocks = self.extensible_kv_cache.num_committed_blocks
++                    elif self.kv_cache_config.hisparse_index_parent_slots:
++                        num_blocks = [
++                            self.kv_cache_config.num_blocks_for_group(group_id)
++                            for group_id in range(
++                                len(self.kv_cache_config.kv_cache_groups)
++                            )
++                        ]
+                     else:
+                         num_blocks = self.kv_cache_config.num_blocks
+                     set_dummy_context(
+@@ -2480,6 +2524,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
+         self.cudagraph_manager = None
+         self.fast_prefill = None
+         self.pooling_runner = None
++        self.packed_index_slab = None
+         if hasattr(self, "kv_caches"):
+             self.kv_caches.clear()
+         if hasattr(self, "replayssm_block_copy_tensors"):
+diff --git a/vllm/v1/worker/utils.py b/vllm/v1/worker/utils.py
+index 92931c5ed1..fcc0227772 100644
+--- a/vllm/v1/worker/utils.py
++++ b/vllm/v1/worker/utils.py
+@@ -27,6 +27,7 @@ from vllm.v1.attention.backend import (
+     MultipleOf,
+ )
+ from vllm.v1.core.kv_cache_utils import KVCacheBlockCopy
++from vllm.v1.hisparse.qwen_index_pool import GENERAL_PAGE_BYTES, INDEX_PAGE_BYTES
+ from vllm.v1.kv_cache_interface import (
+     AttentionSpec,
+     EncoderOnlyAttentionSpec,
+@@ -974,6 +975,40 @@ def clear_layer_kv_caches(layers: Iterable[Any]) -> None:
+                 setattr(layer, name, torch.empty(0, dtype=torch.int32))
+ 
+ 
++def packed_index_slab_views(
++    cache: torch.Tensor, kv_cache_config: KVCacheConfig
++) -> tuple[torch.Tensor, torch.Tensor]:
++    """Expose the two orthogonal physical views for zero, copy and transfer."""
++    storage = cache.untyped_storage()
++    num_general = kv_cache_config.general_num_blocks
++    num_index = kv_cache_config.packed_index_num_blocks
++    boundary = num_general * GENERAL_PAGE_BYTES
++    if not num_index or storage.nbytes() != boundary + num_index * INDEX_PAGE_BYTES:
++        raise ValueError("Packed index views must cover the complete device slab.")
++    general = torch.empty(0, dtype=torch.uint8, device=cache.device).set_(
++        storage, 0, (num_general, GENERAL_PAGE_BYTES), (GENERAL_PAGE_BYTES, 1)
++    )
++    index = torch.empty(0, dtype=torch.uint8, device=cache.device).set_(
++        storage, boundary, (num_index, INDEX_PAGE_BYTES), (INDEX_PAGE_BYTES, 1)
++    )
++    return general, index
++
++
++def split_packed_index_operations(
++    operations: Sequence[KVCacheBlockCopy],
++) -> tuple[list[KVCacheBlockCopy], list[KVCacheBlockCopy]]:
++    general: list[KVCacheBlockCopy] = []
++    index: list[KVCacheBlockCopy] = []
++    for src, dst in operations:
++        if (src < 0) != (dst < 0):
++            raise ValueError("A copy cannot cross the packed index pool boundary.")
++        if src < 0:
++            index.append(KVCacheBlockCopy(-src - 1, -dst - 1))
++        else:
++            general.append(KVCacheBlockCopy(src, dst))
++    return general, index
++
++
+ def copy_kv_cache_blocks_inplace(
+     kv_caches: Iterable[torch.Tensor],
+     num_blocks: int,
+-- 
+2.39.5 (Apple Git-154)
+
