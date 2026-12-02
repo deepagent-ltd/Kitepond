@@ -47,7 +47,7 @@
     "vllm/v1/core/single_type_kv_cache_manager.py": "58445d6c41a6ae0a800dc7cfd595909e229505160d2cd9fdb82b66f3a1d32178",
     "vllm/v1/hisparse/binding.py": "dd31fbcd97b82ca830f849831c3b3f1d9fe078df6c612d9e3b0a68eb17c308d5",
     "vllm/v1/hisparse/layout.py": "4f158864c0dbae383dce8d120cf9788176a0f37d9165846eb1ab52371b3a0b94",
-    "vllm/v1/hisparse/runtime.py": "6055c537f7bbcf9a7e8d2b81a07d40c804e23e9600ac1eb6289df9d9430f87d8",
+    "vllm/v1/hisparse/runtime.py": "c04062599667625599e678858b6f6bcce6834fff4824ec906b7c25b40d5dfa9f",
     "vllm/v1/kv_cache_interface.py": "5a6c5b012bbd607912f61d0fdf979721da03cd423385c7284fc81045f2d7c191",
     "vllm/v1/kv_offload/cpu/shared_offload_region.py": "037e0c09eabab9cb6d0d58dc150c8d977c2c9417d30d612d9f80b66faad5307a",
     "vllm/v1/worker/gpu/attn_utils.py": "426b13159f2ed4640ea0abd297b941951e6033f0e0a60c0ff9108507d88acf16",
