@@ -1,0 +1,102 @@
+diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
+index be16f1f58c..539686bd7b 100644
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -199,6 +199,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
+         layer_type: str,
+         prefix: str = "",
+         topk_indices_buffer: torch.Tensor | None = None,
++        dcp_local_indices_buffer: torch.Tensor | None = None,
+     ) -> None:
+         super().__init__()
+         config: Qwen4ExpTextConfig = vllm_config.model_config.hf_text_config
+@@ -256,6 +257,7 @@ class Qwen4ExpDecoderLayer(nn.Module):
+                     config=config,
+                     layer_id=self.layer_idx,
+                     topk_indices_buffer=topk_indices_buffer,
++                    dcp_local_indices_buffer=dcp_local_indices_buffer,
+                     quant_config=quant_config,
+                     prefix=f"{prefix}.self_attn",
+                     reduce_results=not self.use_hc_sequence_parallel,
+@@ -445,6 +447,17 @@ class Qwen4ExpModel(nn.Module):
+             )
+         else:
+             self.topk_indices_buffer = None
++        parallel_config = vllm_config.parallel_config
++        # Target HiSparse QSA layers run serially outside microbatch overlap.
++        # Share their localization workspace and leave the draft independent.
++        dcp_local_indices_buffer = (
++            torch.empty_like(self.topk_indices_buffer)
++            if self.topk_indices_buffer is not None
++            and vllm_config.attention_config.hisparse_config is not None
++            and parallel_config.decode_context_parallel_size > 1
++            and not parallel_config.use_ubatching
++            else None
++        )
+         self.embed_tokens: VocabParallelEmbedding | PPMissingLayer
+         if get_pp_group().is_first_rank:
+             self.embed_tokens = VocabParallelEmbedding(
+@@ -460,6 +473,7 @@ class Qwen4ExpModel(nn.Module):
+                 layer_type=config.layer_types[layer_idx],
+                 prefix=prefix,
+                 topk_indices_buffer=self.topk_indices_buffer,
++                dcp_local_indices_buffer=dcp_local_indices_buffer,
+             )
+ 
+         self.start_layer, self.end_layer, self.layers = make_layers(
+diff --git a/vllm/models/qwen4_exp/nvidia/qsa.py b/vllm/models/qwen4_exp/nvidia/qsa.py
+index 6ebbcfe30f..a8ea74375a 100644
+--- a/vllm/models/qwen4_exp/nvidia/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa.py
+@@ -287,6 +287,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
+         num_kv_heads: int,
+         kv_cache_dtype: str,
+         index_group: HiSparseMLAIndexGroup | None = None,
++        dcp_local_indices_buffer: torch.Tensor | None = None,
+     ) -> None:
+         if index_group is not None and self.dcp_world_size not in (1, 4):
+             raise NotImplementedError("Qwen4Exp QSA HiSparse requires DCP1 or DCP4")
+@@ -302,7 +303,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
+         )
+         self.dcp_combine = dcp_a2a_lse_reduce if dcp_a2a else cp_lse_ag_out_rs
+         self.cp_kv_cache_interleave_size = 1
+-        self._dcp_local_indices: torch.Tensor | None = None
++        self._dcp_local_indices = dcp_local_indices_buffer
+         self._dcp_combine_ctx = CPTritonContext()
+         if self.dcp_world_size > 1:
+             if config is None:
+@@ -393,6 +394,9 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
+         localize_indices = self.dcp_world_size > 1
+         if self.index_group is not None and localize_indices:
+             selected = self._localize_dcp_indices(topk_buffer, num_tokens)
++            # The side stream reads localized rows. Its ready event must
++            # include the localization kernel, not just the global top-k.
++            self.index_group.set_logical_topk_ready(0)
+             localize_indices = False
+         query = query[:num_tokens]
+         token_to_req = token_to_req[:num_tokens]
+@@ -624,6 +628,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+         config: Qwen4ExpTextConfig,
+         layer_id: int,
+         topk_indices_buffer: torch.Tensor,
++        dcp_local_indices_buffer: torch.Tensor | None = None,
+         quant_config: QuantizationConfig | None = None,
+         reduce_results: bool = True,
+         prefix: str = "",
+@@ -776,6 +781,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+             self.num_kv_heads,
+             self.kv_cache_dtype,
+             index_group=index_group,
++            dcp_local_indices_buffer=dcp_local_indices_buffer,
+         )
+         self.indexer = QSAIndexer(
+             vllm_config=vllm_config,
+@@ -926,7 +932,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+         )
+         if selected.shape != (num_tokens, self.indexer.packed_output_width):
+             raise RuntimeError("QSA indexer returned an invalid selection shape")
+-        if self.index_group is not None:
++        if self.index_group is not None and self.impl.dcp_world_size == 1:
+             self.index_group.set_logical_topk_ready(0)
+         if main_outputs is None:
+             assert key is not None and value is not None
