@@ -51,7 +51,7 @@
     "vllm/v1/hisparse/binding.py": "402050b942e32d5b01ec20341145f6b19789c637c602cf8b911b4d5540543675",
     "vllm/v1/hisparse/coordinator.py": "6d820269221caef477ed1061965bc4376f4fd68dd44878c111d47ec8fbd9cee1",
     "vllm/v1/hisparse/layout.py": "5e8709a2460d5ddc3c6c6a489a7972bd1d69eb940e96975849c6eebcc5344f9a",
-    "vllm/v1/hisparse/qwen_index_pool.py": "0f38d092a12b67fa9d84d0e77afb654f2371e67404b7685ffe2c71238ab68c4d",
+    "vllm/v1/hisparse/qwen_index_pool.py": "1b766e14207baabb93733395b6fc5d9c9bdc13639de77b9166abdf9671b3ebc4",
     "vllm/v1/hisparse/runtime.py": "dd4a6729808b9de27421e99289c48b315799acf59b84e6671b10322014d0240a",
     "vllm/v1/kv_cache_interface.py": "1f41aa9324b0b06d2b49055d0bbfde7a5e8f7d423d3598fc230fff91d8345f24",
     "vllm/v1/kv_offload/cpu/shared_offload_region.py": "037e0c09eabab9cb6d0d58dc150c8d977c2c9417d30d612d9f80b66faad5307a",
