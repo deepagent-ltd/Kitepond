@@ -1,0 +1,59 @@
+{
+  "host_available_gib": null,
+  "gpu_hot_blocks_per_rank": null,
+  "resident_off": false,
+  "host_layout": {
+    "host_num_blocks": null,
+    "logical_block_bytes": null,
+    "rank_local_block_bytes": null,
+    "host_allocated_bytes_per_rank": null,
+    "host_allocated_bytes_whole_machine": null,
+    "logical_allocated_bytes_per_dp_replica": null,
+    "display_host_gib": null
+  },
+  "gpu_hot": {
+    "num_blocks": null,
+    "allocated_bytes_per_rank": null,
+    "allocated_bytes_whole_machine": null,
+    "display_gpu_hot_gib": null
+  },
+  "native_offload": {
+    "cpu_bytes_to_use": null,
+    "blocks_per_chunk": null,
+    "offload_prompt_only": null,
+    "actual_allocated_bytes_per_rank": null,
+    "actual_allocated_bytes_whole_machine": null
+  },
+  "memory_observations": {
+    "mem_available_bytes_before": null,
+    "mem_available_bytes_after": null,
+    "dev_shm_free_bytes_before": null,
+    "dev_shm_free_bytes_after": null,
+    "minimum_mem_available_bytes": null,
+    "minimum_dev_shm_free_bytes": null,
+    "process_identity_verified": null,
+    "smaps_rollup": [],
+    "pss_unique_bytes_whole_machine": null
+  },
+  "host_machine_gib": {
+    "system_and_driver_reserve": null,
+    "ple_actual_pss_shared_and_private": null,
+    "model_page_cache_actual_and_reclaimable": null,
+    "process_pss_and_shared_segments": null,
+    "benchmark_and_runtime_misc": null,
+    "other_container_or_service_reserve": null
+  },
+  "host_per_rank_gib": {
+    "non_hisparse_pinned": null,
+    "ple_actual_pss_shared_and_private": null,
+    "process_pss_and_shared_segments": null
+  },
+  "device_per_rank_gib": {
+    "gdn_state_and_apc_checkpoints": null,
+    "mtp_non_kv_scratch_and_leases": null,
+    "cuda_graph_capture_and_replay_pools": null,
+    "weights_and_ple_device_residency": null,
+    "activations_nccl_and_workspaces": null,
+    "cuda_allocator_reserved_not_currently_allocated": null
+  }
+}

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Run vLLM with Kitepond's version-pinned compatibility files."""
+"""Run enabled vLLM serve with model-specific compatibility preflight."""
 
 from __future__ import annotations
 
@@ -8,6 +8,7 @@ import importlib.metadata
 import json
 import os
 import platform
+import re
 import shutil
 import signal
 import subprocess
@@ -16,7 +17,53 @@ from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 from zipfile import BadZipFile, ZipFile
 
+from kitepond.checkpoints import CheckpointKind, inspect_checkpoint
+from kitepond.models.qwen38flash.capability import QWEN_VLLM_VERSION
+
 BUNDLE = Path(__file__).with_name("v034-runtime.zip")
+QWEN_BUNDLE = Path(__file__).with_name("qwen-runtime.zip")
+QWEN_NATIVE_MANIFEST = Path(__file__).with_name("qwen-runtime.json")
+QWEN_STOCK_IMAGE = (
+    "vllm/vllm-openai@sha256:"
+    "cf5b2fdd087eb4f6d261736967cc5cde974bd22ff4df50365f8fa419b6b4c484"
+)
+QWEN_STOCK_COMMIT = "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca"
+QWEN_ALLOWED_OVERLAY_COMMITS = frozenset({
+    "66fd9f42c458b66af913c089c5175d906ef2506b",
+})
+QWEN_OVERLAY_PYTHON_FILES = frozenset({
+    "vllm/config/vllm.py",
+    "vllm/distributed/kv_transfer/kv_connector/v1/hisparse/connector.py",
+    "vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py",
+    "vllm/distributed/kv_transfer/kv_connector/v1/offloading/config.py",
+    "vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py",
+    "vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py",
+    "vllm/model_executor/warmup/qwen4_exp_qsa_warmup.py",
+    "vllm/models/qwen4_exp/common/qsa_indexer.py",
+    "vllm/models/qwen4_exp/nvidia/ops/qsa.py",
+    "vllm/models/qwen4_exp/nvidia/ops/qsa_dcp.py",
+    "vllm/models/qwen4_exp/nvidia/qsa.py",
+    "vllm/models/qwen4_exp/nvidia/qsa_indexer.py",
+    "vllm/v1/attention/backend.py",
+    "vllm/v1/core/kv_cache_coordinator.py",
+    "vllm/v1/core/kv_cache_planning.py",
+    "vllm/v1/core/kv_cache_utils.py",
+    "vllm/v1/core/single_type_kv_cache_manager.py",
+    "vllm/v1/hisparse/binding.py",
+    "vllm/v1/hisparse/layout.py",
+    "vllm/v1/hisparse/runtime.py",
+    "vllm/v1/kv_cache_interface.py",
+    "vllm/v1/kv_offload/cpu/shared_offload_region.py",
+    "vllm/v1/worker/gpu/attn_utils.py",
+    "vllm/v1/worker/gpu/model_runner.py",
+    "vllm/v1/worker/gpu/spec_decode/speculator.py",
+    "vllm/v1/worker/utils.py",
+})
+QWEN_STOCK_DISTRIBUTIONS = {
+    "vllm": QWEN_VLLM_VERSION,
+    "torch": "2.14.0",
+    "flashinfer-python": "0.7.3",
+}
 CLI = "from kitepond.vllm_cli import run_enabled_serve; run_enabled_serve()"
 
 
@@ -32,7 +79,49 @@ def _package_path(name: str) -> Path:
     return Path(*parts[1:])
 
 
-def verify_base(manifest: dict) -> Path:
+def require_qwen_overlay_commit(value: str) -> str:
+    if (
+        not isinstance(value, str)
+        or re.fullmatch(r"[0-9a-f]{40}", value) is None
+        or len(set(value)) == 1
+        or value == QWEN_STOCK_COMMIT
+        or value not in QWEN_ALLOWED_OVERLAY_COMMITS
+    ):
+        raise ValueError("Qwen overlay commit is not declared by this Kitepond package")
+    return value
+
+
+def _validate_qwen_manifest(manifest: dict) -> None:
+    if not isinstance(manifest, dict) or manifest.get("schema") != 2:
+        raise ValueError("Qwen runtime manifest must use schema 2")
+    if manifest.get("base_image") != QWEN_STOCK_IMAGE:
+        raise ValueError("Qwen runtime manifest has an unexpected stock image")
+    if manifest.get("stock_commit") != QWEN_STOCK_COMMIT:
+        raise ValueError("Qwen runtime manifest has an unexpected stock commit")
+    require_qwen_overlay_commit(manifest.get("overlay_commit"))
+    if manifest.get("distributions") != QWEN_STOCK_DISTRIBUTIONS:
+        raise ValueError("Qwen runtime manifest does not match the stock image distributions")
+    if any(name not in manifest for name in ("python", "system", "machine")):
+        raise ValueError("Qwen runtime manifest has incomplete platform identity")
+    if "source_commit" in manifest:
+        raise ValueError("Qwen runtime manifest must distinguish stock and overlay commits")
+    for field, suffix in (("python_files", ".py"), ("native", ".so")):
+        inventory = manifest.get(field)
+        if not isinstance(inventory, dict) or not inventory:
+            raise ValueError(f"Qwen runtime manifest has an empty {field} inventory")
+        for name, expected in inventory.items():
+            if not isinstance(name, str):
+                raise ValueError(f"Invalid Qwen {field} inventory path")
+            path = _package_path(name)
+            if (
+                path.suffix != suffix
+                or not isinstance(expected, str)
+                or re.fullmatch(r"[0-9a-f]{64}", expected) is None
+            ):
+                raise ValueError(f"Invalid Qwen {field} inventory entry: {name}")
+
+
+def verify_base(manifest: dict, *, exact_native: bool = False) -> Path:
     if manifest["python"] != list(sys.version_info[:2]):
         raise ValueError(f"Python must match the runtime bundle: {manifest['python']}")
     if manifest["system"] != platform.system() or manifest["machine"] != platform.machine():
@@ -43,11 +132,92 @@ def verify_base(manifest: dict) -> Path:
             raise ValueError(f"Expected {name} {expected}; found {observed}")
     distribution = importlib.metadata.distribution("vllm")
     package = Path(distribution.locate_file("vllm")).resolve(strict=True)
+    if exact_native:
+        observed = {
+            f"vllm/{path.relative_to(package).as_posix()}"
+            for path in package.rglob("*.so")
+        }
+        if observed != set(manifest["native"]):
+            raise ValueError("Qwen native inventory differs from the qualified image")
     for name, expected in manifest["native"].items():
         path = package / _package_path(name)
         if not path.is_file() or file_sha256(path) != expected:
             raise ValueError(f"Native vLLM file differs from the qualified image: {name}")
     return package
+
+
+def _read_qwen_native() -> tuple[Path, dict]:
+    if not QWEN_NATIVE_MANIFEST.is_file():
+        raise ValueError("Qwen native ABI manifest is not packaged")
+    manifest = json.loads(QWEN_NATIVE_MANIFEST.read_text(encoding="utf-8"))
+    _validate_qwen_manifest(manifest)
+    return verify_base(manifest, exact_native=True), manifest
+
+
+def verify_qwen_native() -> Path:
+    return _read_qwen_native()[0]
+
+
+def _validate_qwen_bundle(native: dict, bundle: dict) -> None:
+    if not isinstance(bundle, dict) or bundle.get("schema") != 1:
+        raise ValueError("Qwen runtime bundle must use the sealed overlay schema")
+    if bundle.get("base_image") != QWEN_STOCK_IMAGE:
+        raise ValueError("Qwen runtime bundle has an unexpected stock image")
+    if bundle.get("stock_revision") != native["stock_commit"]:
+        raise ValueError("Qwen runtime bundle has an unexpected stock commit")
+    if bundle.get("target_revision") != native["overlay_commit"]:
+        raise ValueError("Qwen runtime bundle target_revision does not match overlay_commit")
+    for field in ("python", "system", "machine", "distributions", "native"):
+        if bundle.get(field) != native[field]:
+            raise ValueError(f"Qwen runtime bundle has inconsistent stock {field}")
+    records = bundle.get("python_files")
+    final = native["python_files"]
+    if not isinstance(records, dict) or not records or records.keys() != final.keys():
+        raise ValueError("Qwen runtime bundle payload inventory does not match the native manifest")
+    distinct = False
+    for name, expected in final.items():
+        record = records[name]
+        path = _package_path(name)
+        if path.suffix != ".py" or not isinstance(record, dict):
+            raise ValueError(f"Invalid Qwen runtime bundle payload entry: {name}")
+        base, overlay = record.get("base"), record.get("overlay")
+        if (
+            (base is not None and (
+                not isinstance(base, str) or re.fullmatch(r"[0-9a-f]{64}", base) is None
+            ))
+            or overlay != expected
+        ):
+            raise ValueError(f"Qwen runtime bundle payload hash mismatch: {name}")
+        distinct |= base != overlay
+    if not distinct:
+        raise ValueError("Qwen runtime bundle must contain sources distinct from stock")
+
+
+def validate_qwen_bundle_archive(archive: ZipFile, native: dict) -> dict:
+    bundle = json.loads(archive.read("manifest.json"))
+    _validate_qwen_bundle(native, bundle)
+    for name, record in bundle["python_files"].items():
+        payload = archive.read(f"overlay/{name}")
+        if hashlib.sha256(payload).hexdigest() != record["overlay"]:
+            raise ValueError(f"Qwen runtime bundle payload failed verification: {name}")
+    return bundle
+
+
+def _assemble_qwen_runtime(
+    archive: ZipFile, native: dict, source: Path, target: Path
+) -> None:
+    bundle = validate_qwen_bundle_archive(archive, native)
+    assemble_tree(archive, bundle, source, target)
+    metadata = [
+        path for path in source.parent.glob("vllm-*.dist-info") if path.is_dir()
+    ]
+    if len(metadata) != 1:
+        raise ValueError("Qwen stock installation must have exactly one vLLM dist-info")
+    (target.parent / metadata[0].name).symlink_to(metadata[0], target_is_directory=True)
+    for name, expected in native["python_files"].items():
+        path = target / _package_path(name)
+        if not path.is_file() or file_sha256(path) != expected:
+            raise ValueError(f"Assembled Qwen vLLM source failed verification: {name}")
 
 
 def assemble_tree(archive: ZipFile, manifest: dict, source: Path, target: Path) -> None:
@@ -109,8 +279,30 @@ def _run_vllm(args: list[str], overlay: Path) -> int:
     return result if result >= 0 else 128 - result
 
 
+def _uses_native_qwen_runtime(args: list[str]) -> bool:
+    if not args or args[0].startswith("-"):
+        return False
+    model = Path(args[0]).expanduser()
+    if not model.is_dir():
+        return False
+    return inspect_checkpoint(model).kind == CheckpointKind.QWEN38_FLASH_FP8
+
+
 def serve(args: list[str]) -> int:
     try:
+        if _uses_native_qwen_runtime(args):
+            package, native = _read_qwen_native()
+            with ZipFile(QWEN_BUNDLE) as archive, TemporaryDirectory(
+                prefix="kitepond-qwen-vllm-"
+            ) as tmp:
+                overlay = Path(tmp)
+                _assemble_qwen_runtime(archive, native, package, overlay / "vllm")
+                print("KITEPOND_QWEN_RUNTIME " + json.dumps({
+                    "stock_commit": native["stock_commit"],
+                    "overlay_commit": native["overlay_commit"],
+                    "overlay_path": str(overlay),
+                }, sort_keys=True), flush=True)
+                return _run_vllm(args, overlay)
         with ZipFile(BUNDLE) as archive, TemporaryDirectory(prefix="kitepond-vllm-") as tmp:
             manifest = json.loads(archive.read("manifest.json"))
             if manifest.get("schema") != 1:
