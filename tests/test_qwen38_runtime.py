@@ -426,12 +426,13 @@ class QwenSealTests(unittest.TestCase):
         self.paths = sorted(self.module.QWEN_OVERLAY_PYTHON_FILES)
         self.assertEqual(len(self.paths), 26)
         self.new_source = "vllm/models/qwen4_exp/nvidia/ops/qsa_dcp.py"
+        self.component_source = "vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py"
         self.assertIn(self.new_source, self.paths)
         self.git("init", "--quiet")
         self.git("config", "user.name", "Kitepond Test")
         self.git("config", "user.email", "kitepond@example.invalid")
         stock_sources = {}
-        for name in self.paths:
+        for name in [*self.paths, self.component_source]:
             if name == self.new_source:
                 continue
             payload = f"stock {name}\n".encode()
@@ -470,7 +471,7 @@ class QwenSealTests(unittest.TestCase):
             text=True,
         ).stdout.strip()
 
-    def seal(self, commit=None, stock_manifest=None):
+    def seal(self, commit=None, stock_manifest=None, component_patch=None):
         commit = commit or self.overlay
         with (
             patch(
@@ -484,6 +485,7 @@ class QwenSealTests(unittest.TestCase):
                 stock_manifest or self.stock_manifest,
                 commit,
                 self.root / "sealed.zip",
+                component_patches=(component_patch,) if component_patch else (),
             )
 
     def test_seal_reads_exact_committed_26_file_inventory(self):
@@ -504,6 +506,47 @@ class QwenSealTests(unittest.TestCase):
         with ZipFile(self.root / "sealed.zip") as archive:
             self.assertEqual(archive.read(f"overlay/{self.paths[0]}"), committed)
             self.assertEqual(json.loads(archive.read("manifest.json")), result)
+
+    def test_seal_applies_component_patch_without_editing_the_checkout(self):
+        name = "vllm/v1/hisparse/layout.py"
+        component_patch = self.root / "component.patch"
+        component_patch.write_text(
+            f"--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n"
+            f"-overlay {name}\n+packed state pages\n",
+            encoding="utf-8",
+        )
+        result = self.seal(component_patch=component_patch)
+        payload = b"packed state pages\n"
+        self.assertEqual(result["python_files"][name]["overlay"], hashlib.sha256(payload).hexdigest())
+        self.assertEqual((self.repo / name).read_text(), f"overlay {name}\n")
+        with ZipFile(self.root / "sealed.zip") as archive:
+            self.assertEqual(archive.read(f"overlay/{name}"), payload)
+
+    def test_seal_rejects_component_patch_that_adds_undeclared_files(self):
+        component_patch = self.root / "component.patch"
+        component_patch.write_text(
+            "--- /dev/null\n+++ b/vllm/undeclared.py\n@@ -0,0 +1 @@\n+undeclared\n",
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "file inventory"):
+            self.seal(component_patch=component_patch)
+        self.assertFalse((self.root / "sealed.zip").exists())
+
+    def test_seal_reads_stock_source_used_only_by_a_component_patch(self):
+        name = self.component_source
+        component_patch = self.root / "stride.patch"
+        component_patch.write_text(
+            f"--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n"
+            f"-stock {name}\n+physical block stride\n",
+            encoding="utf-8",
+        )
+        result = self.seal(component_patch=component_patch)
+        self.assertEqual(len(result["python_files"]), 27)
+        self.assertEqual(
+            result["python_files"][name]["base"], hashlib.sha256(f"stock {name}\n".encode()).hexdigest()
+        )
+        with ZipFile(self.root / "sealed.zip") as archive:
+            self.assertEqual(archive.read(f"overlay/{name}"), b"physical block stride\n")
 
     def test_seal_rejects_commit_outside_runtime_allowlist(self):
         with (

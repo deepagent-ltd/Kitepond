@@ -1,1 +1,2 @@
 compat/vllm-v034/*.patch -whitespace
+compat/qwen-v034/*.patch -whitespace

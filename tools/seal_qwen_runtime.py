@@ -9,6 +9,7 @@ import json
 import re
 import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from zipfile import ZIP_DEFLATED, ZipFile, ZipInfo
 
 from kitepond.runtime import (
@@ -18,6 +19,12 @@ from kitepond.runtime import (
     QWEN_STOCK_IMAGE,
     require_qwen_overlay_commit,
 )
+
+QWEN_COMPONENT_SOURCE_FILES = {
+    "vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py",
+    "vllm/models/qwen4_exp/nvidia/model.py",
+}
+COMPONENT_PATCH_DIR = Path(__file__).resolve().parents[1] / "compat" / "qwen-v034"
 
 
 def _git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -39,8 +46,29 @@ def _resolve_commit(root: Path, commit: str) -> None:
         raise ValueError(f"Qwen revision is not the exact commit object: {commit}")
 
 
+def _apply_component_patches(contents: dict[str, bytes], patches: tuple[Path, ...]) -> None:
+    """Apply Kitepond's Qwen component patches to an isolated source snapshot."""
+    with TemporaryDirectory(prefix="kitepond-qwen-patch-") as temporary:
+        root = Path(temporary)
+        for name, payload in contents.items():
+            path = root / name
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_bytes(payload)
+        for patch in patches:
+            _git(root, "apply", "--whitespace=error", str(patch))
+        actual = {
+            path.relative_to(root).as_posix() for path in root.rglob("*")
+            if path.is_file() or path.is_symlink()
+        }
+        if actual != set(contents) or any((root / name).is_symlink() for name in actual):
+            raise ValueError("Qwen component patch changed the declared file inventory")
+        for name in contents:
+            contents[name] = (root / name).read_bytes()
+
+
 def seal(
-    vllm_root: Path, stock_manifest: Path, overlay_commit: str, output: Path
+    vllm_root: Path, stock_manifest: Path, overlay_commit: str, output: Path,
+    *, component_patches: tuple[Path, ...] = (),
 ) -> dict:
     require_qwen_overlay_commit(overlay_commit)
     _resolve_commit(vllm_root, overlay_commit)
@@ -74,6 +102,16 @@ def seal(
             f"missing={missing}, unexpected={unexpected}"
         )
 
+    component_patches = tuple(patch.resolve(strict=True) for patch in component_patches)
+    if component_patches:
+        numstat = _git(
+            vllm_root, "apply", "--numstat", *(str(patch) for patch in component_patches)
+        ).stdout.decode().splitlines()
+        patch_targets = {line.split("\t", 2)[2] for line in numstat}
+        if not patch_targets or patch_targets - changed - QWEN_COMPONENT_SOURCE_FILES:
+            raise ValueError("Qwen component patch changed the declared file inventory")
+        changed |= patch_targets
+
     stock = json.loads(stock_manifest.read_text(encoding="utf-8"))
     if not isinstance(stock, dict):
         raise ValueError("Invalid Qwen stock source manifest")
@@ -101,7 +139,7 @@ def seal(
 
     payloads = {}
     contents = {}
-    for name in sorted(QWEN_OVERLAY_PYTHON_FILES):
+    for name in sorted(changed):
         stock_object = _git(
             vllm_root, "ls-tree", "-z", QWEN_STOCK_COMMIT, "--", name
         ).stdout
@@ -116,12 +154,12 @@ def seal(
                 raise ValueError(f"Qwen stock manifest names an absent stock file: {name}")
         elif base is None or hashlib.sha256(stock_payload).hexdigest() != base:
             raise ValueError(f"Qwen stock manifest differs from the stock commit: {name}")
-        payload = _git(vllm_root, "show", f"{overlay_commit}:{name}").stdout
-        contents[name] = payload
-        payloads[name] = {
-            "base": base,
-            "overlay": hashlib.sha256(payload).hexdigest(),
-        }
+        contents[name] = _git(vllm_root, "show", f"{overlay_commit}:{name}").stdout
+        payloads[name] = {"base": base}
+    if component_patches:
+        _apply_component_patches(contents, component_patches)
+    for name, payload in contents.items():
+        payloads[name]["overlay"] = hashlib.sha256(payload).hexdigest()
     if all(record["base"] == record["overlay"] for record in payloads.values()):
         raise ValueError("Qwen overlay must contain sources distinct from stock")
     manifest = {
@@ -150,9 +188,16 @@ def main() -> None:
     parser.add_argument("--vllm-root", type=Path, required=True)
     parser.add_argument("--stock-manifest", type=Path, required=True)
     parser.add_argument("--overlay-commit", required=True)
+    parser.add_argument(
+        "--component-patch", type=Path, action="append",
+        help="Override the ordered Qwen compatibility patches shipped with Kitepond",
+    )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
-    manifest = seal(args.vllm_root, args.stock_manifest, args.overlay_commit, args.output)
+    manifest = seal(
+        args.vllm_root, args.stock_manifest, args.overlay_commit, args.output,
+        component_patches=tuple(args.component_patch or sorted(COMPONENT_PATCH_DIR.glob("*.patch"))),
+    )
     print(json.dumps({
         "status": "QWEN_RUNTIME_SEALED",
         "base_image": manifest["base_image"],
