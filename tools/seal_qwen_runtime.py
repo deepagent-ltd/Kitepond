@@ -23,7 +23,14 @@ from kitepond.runtime import (
 QWEN_COMPONENT_SOURCE_FILES = {
     "vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py",
     "vllm/models/qwen4_exp/nvidia/model.py",
+    "vllm/models/qwen4_exp/nvidia/ops/qsa_prepare.py",
+    "vllm/v1/core/kv_cache_manager.py",
+    "vllm/v1/core/sched/scheduler.py",
+    "vllm/v1/hisparse/coordinator.py",
+    "vllm/v1/worker/gpu/cudagraph_utils.py",
+    "vllm/v1/worker/gpu/input_batch.py",
 }
+QWEN_COMPONENT_NEW_SOURCE_FILES = {"vllm/v1/hisparse/qwen_index_pool.py"}
 COMPONENT_PATCH_DIR = Path(__file__).resolve().parents[1] / "compat" / "qwen-v034"
 
 
@@ -46,7 +53,9 @@ def _resolve_commit(root: Path, commit: str) -> None:
         raise ValueError(f"Qwen revision is not the exact commit object: {commit}")
 
 
-def _apply_component_patches(contents: dict[str, bytes], patches: tuple[Path, ...]) -> None:
+def _apply_component_patches(
+    contents: dict[str, bytes], patches: tuple[Path, ...], added: set[str]
+) -> None:
     """Apply Kitepond's Qwen component patches to an isolated source snapshot."""
     with TemporaryDirectory(prefix="kitepond-qwen-patch-") as temporary:
         root = Path(temporary)
@@ -60,9 +69,10 @@ def _apply_component_patches(contents: dict[str, bytes], patches: tuple[Path, ..
             path.relative_to(root).as_posix() for path in root.rglob("*")
             if path.is_file() or path.is_symlink()
         }
-        if actual != set(contents) or any((root / name).is_symlink() for name in actual):
+        expected = contents.keys() | added
+        if actual != expected or any((root / name).is_symlink() for name in actual):
             raise ValueError("Qwen component patch changed the declared file inventory")
-        for name in contents:
+        for name in sorted(actual):
             contents[name] = (root / name).read_bytes()
 
 
@@ -103,13 +113,16 @@ def seal(
         )
 
     component_patches = tuple(patch.resolve(strict=True) for patch in component_patches)
+    added = set()
     if component_patches:
         numstat = _git(
             vllm_root, "apply", "--numstat", *(str(patch) for patch in component_patches)
         ).stdout.decode().splitlines()
         patch_targets = {line.split("\t", 2)[2] for line in numstat}
-        if not patch_targets or patch_targets - changed - QWEN_COMPONENT_SOURCE_FILES:
+        allowed_components = QWEN_COMPONENT_SOURCE_FILES | QWEN_COMPONENT_NEW_SOURCE_FILES
+        if not patch_targets or patch_targets - changed - allowed_components:
             raise ValueError("Qwen component patch changed the declared file inventory")
+        added = patch_targets & QWEN_COMPONENT_NEW_SOURCE_FILES
         changed |= patch_targets
 
     stock = json.loads(stock_manifest.read_text(encoding="utf-8"))
@@ -154,10 +167,16 @@ def seal(
                 raise ValueError(f"Qwen stock manifest names an absent stock file: {name}")
         elif base is None or hashlib.sha256(stock_payload).hexdigest() != base:
             raise ValueError(f"Qwen stock manifest differs from the stock commit: {name}")
-        contents[name] = _git(vllm_root, "show", f"{overlay_commit}:{name}").stdout
+        if name in added:
+            if stock_payload is not None or _git(
+                vllm_root, "ls-tree", "-z", overlay_commit, "--", name
+            ).stdout:
+                raise ValueError(f"Qwen component source already exists in the base tree: {name}")
+        else:
+            contents[name] = _git(vllm_root, "show", f"{overlay_commit}:{name}").stdout
         payloads[name] = {"base": base}
     if component_patches:
-        _apply_component_patches(contents, component_patches)
+        _apply_component_patches(contents, component_patches, added)
     for name, payload in contents.items():
         payloads[name]["overlay"] = hashlib.sha256(payload).hexdigest()
     if all(record["base"] == record["overlay"] for record in payloads.values()):

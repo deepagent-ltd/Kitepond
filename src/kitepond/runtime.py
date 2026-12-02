@@ -196,6 +196,12 @@ def _validate_qwen_bundle(native: dict, bundle: dict) -> None:
 def validate_qwen_bundle_archive(archive: ZipFile, native: dict) -> dict:
     bundle = json.loads(archive.read("manifest.json"))
     _validate_qwen_bundle(native, bundle)
+    expected_entries = {
+        "manifest.json", *(f"overlay/{name}" for name in bundle["python_files"])
+    }
+    entries = archive.namelist()
+    if len(entries) != len(expected_entries) or set(entries) != expected_entries:
+        raise ValueError("Qwen runtime archive has an unexpected entry inventory")
     for name, record in bundle["python_files"].items():
         payload = archive.read(f"overlay/{name}")
         if hashlib.sha256(payload).hexdigest() != record["overlay"]:

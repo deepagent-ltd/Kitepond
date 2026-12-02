@@ -1,0 +1,490 @@
+--- a/vllm/models/qwen4_exp/common/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/common/qsa_indexer.py
+@@ -36,6 +36,7 @@
+     PAD_SLOT_ID,
+     split_decodes_and_prefills,
+ )
++from vllm.v1.hisparse.qwen_index_pool import enabled_percent
+ from vllm.v1.kv_cache_interface import (
+     AttentionSpec,
+     CircularBufferSpec,
+@@ -655,6 +656,14 @@
+         else:
+             self.compress_ratio = 1
+         self.storage_block_size = kv_cache_spec.num_states
++        self.visibility_compress_ratio = self.compress_ratio
++        if self.is_circular_buffer and enabled_percent(vllm_config) is not None:
++            # Circular addressing does not use the compression ratio. Build
++            # the same logical visibility as the compressed index group here
++            # so a non-owner need not allocate a layer in that physical pool.
++            self.visibility_compress_ratio = int(
++                vllm_config.model_config.hf_text_config.indexer_compress_ratio
++            )
+         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+         self.token_to_req_buffer = torch.empty(
+             max_tokens, dtype=torch.int32, device=device
+@@ -728,7 +737,7 @@
+                 self.visible_blocks_buffer,
+                 self.slot_mapping_buffer,
+                 storage_block_size=self.storage_block_size,
+-                compress_ratio=self.compress_ratio,
++                compress_ratio=self.visibility_compress_ratio,
+                 circular_buffer_size=(
+                     self.kv_cache_spec.block_size if self.is_circular_buffer else 0
+                 ),
+@@ -913,7 +922,13 @@
+ class QSACompressedKeyCache(_QSAIndexerCache):
+     """Normed, group-first-RoPE key at one row per complete group."""
+ 
+-    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec:
++    def __init__(self, *, store_on_rank: bool = True, **kwargs) -> None:
++        super().__init__(**kwargs)
++        self.store_on_rank = store_on_rank
++
++    def get_kv_cache_spec(self, vllm_config: VllmConfig) -> KVCacheSpec | None:
++        if not self.store_on_rank:
++            return None
+         dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
+         block_size = self.cache_config.block_size * dcp_world_size
+         return _QSACompressedKeySpec(
+--- a/vllm/models/qwen4_exp/nvidia/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa_indexer.py
+@@ -14,6 +14,7 @@
+ from vllm.model_executor.layers.linear import ReplicatedLinear
+ from vllm.model_executor.layers.quantization import QuantizationConfig
+ from vllm.model_executor.layers.rotary_embedding.mrope import triton_mrope
++from vllm.v1.hisparse.qwen_index_pool import OWNER_LAYERS, enabled_percent
+ 
+ from ..common.qsa_indexer import (
+     QSACompressedKeyCache,
+@@ -132,6 +133,9 @@
+             vllm_config, layer_id, self.token_topk, self.compress_ratio
+         )
+ 
++        self._store_local_index = _stores_local_index(
++            vllm_config, self._qsa_index_owner_ordinal
++        )
+         self.index_qk_proj = ReplicatedLinear(
+             int(config.hidden_size),
+             (self.index_n_heads + self.index_kv_heads) * self.index_head_dim,
+@@ -175,6 +179,7 @@
+             vllm_config=vllm_config,
+         )
+         self.compressed_key_cache = QSACompressedKeyCache(
++            store_on_rank=self._store_local_index,
+             head_size=self.index_head_dim,
+             dtype=indexer_dtype,
+             compress_ratio=self.compress_ratio,
+@@ -207,6 +212,8 @@
+         if not isinstance(metadata, dict):
+             return None
+         raw = cast(QSAIndexerMetadata, metadata[self.raw_key_cache.prefix])
++        if not self._store_local_index:
++            return raw, raw
+         compressed = cast(
+             QSAIndexerMetadata, metadata[self.compressed_key_cache.prefix]
+         )
+@@ -275,7 +282,10 @@
+             dim=-1,
+         )
+         raw_key_state_cache = self.raw_key_cache
+-        compressed_key_cache = self.compressed_key_cache.kv_cache
++        compressed_key_cache = (
++            self.compressed_key_cache.kv_cache if self._store_local_index else None
++        )
++        q: torch.Tensor | None = None
+ 
+         main_outputs: tuple[torch.Tensor, torch.Tensor] | None = None
+         if attn.use_fused_qsa_prepare:
+@@ -283,12 +293,13 @@
+                 raise ValueError(
+                     "fused QSA prepare requires qkv, slot_mapping and main_kv_cache"
+                 )
+-            q = projected_q.new_empty(
+-                num_tokens,
+-                self.index_n_heads,
+-                self.index_head_dim,
+-                dtype=self.indexer_dtype,
+-            )
++            if self._store_local_index:
++                q = projected_q.new_empty(
++                    num_tokens,
++                    self.index_n_heads,
++                    self.index_head_dim,
++                    dtype=self.indexer_dtype,
++                )
+             main_kv_cache = main_kv_cache.transpose(1, 2)
+             if attn.kv_cache_dtype in ("fp8", "fp8_e4m3"):
+                 main_kv_cache = main_kv_cache.view(torch.float8_e4m3fn)
+@@ -307,8 +318,8 @@
+                 raw_metadata.query_start_loc,
+                 raw_metadata.logical_positions,
+                 compressed_key_cache,
+-                compressed_metadata.slot_mapping,
+-                compressed_metadata.k_work_metadata,
++                compressed_metadata.slot_mapping if self._store_local_index else None,
++                compressed_metadata.k_work_metadata if self._store_local_index else None,
+                 compress_ratio=self.compress_ratio,
+                 mrope_section=getattr(self.rotary_emb, "mrope_section", None),
+                 rope_pos_offset=(
+@@ -329,14 +340,15 @@
+             # Unfused reference path
+             from flashinfer.norm import gemma_rmsnorm
+ 
+-            q = projected_q.reshape(-1, self.index_n_heads, self.index_head_dim)
+-            q = gemma_rmsnorm(
+-                q.reshape(-1, self.index_head_dim),
+-                self.q_layernorm.weight,
+-                self.q_layernorm.variance_epsilon,
+-            ).reshape_as(q)
+-            q = apply_qsa_rope(self.rotary_emb, positions, q)
+-            q = q.to(self.indexer_dtype)
++            if self._store_local_index:
++                q = projected_q.reshape(-1, self.index_n_heads, self.index_head_dim)
++                q = gemma_rmsnorm(
++                    q.reshape(-1, self.index_head_dim),
++                    self.q_layernorm.weight,
++                    self.q_layernorm.variance_epsilon,
++                ).reshape_as(q)
++                q = apply_qsa_rope(self.rotary_emb, positions, q)
++                q = q.to(self.indexer_dtype)
+ 
+             raw_key_cache = raw_key_state_cache.key_cache
+             rope_position_cache = raw_key_state_cache.rope_position_cache
+@@ -348,37 +360,38 @@
+                 position_rows = canonical_qsa_rope_positions(positions).to(
+                     device=raw_key_cache.device
+                 )
+-            pooled, first_positions = qsa_compress_groups_with_ratio(
+-                raw_keys.reshape(-1, 1, self.index_head_dim),
+-                position_rows,
+-                raw_key_cache,
+-                raw_metadata.block_table,
+-                raw_metadata.token_to_req,
+-                raw_metadata.query_start_loc,
+-                raw_metadata.logical_positions,
+-                compressed_metadata.slot_mapping,
+-                self.compress_ratio,
+-                rope_position_cache,
+-            )
+-            compressed_keys = gemma_rmsnorm(
+-                pooled.reshape(-1, self.index_head_dim),
+-                self.k_layernorm.weight,
+-                self.k_layernorm.variance_epsilon,
+-            ).reshape(-1, 1, self.index_head_dim)
+-            if getattr(self.rotary_emb, "mrope_section", None):
+-                first_positions = first_positions.transpose(0, 1)
+-            else:
+-                first_positions = first_positions[:, 0]
+-            compressed_keys = apply_qsa_rope(
+-                self.rotary_emb,
+-                first_positions,
+-                compressed_keys,
+-            )
+-            qsa_store_cache_rows(
+-                compressed_key_cache,
+-                compressed_metadata.slot_mapping,
+-                compressed_keys,
+-            )
++            if compressed_key_cache is not None:
++                pooled, first_positions = qsa_compress_groups_with_ratio(
++                    raw_keys.reshape(-1, 1, self.index_head_dim),
++                    position_rows,
++                    raw_key_cache,
++                    raw_metadata.block_table,
++                    raw_metadata.token_to_req,
++                    raw_metadata.query_start_loc,
++                    raw_metadata.logical_positions,
++                    compressed_metadata.slot_mapping,
++                    self.compress_ratio,
++                    rope_position_cache,
++                )
++                compressed_keys = gemma_rmsnorm(
++                    pooled.reshape(-1, self.index_head_dim),
++                    self.k_layernorm.weight,
++                    self.k_layernorm.variance_epsilon,
++                ).reshape(-1, 1, self.index_head_dim)
++                if getattr(self.rotary_emb, "mrope_section", None):
++                    first_positions = first_positions.transpose(0, 1)
++                else:
++                    first_positions = first_positions[:, 0]
++                compressed_keys = apply_qsa_rope(
++                    self.rotary_emb,
++                    first_positions,
++                    compressed_keys,
++                )
++                qsa_store_cache_rows(
++                    compressed_key_cache,
++                    compressed_metadata.slot_mapping,
++                    compressed_keys,
++                )
+             qsa_store_cache_rows(
+                 raw_key_cache,
+                 raw_metadata.slot_mapping,
+@@ -401,7 +414,7 @@
+                 num_tokens,
+                 self.packed_output_width,
+                 dtype=torch.int32,
+-                device=q.device,
++                device=projected_q.device,
+             )
+         elif out.shape != (num_tokens, self.packed_output_width):
+             raise ValueError("QSA selection output has an invalid shape")
+@@ -415,12 +428,15 @@
+                 num_tokens,
+                 self.token_topk // self.compress_ratio,
+                 dtype=torch.int32,
+-                device=q.device,
++                device=projected_q.device,
+             )
+             run_selection = True
+         else:
+             block_indices = _qsa_index_owner.buffer(owner_ordinal, num_tokens)
+             run_selection = _qsa_index_owner.owns(owner_ordinal)
++
++        if run_selection and (q is None or compressed_key_cache is None):
++            raise RuntimeError("QSA index owner has no local index storage")
+ 
+         # Decode requests occupy the leading rows and share one query length.
+         num_decodes = compressed_metadata.num_decodes
+@@ -478,7 +494,6 @@
+ from vllm.distributed.parallel_state import get_dcp_group as _owner_get_dcp_group
+ 
+ 
+-_OWNER_LAYERS = (*range(3, 48, 4), 48)
+ _OWNER_TOPK_WIDTH = 512
+ _qsa_index_owner = None
+ 
+@@ -513,13 +528,13 @@
+             self.ranks,
+             self.group.rank_in_group,
+             self.group.device,
+-            _OWNER_LAYERS,
++            OWNER_LAYERS,
+         )
+ 
+     def buffer(self, ordinal, rows):
+         if not 0 <= rows <= self.buffers.shape[1]:
+             raise ValueError("QSA index owner received an invalid fixed batch shape")
+-        lane = int(ordinal == len(_OWNER_LAYERS) - 1)
++        lane = int(ordinal == len(OWNER_LAYERS) - 1)
+         return self.buffers[lane, :rows]
+ 
+     def owns(self, ordinal):
+@@ -537,9 +552,17 @@
+     if token_topk != 2048 or compress_ratio != 4:
+         raise ValueError("QSA index owner requires the sealed 2048-topk/4:1 index geometry")
+     try:
+-        ordinal = _OWNER_LAYERS.index(layer_id)
++        ordinal = OWNER_LAYERS.index(layer_id)
+     except ValueError as error:
+         raise ValueError(f"Unexpected index-owner diagnostic layer {layer_id}") from error
+     if _qsa_index_owner is None:
+         _qsa_index_owner = _QSAIndexOwner(config)
+     return ordinal
++
++
++def _stores_local_index(config, ordinal):
++    if enabled_percent(config) is None:
++        return True
++    if ordinal is None or _qsa_index_owner is None:
++        raise ValueError("A packed QSA index pool requires an active index owner")
++    return _qsa_index_owner.owns(ordinal)
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa_prepare.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_prepare.py
+@@ -171,9 +171,12 @@
+     MAIN_HK: tl.constexpr,
+     MAIN_D: tl.constexpr,
+     MAIN_PAGE_SIZE: tl.constexpr,
++    WRITE_INDEX: tl.constexpr,
+ ):
+     pid = tl.program_id(0)
+-    num_index_work = num_k_work + tl.cdiv(num_tokens, TILE_T_Q) * tl.cdiv(HQ, TILE_H_Q)
++    num_index_work = num_k_work
++    if WRITE_INDEX:
++        num_index_work += tl.cdiv(num_tokens, TILE_T_Q) * tl.cdiv(HQ, TILE_H_Q)
+     if pid >= num_index_work:
+         # Main attention: one program per (token, Q or KV head) after the
+         # indexer work. RoPE covers the first D // 2 dims, the width of the
+@@ -237,7 +240,7 @@
+     # K work occupies the first programs; the remaining programs tile Q. This
+     # keeps both paths in one launch while leaving their register shapes
+     # independent.
+-    if pid >= num_k_work:
++    if WRITE_INDEX and pid >= num_k_work:
+         q_pid = pid - num_k_work
+         num_head_tiles: tl.constexpr = tl.cdiv(HQ, TILE_H_Q)
+         token_tile = q_pid // num_head_tiles
+@@ -296,20 +299,28 @@
+     if pid < num_k_work:
+         # One work item owns one completed compression group. Work item zero
+         # additionally commits the request's current raw-K suffix below.
+-        work_metadata = tl.load(k_work_metadata_ptr + pid * 2 + tl.arange(0, 2))
+-        request, work_in_request = tl.split(work_metadata)
+-        if request < 0:
+-            return
++        if WRITE_INDEX:
++            work_metadata = tl.load(k_work_metadata_ptr + pid * 2 + tl.arange(0, 2))
++            request, work_in_request = tl.split(work_metadata)
++            if request < 0:
++                return
++        else:
++            # Non-owner ranks only need task zero for each request's raw suffix.
++            request = pid
++            work_in_request = 0
+ 
+         query_start = tl.load(query_start_loc_ptr + request)
+         query_end = tl.load(query_start_loc_ptr + request + 1)
+         query_len = query_end - query_start
+-        chunk_end = tl.load(logical_positions_ptr + query_end - 1)
+-        chunk_start = chunk_end - query_len + 1
+-        num_groups = (chunk_end + 1) // COMPRESS_RATIO - chunk_start // COMPRESS_RATIO
+         dims = tl.arange(0, D)
+-
+-        if work_in_request < num_groups:
++        if WRITE_INDEX:
++            chunk_end = tl.load(logical_positions_ptr + query_end - 1)
++            chunk_start = chunk_end - query_len + 1
++            num_groups = (chunk_end + 1) // COMPRESS_RATIO - chunk_start // COMPRESS_RATIO
++        else:
++            num_groups = 0
++
++        if WRITE_INDEX and work_in_request < num_groups:
+             first_boundary = (
+                 (chunk_start + COMPRESS_RATIO) // COMPRESS_RATIO
+             ) * COMPRESS_RATIO - 1
+@@ -509,15 +520,15 @@
+     q_norm_weight: torch.Tensor,
+     k_norm_weight: torch.Tensor,
+     eps: float,
+-    q_out: torch.Tensor,
++    q_out: torch.Tensor | None,
+     state_cache: torch.Tensor,
+     state_slots: torch.Tensor,
+     state_block_table: torch.Tensor,
+     query_start_loc: torch.Tensor,
+     logical_positions: torch.Tensor,
+-    compressed_cache: torch.Tensor,
+-    compressed_slots: torch.Tensor,
+-    k_work_metadata: torch.Tensor,
++    compressed_cache: torch.Tensor | None,
++    compressed_slots: torch.Tensor | None,
++    k_work_metadata: torch.Tensor | None,
+     *,
+     compress_ratio: int,
+     mrope_section: tuple[int, int, int] | None,
+@@ -534,7 +545,8 @@
+     """Normalize Q, compress K, then update the circular raw state.
+ 
+     Also prepares the main attention (QK-norm/RoPE, gate copy, K/V cache write)
+-    and returns its Q and gate.
++    and returns its Q and gate. A non-owner passes no index output or
++    compressed history and still writes the same raw suffix and main KV.
+     """
+     num_tokens = q.shape[0]
+     main_head_dim = main_kv_cache.shape[-1] // 2
+@@ -544,17 +556,25 @@
+     main_gate_out = torch.empty_like(main_q_out)
+     if num_tokens == 0:
+         return main_q_out, main_gate_out
+-    num_q_heads, head_dim = q_out.shape[1:]
++    write_index = compressed_cache is not None
++    head_dim = k.shape[1]
++    num_q_heads = q.shape[1] // head_dim
+     assert cos_sin_cache.shape[-1] * 2 == head_dim
+     assert q.shape == (num_tokens, num_q_heads * head_dim)
+     assert k.shape == (num_tokens, head_dim)
+     assert q.stride(-1) == 1
+     assert k.stride(-1) == 1
+-    assert q_out.stride(-1) == 1
+     assert cos_sin_cache.is_contiguous()
+     assert state_cache.stride(-1) == 1
+-    assert compressed_cache.stride(-1) == 1
+-    assert k_work_metadata.ndim == 2 and k_work_metadata.shape[1] == 2
++    if write_index:
++        assert q_out is not None and q_out.shape == (num_tokens, num_q_heads, head_dim)
++        assert q_out.stride(-1) == 1
++        assert compressed_cache.stride(-1) == 1
++        assert compressed_slots is not None
++        assert k_work_metadata is not None
++        assert k_work_metadata.ndim == 2 and k_work_metadata.shape[1] == 2
++    else:
++        assert q_out is None and compressed_slots is None and k_work_metadata is None
+     is_2d_positions = positions.ndim == 2
+     is_k_mrope = bool(mrope_section)
+     cache_has_rope_pos = rope_pos_offset is not None
+@@ -577,8 +597,14 @@
+         TILE_T_Q, TILE_H_Q = 2, 2
+     else:
+         TILE_T_Q, TILE_H_Q = 2, 4
+-    num_k_work = k_work_metadata.shape[0]
+-    num_q_work = triton.cdiv(num_tokens, TILE_T_Q) * triton.cdiv(num_q_heads, TILE_H_Q)
++    if write_index:
++        num_k_work = k_work_metadata.shape[0]
++        num_q_work = (
++            triton.cdiv(num_tokens, TILE_T_Q) * triton.cdiv(num_q_heads, TILE_H_Q)
++        )
++    else:
++        num_k_work = query_start_loc.shape[0] - 1
++        num_q_work = 0
+     num_main_work = num_tokens * (num_main_q_heads + num_main_kv_heads)
+     _qsa_prepare_kernel[(num_k_work + num_q_work + num_main_work,)](
+         q,
+@@ -593,8 +619,8 @@
+         k_norm_weight,
+         eps,
+         q_out,
+-        q_out.stride(0),
+-        q_out.stride(1),
++        q_out.stride(0) if q_out is not None else 0,
++        q_out.stride(1) if q_out is not None else 0,
+         state_cache,
+         state_cache.stride(0),
+         state_cache.stride(1),
+@@ -606,11 +632,11 @@
+         compressed_slots,
+         k_work_metadata,
+         compressed_cache,
+-        compressed_cache.stride(0),
+-        compressed_cache.stride(1),
++        compressed_cache.stride(0) if write_index else 0,
++        compressed_cache.stride(1) if write_index else 0,
+         num_tokens,
+         state_cache.shape[0],
+-        compressed_cache.shape[0],
++        compressed_cache.shape[0] if write_index else 0,
+         num_k_work,
+         HQ=num_q_heads,
+         D=head_dim,
+@@ -618,7 +644,7 @@
+         TILE_H_Q=TILE_H_Q,
+         COMPRESS_RATIO=compress_ratio,
+         STATE_SIZE=state_cache.shape[1],
+-        COMP_PAGE_SIZE=compressed_cache.shape[1],
++        COMP_PAGE_SIZE=compressed_cache.shape[1] if write_index else 1,
+         IS_2D_POSITIONS=is_2d_positions,
+         IS_K_MROPE=is_k_mrope,
+         CACHE_HAS_ROPE_POS=cache_has_rope_pos,
+@@ -642,6 +668,7 @@
+         MAIN_HK=num_main_kv_heads,
+         MAIN_D=main_head_dim,
+         MAIN_PAGE_SIZE=main_kv_cache.shape[1],
++        WRITE_INDEX=write_index,
+         num_warps=1,
+     )
+     return main_q_out, main_gate_out
+--- a/vllm/model_executor/warmup/qwen4_exp_qsa_warmup.py
++++ b/vllm/model_executor/warmup/qwen4_exp_qsa_warmup.py
+@@ -26,7 +26,11 @@
+     indexer = None
+     owner = None
+     for layer in worker.get_model().modules():
+-        if indexer is None and isinstance(layer, qsa_module.QSAIndexer):
++        if (
++            indexer is None
++            and isinstance(layer, qsa_module.QSAIndexer)
++            and layer.compressed_key_cache.kv_cache.numel()
++        ):
+             indexer = layer
+         elif owner is None and isinstance(layer, attn_module.Qwen4ExpQSAAttention):
+             owner = layer

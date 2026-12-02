@@ -11,6 +11,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+import warnings
 from contextlib import redirect_stderr, redirect_stdout
 from io import StringIO
 from pathlib import Path
@@ -26,6 +27,7 @@ from kitepond.runtime import (
     _run_vllm,
     file_sha256,
     serve,
+    validate_qwen_bundle_archive,
     verify_qwen_native,
 )
 
@@ -98,6 +100,21 @@ def load_tool(name):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+class QwenArchiveInventoryTests(unittest.TestCase):
+    def test_rejects_unmanifested_and_duplicate_entries(self):
+        for entry in ("overlay/vllm/extra.py", f"overlay/{SOURCE_NAME}"):
+            with self.subTest(entry=entry), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                native = valid_manifest(root)
+                archive_path = write_bundle(root, native)
+                with warnings.catch_warnings(), ZipFile(archive_path, "a") as archive:
+                    warnings.simplefilter("ignore", UserWarning)
+                    archive.writestr(entry, OVERLAY_SOURCE)
+                with ZipFile(archive_path) as archive:
+                    with self.assertRaisesRegex(ValueError, "archive.*inventory"):
+                        validate_qwen_bundle_archive(archive, native)
 
 
 class QwenRuntimeDispatchTests(unittest.TestCase):
@@ -531,6 +548,22 @@ class QwenSealTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "file inventory"):
             self.seal(component_patch=component_patch)
         self.assertFalse((self.root / "sealed.zip").exists())
+
+    def test_seal_accepts_only_declared_component_added_source(self):
+        name = "vllm/v1/hisparse/qwen_index_pool.py"
+        payload = b"INDEX_PAGE_BYTES = 425984\n"
+        component_patch = self.root / "index.patch"
+        component_patch.write_bytes(
+            f"--- /dev/null\n+++ b/{name}\n@@ -0,0 +1 @@\n+".encode() + payload
+        )
+        result = self.seal(component_patch=component_patch)
+        self.assertIsNone(result["python_files"][name]["base"])
+        self.assertEqual(
+            result["python_files"][name]["overlay"], hashlib.sha256(payload).hexdigest()
+        )
+        self.assertFalse((self.repo / name).exists())
+        with ZipFile(self.root / "sealed.zip") as archive:
+            self.assertEqual(archive.read(f"overlay/{name}"), payload)
 
     def test_seal_reads_stock_source_used_only_by_a_component_patch(self):
         name = self.component_source
