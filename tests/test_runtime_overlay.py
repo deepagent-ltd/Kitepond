@@ -1,11 +1,14 @@
 import hashlib
+import platform
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from kitepond.runtime import assemble_tree
+from kitepond.runtime import assemble_tree, file_sha256, verify_base
 from kitepond.ops.cli import main
 
 
@@ -56,3 +59,27 @@ class RuntimeOverlayTests(TestCase):
                     original.write_bytes(b"different")
                     assemble_tree(archive, manifest, stock, root / "rejected")
                 self.assertFalse((root / "rejected").exists())
+
+    def test_glm_base_verification_keeps_overlay_records_out_of_qwen_hash_checks(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = root / "vllm"
+            package.mkdir()
+            native = package / "_C.abi3.so"
+            native.write_bytes(b"native")
+            (package / "glm-extra.abi3.so").write_bytes(b"unchanged GLM policy")
+            manifest = {
+                "python": list(sys.version_info[:2]),
+                "system": platform.system(),
+                "machine": platform.machine(),
+                "distributions": {"vllm": "0.34.0"},
+                "native": {"vllm/_C.abi3.so": file_sha256(native)},
+                "python_files": {"vllm/config/vllm.py": {
+                    "base": "a" * 64, "overlay": "b" * 64,
+                }},
+            }
+            distribution = SimpleNamespace(locate_file=lambda name: package)
+            with patch("kitepond.runtime.importlib.metadata") as metadata:
+                metadata.version.return_value = "0.34.0"
+                metadata.distribution.return_value = distribution
+                self.assertEqual(verify_base(manifest), package.resolve())

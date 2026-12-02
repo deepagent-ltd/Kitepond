@@ -1,0 +1,59 @@
+{
+  "base_image": "vllm/vllm-openai@sha256:cf5b2fdd087eb4f6d261736967cc5cde974bd22ff4df50365f8fa419b6b4c484",
+  "distributions": {
+    "flashinfer-python": "0.7.3",
+    "torch": "2.14.0",
+    "vllm": "0.34.0"
+  },
+  "machine": "x86_64",
+  "native": {
+    "vllm/_C_stable_libtorch.abi3.so": "8d7cc7c9878ef4ec34969e64cab50f34e34bd18ee4633ff8b228127581f84612",
+    "vllm/_deepselect_C.abi3.so": "333f9b255d9d4f29c6d8bc46a67ba2068a9fde0735dfbfbd1aec64a38c19d695",
+    "vllm/_flashkda_C.abi3.so": "aaffc331313ead4c8a47d8fb4703f8e92364ec33d908fc4eaff362dbcd550b27",
+    "vllm/_flashmla_C.abi3.so": "7e6954a9d691eadcee7fd8e64bd458380ddf70f53d0c7fa1189de99243fe2a94",
+    "vllm/_flashmla_extension_C.abi3.so": "178e6b3d2d698d20f30c68bcb38d9569513e4334e6be24ca52cc462cfa24eb1f",
+    "vllm/_moe_C_stable_libtorch.abi3.so": "7fd13f505ffae06035bbdc17f79f7b82582c4e712eff87f274ff262540696d4e",
+    "vllm/cumem_allocator.abi3.so": "92ad21a86537952bd9229c2ecd88ac66a5787f37ec60ddf8b26be3ff04205c32",
+    "vllm/fs_io_C.abi3.so": "1214f5bbe44bf7f5efc714c05a4af4a608478ebb1aa2701db4c20bf544580be2",
+    "vllm/spinloop.abi3.so": "d9611e3b08ab8ed4ec80c28d483371aad10b212ab597603e60452ab0e8549b7f",
+    "vllm/third_party/deep_gemm/_C_extension.abi3.so": "6604a57eeee5ca815e8bd493429df8494d8589160aa68de2cf707a36852bd263",
+    "vllm/vllm_flash_attn/_vllm_fa2_C.abi3.so": "c040f23bf91c79aeeb3c858221aa049c798767a5ed688efb4f8fd7a4c0e64568",
+    "vllm/vllm_flash_attn/_vllm_fa3_C.abi3.so": "1f20688e77768621c3b8dd50127afac43e7550570a066a14c11101b8676cbc16"
+  },
+  "overlay_commit": "66fd9f42c458b66af913c089c5175d906ef2506b",
+  "python": [
+    3,
+    12
+  ],
+  "python_files": {
+    "vllm/config/vllm.py": "459aabe4d8c01bb173648327bd3b588c67e08d231f4ba2de5665cbfee1c9ae8e",
+    "vllm/distributed/kv_transfer/kv_connector/v1/hisparse/connector.py": "b3e3744d9dc02656fee15964aec496b5a58a70fd5e329d285a82fb91afcb29ec",
+    "vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py": "8ca48d9608272a1603e679266d596ba196eeb1e37d406079eca3d6f47a44f0bf",
+    "vllm/distributed/kv_transfer/kv_connector/v1/offloading/config.py": "77c78208e4bdeb1c09b4d909c077bb9b8c2a808168c2a3c58ba67c1dec0b5901",
+    "vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py": "b0d3f7b5d145bf267635247fe06a1f0c0acdd708c8ffffeef9d13dcb92e26ee9",
+    "vllm/distributed/kv_transfer/kv_connector/v1/offloading_connector.py": "1ca16caba9507d78cd8bf534f0de9a7bb7775dd0af55e5e44ab3c746181d716c",
+    "vllm/model_executor/warmup/qwen4_exp_qsa_warmup.py": "54276893fa49ee3359762c2aa9cc23095bee7817ba436db6c8ff62930ea773d5",
+    "vllm/models/qwen4_exp/common/qsa_indexer.py": "d5c226f29c3c31a030a62099aec384749120b3ef55c006fa042d86f6783ba112",
+    "vllm/models/qwen4_exp/nvidia/ops/qsa.py": "ccd362c110da642a0746538ac69105e1dbf28ea71c8904ea1b59bb2db6afd352",
+    "vllm/models/qwen4_exp/nvidia/ops/qsa_dcp.py": "c106724cafcd4c430ce4848f65bedfa8230960ae83e43f2aa2f55be507339e64",
+    "vllm/models/qwen4_exp/nvidia/qsa.py": "131c1c1fb2d07d837170485404244f5e337981c107bf3e8587c43570afea2c8a",
+    "vllm/models/qwen4_exp/nvidia/qsa_indexer.py": "035265285c92b9c43cb1ca919d33ecc49cb73c3836e3764e3805e816d796c735",
+    "vllm/v1/attention/backend.py": "b54f8bf6549aa5757f63843384eefc666693452c1db092889a0d864d88f845c2",
+    "vllm/v1/core/kv_cache_coordinator.py": "aa9076e3e061a26156ad0353d1f77682a3223c560797f19543b0516b87ab0be9",
+    "vllm/v1/core/kv_cache_planning.py": "c8feb384c43a8cae1a07b2285f74c0cc34712e8d60a9f780e6a3199ba3622206",
+    "vllm/v1/core/kv_cache_utils.py": "5b2dad6bbd932ce7947682c68ddce42df3bb9ff6474e73e9de145baaf6ef42d6",
+    "vllm/v1/core/single_type_kv_cache_manager.py": "58445d6c41a6ae0a800dc7cfd595909e229505160d2cd9fdb82b66f3a1d32178",
+    "vllm/v1/hisparse/binding.py": "dd31fbcd97b82ca830f849831c3b3f1d9fe078df6c612d9e3b0a68eb17c308d5",
+    "vllm/v1/hisparse/layout.py": "4e18882190e3bc19fbe34e33f93838a05088c1dab5a2c7d893c1c14e76896e87",
+    "vllm/v1/hisparse/runtime.py": "6055c537f7bbcf9a7e8d2b81a07d40c804e23e9600ac1eb6289df9d9430f87d8",
+    "vllm/v1/kv_cache_interface.py": "5a6c5b012bbd607912f61d0fdf979721da03cd423385c7284fc81045f2d7c191",
+    "vllm/v1/kv_offload/cpu/shared_offload_region.py": "037e0c09eabab9cb6d0d58dc150c8d977c2c9417d30d612d9f80b66faad5307a",
+    "vllm/v1/worker/gpu/attn_utils.py": "426b13159f2ed4640ea0abd297b941951e6033f0e0a60c0ff9108507d88acf16",
+    "vllm/v1/worker/gpu/model_runner.py": "3884f3cc348a5829067c123d6104f8e3ab5a676e3e522124c19ce675928d2a8d",
+    "vllm/v1/worker/gpu/spec_decode/speculator.py": "b3c73f890a4567073030ac558e0fe68d1b6e74d270bed64edf596c029eedddf3",
+    "vllm/v1/worker/utils.py": "73b4192b16fed7c276598f9f33f1de15b3dededed16ba512b2ac910565f3bf38"
+  },
+  "schema": 2,
+  "stock_commit": "62d4bc3c7e33b1b6c906e233e6af2d3506c482ca",
+  "system": "Linux"
+}

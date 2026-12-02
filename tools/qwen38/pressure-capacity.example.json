@@ -1,0 +1,17 @@
+{
+  "schema": "kitepond.qwen38-pressure-capacity.v1",
+  "status": "UNATTESTED",
+  "observed_at": null,
+  "source": "Replace with the exact startup planner/native receipt identity; UNATTESTED and ESTIMATED are rejected by pressure-run.",
+  "measured_inputs": {
+    "gpu_hot_blocks_per_rank": null,
+    "host_logical_blocks": null,
+    "block_tokens": null,
+    "dcp": null,
+    "gdn_state_slots": null,
+    "max_num_seqs": null
+  },
+  "startup_log_sha256": null,
+  "per_rank_hot_blocks": null,
+  "notes": "Only after replacing every null with same-process measured values may status become OBSERVED. Keep the original startup evidence beside this receipt and hash it into the run directory."
+}

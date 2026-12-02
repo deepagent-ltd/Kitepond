@@ -63,10 +63,49 @@ jobs:
           git clone --depth 1 --branch v0.34.0 https://github.com/vllm-project/vllm.git "$RUNNER_TEMP/vllm-v034"
           test "$(git -C "$RUNNER_TEMP/vllm-v034" rev-parse HEAD)" = 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
       - name: Build and verify release artifacts
+        shell: bash
         run: |
           python -m pip install setuptools==80.9.0
-          bash tools/build_release.sh "$RUNNER_TEMP/vllm-v034" dist
-          (cd dist && sha256sum --check SHA256SUMS)
+          vllm_repo="$RUNNER_TEMP/vllm-v034"
+          native_manifest="$GITHUB_WORKSPACE/compat/vllm-v034/qwen-native-runtime.json"
+          overlay_commit=$(PYTHONPATH="$GITHUB_WORKSPACE/src" python - "$native_manifest" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+          import tomllib
+
+          manifest = Path(sys.argv[1])
+          with Path("pyproject.toml").open("rb") as stream:
+              project = tomllib.load(stream)
+          package_data = project.get("tool", {}).get("setuptools", {}).get("package-data", {})
+          runtime_files = set(package_data.get("kitepond", ()))
+          qwen_files = {"qwen-runtime.zip", "qwen-runtime.json"}
+          version = project["project"]["version"]
+          if version == "0.2.1" or runtime_files & qwen_files or manifest.exists():
+              if not qwen_files <= runtime_files or not manifest.is_file():
+                  raise SystemExit("Qwen releases require both runtime resources and the qualified native manifest.")
+              from kitepond.runtime import _validate_qwen_manifest
+
+              native = json.loads(manifest.read_bytes())
+              _validate_qwen_manifest(native)
+              print(native["overlay_commit"])
+          PY
+          )
+          unset QWEN_BUNDLE QWEN_NATIVE_MANIFEST
+          export KITEPOND_INCLUDE_WIP=0
+          if [[ -n "$overlay_commit" ]]; then
+            git -C "$vllm_repo" fetch --depth=1 --no-tags https://github.com/deepagent-ltd/vllm.git "$overlay_commit"
+            test "$(git -C "$vllm_repo" rev-parse 'FETCH_HEAD^{commit}')" = "$overlay_commit"
+            git -C "$vllm_repo" checkout --detach "$overlay_commit"
+            export QWEN_BUNDLE="$RUNNER_TEMP/qwen-runtime.zip"
+            export QWEN_NATIVE_MANIFEST="$native_manifest"
+            PYTHONPATH="$GITHUB_WORKSPACE/src" python -B tools/seal_qwen_runtime.py \
+              --vllm-root "$vllm_repo" \
+              --stock-manifest compat/vllm-v034/stock-runtime.json \
+              --overlay-commit "$overlay_commit" --output "$QWEN_BUNDLE"
+          fi
+          bash tools/build_release.sh "$vllm_repo" dist
+          (cd dist && sha256sum --check --strict SHA256SUMS)
       - name: Check the built manifest against the verified digest
         if: inputs.stage_draft == true
         env:

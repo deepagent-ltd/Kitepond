@@ -1,4 +1,4 @@
-"""Inspect local GLM checkpoint metadata without loading weights or an engine."""
+"""Inspect local checkpoint metadata without loading weights or an engine."""
 
 from __future__ import annotations
 
@@ -10,13 +10,29 @@ from pathlib import Path
 
 FLASH_ARCHITECTURE = "Glm5NextForConditionalGeneration"
 FULL_ARCHITECTURE = "GlmMoeDsaForCausalLM"
+QWEN38_FLASH_ARCHITECTURE = "Qwen4ExpForConditionalGeneration"
 INDEX_TOPK = 2048
+QWEN38_CONTEXT_LIMIT = 262144
 
 
 class CheckpointKind(StrEnum):
     FLASH_NVFP4 = "glm53-flash-nvfp4"
     FLASH_FP8 = "glm53-flash-fp8"
     MODEL_OPT_MIXED = "glm53-modelopt-mixed"
+    QWEN38_FLASH_FP8 = "qwen38-flash-next-fp8"
+
+
+@dataclass(frozen=True)
+class QwenCheckpointGeometry:
+    num_attention_heads: int
+    num_key_value_heads: int
+    head_dim: int
+    num_qsa_layers: int
+    num_gdn_layers: int
+    num_draft_qsa_layers: int
+    indexer_budget: int
+    indexer_head_dim: int
+    indexer_compress_ratio: int
 
 
 @dataclass(frozen=True)
@@ -31,6 +47,7 @@ class CheckpointMetadata:
     shard_count: int
     shard_file_bytes: int
     declared_tensor_bytes: int | None
+    qwen: QwenCheckpointGeometry | None = None
 
 
 def model_json(model_dir: Path, filename: str) -> dict:
@@ -90,6 +107,24 @@ def _full_kind(path: Path, quantization: dict) -> CheckpointKind:
     return CheckpointKind.MODEL_OPT_MIXED
 
 
+def _qwen38_kind(path: Path, quantization: dict) -> CheckpointKind:
+    if (
+        quantization.get("quant_method") != "fp8"
+        or quantization.get("fmt", "e4m3") != "e4m3"
+        or quantization.get("activation_scheme") != "dynamic"
+        or quantization.get("weight_block_size") != [128, 128]
+        or quantization.get("weight_per_tensor") is not False
+        or quantization.get("act_per_tensor") is not False
+        or quantization.get("kv_cache_scheme") is not None
+    ):
+        raise ValueError(
+            "Expected Qwen3.8-Flash-Next dynamic block-quantized E4M3 FP8 weights"
+        )
+    if (path / "hf_quant_config.json").exists():
+        raise ValueError("Native Qwen FP8 metadata conflicts with a quantization sidecar")
+    return CheckpointKind.QWEN38_FLASH_FP8
+
+
 def _inspect_shards(path: Path) -> tuple[int, int, int | None]:
     index = model_json(path, "model.safetensors.index.json")
     weight_map = index.get("weight_map")
@@ -126,6 +161,75 @@ def _inspect_shards(path: Path) -> tuple[int, int, int | None]:
     return len(filenames), total_bytes, tensor_bytes
 
 
+def _inspect_qwen38(
+    path: Path, config: dict, quantization: dict
+) -> CheckpointMetadata:
+    text = config.get("text_config")
+    if not isinstance(text, dict) or text.get("model_type") != "qwen4_exp_text":
+        raise ValueError("Expected Qwen3.8-Flash-Next qwen4_exp_text metadata")
+
+    expected = {
+        "dtype": "bfloat16",
+        "num_hidden_layers": 48,
+        "num_attention_heads": 24,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "max_position_embeddings": QWEN38_CONTEXT_LIMIT,
+        "full_attention_interval": 4,
+        "indexer_budget": INDEX_TOPK,
+        "indexer_head_dim": 128,
+        "indexer_compress_ratio": 4,
+        "indexer_n_heads": 4,
+        "indexer_kv_heads": 1,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 48,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "mtp_num_hidden_layers": 1,
+    }
+    if any(text.get(name) != value for name, value in expected.items()):
+        raise ValueError("Unsupported Qwen3.8-Flash-Next layer, head or context geometry")
+    layer_types = text.get("layer_types")
+    expected_layers = tuple(["linear_attention"] * 3 + ["full_attention"]) * 12
+    if not isinstance(layer_types, list) or tuple(layer_types) != expected_layers:
+        raise ValueError("Qwen3.8-Flash-Next requires 36 GDN and 12 target QSA layers")
+    mtp = text.get("mtp")
+    if (
+        not isinstance(mtp, dict)
+        or mtp.get("num_hidden_layers") != 1
+        or mtp.get("layer_types") != ["full_attention"]
+    ):
+        raise ValueError("Qwen3.8-Flash-Next requires one native draft QSA layer")
+
+    kind = _qwen38_kind(path, quantization)
+    shard_count, shard_bytes, tensor_bytes = _inspect_shards(path)
+    geometry = QwenCheckpointGeometry(
+        num_attention_heads=24,
+        num_key_value_heads=2,
+        head_dim=256,
+        num_qsa_layers=12,
+        num_gdn_layers=36,
+        num_draft_qsa_layers=1,
+        indexer_budget=INDEX_TOPK,
+        indexer_head_dim=128,
+        indexer_compress_ratio=4,
+    )
+    return CheckpointMetadata(
+        path=path,
+        kind=kind,
+        architecture=QWEN38_FLASH_ARCHITECTURE,
+        context_limit=QWEN38_CONTEXT_LIMIT,
+        index_topk=INDEX_TOPK,
+        num_hidden_layers=48,
+        layer_types=expected_layers,
+        shard_count=shard_count,
+        shard_file_bytes=shard_bytes,
+        declared_tensor_bytes=tensor_bytes,
+        qwen=geometry,
+    )
+
+
 def inspect_checkpoint(model_dir: Path) -> CheckpointMetadata:
     """Describe a recognized checkpoint without asserting any launch support."""
     path = model_dir.expanduser().resolve()
@@ -135,6 +239,12 @@ def inspect_checkpoint(model_dir: Path) -> CheckpointMetadata:
     quantization = config.get("quantization_config", {})
     if not isinstance(quantization, dict):
         raise ValueError("quantization_config must be a JSON object")
+
+    if (
+        architectures == [QWEN38_FLASH_ARCHITECTURE]
+        and model_type == "qwen4_exp"
+    ):
+        return _inspect_qwen38(path, config, quantization)
 
     if architectures == [FLASH_ARCHITECTURE] and model_type == "glm5_next":
         architecture = FLASH_ARCHITECTURE
@@ -149,7 +259,9 @@ def inspect_checkpoint(model_dir: Path) -> CheckpointMetadata:
         expected_layers = 78
         read_kind = _full_kind
     else:
-        raise ValueError("Expected a GLM-5.3-Flash or full GLM-5.3 sparse MLA checkpoint")
+        raise ValueError(
+            "Expected a supported GLM-5.3 or Qwen3.8-Flash-Next-FP8 checkpoint"
+        )
 
     if text.get("num_hidden_layers") != expected_layers or text.get("index_topk") != INDEX_TOPK:
         raise ValueError("Unsupported GLM layer count or sparse MLA index_topk")
