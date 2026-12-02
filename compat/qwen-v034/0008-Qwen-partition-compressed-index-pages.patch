@@ -1,27 +1,27 @@
-From ff387a63465cfde48a03cca2f5ae5ed5ca6a2c0d Mon Sep 17 00:00:00 2001
+From 84f0827f90bb69af0c68d182b1fe3b0f5273d7e4 Mon Sep 17 00:00:00 2001
 From: deepagent-ai <deepagent-ai@deepagent.ltd>
 Date: Thu, 3 Dec 2026 00:23:37 +0800
 Subject: [PATCH] Pack owner-sharded Qwen HiSparse index pages in a typed pool
 
 ---
- .../kv_connector/v1/offloading/config.py      |  17 ++-
+ .../kv_connector/v1/offloading/config.py      |  17 +-
  .../kv_connector/v1/offloading/scheduler.py   |  48 ++++--
  .../kv_connector/v1/offloading/worker.py      |  31 +++-
- vllm/v1/core/kv_cache_coordinator.py          |  67 ++++++++-
+ vllm/v1/core/kv_cache_coordinator.py          |  67 +++++++-
  vllm/v1/core/kv_cache_manager.py              |  41 +++--
  vllm/v1/core/kv_cache_planning.py             |  44 ++++--
  vllm/v1/core/kv_cache_utils.py                |  19 ++-
  vllm/v1/core/sched/scheduler.py               |  21 ++-
  vllm/v1/hisparse/binding.py                   |   8 +-
  vllm/v1/hisparse/coordinator.py               |   4 +-
- vllm/v1/hisparse/layout.py                    | 118 +++++++++++++--
- vllm/v1/hisparse/qwen_index_pool.py           | 142 ++++++++++++++++++
+ vllm/v1/hisparse/layout.py                    | 118 ++++++++++++--
+ vllm/v1/hisparse/qwen_index_pool.py           | 148 ++++++++++++++++++
  vllm/v1/kv_cache_interface.py                 |  32 +++-
  vllm/v1/worker/gpu/cudagraph_utils.py         |   3 +
  vllm/v1/worker/gpu/input_batch.py             |  10 +-
  vllm/v1/worker/gpu/model_runner.py            |  53 ++++++-
  vllm/v1/worker/utils.py                       |  35 +++++
- 17 files changed, 618 insertions(+), 75 deletions(-)
+ 17 files changed, 624 insertions(+), 75 deletions(-)
  create mode 100644 vllm/v1/hisparse/qwen_index_pool.py
 
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/config.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/config.py
@@ -991,10 +991,10 @@ index 54f2aa4347..132f408969 100644
      return min(gpu_concurrency, kv_cache_config.hisparse_host_num_blocks / host_blocks)
 diff --git a/vllm/v1/hisparse/qwen_index_pool.py b/vllm/v1/hisparse/qwen_index_pool.py
 new file mode 100644
-index 0000000000..4f9fdf4b9e
+index 0000000000..bd8da01ea9
 --- /dev/null
 +++ b/vllm/v1/hisparse/qwen_index_pool.py
-@@ -0,0 +1,142 @@
+@@ -0,0 +1,148 @@
 +# SPDX-License-Identifier: Apache-2.0
 +# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 +
@@ -1055,10 +1055,15 @@ index 0000000000..4f9fdf4b9e
 +        )
 +    parallel = config.parallel_config
 +    cache = config.cache_config
-+    model = config.model_config
 +    spec = config.speculative_config
++    architectures = tuple(config.model_config.architectures)
++    if architectures == ("Qwen4ExpMTP",) and spec is not None:
++        # The native MTP model is built with its own model_config. The engine
++        # retains the original target in this internally resolved spec config.
++        target_model = spec.target_model_config
++        architectures = tuple(target_model.architectures) if target_model else ()
 +    if (
-+        list(model.architectures) != ["Qwen4ExpForConditionalGeneration"]
++        architectures != ("Qwen4ExpForConditionalGeneration",)
 +        or config.device_config.device_type != "cuda"
 +        or parallel.distributed_executor_backend != "mp"
 +        or parallel.tensor_parallel_size != 8
@@ -1074,6 +1079,7 @@ index 0000000000..4f9fdf4b9e
 +        or config.attention_config.indexer_kv_dtype != "fp8"
 +        or config.attention_config.hisparse_config is None
 +        or spec is None
++        or spec.method != "mtp"
 +        or spec.num_speculative_tokens != 3
 +    ):
 +        raise ValueError(
