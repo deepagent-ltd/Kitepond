@@ -11,6 +11,12 @@ from dataclasses import replace
 from pathlib import Path
 
 from kitepond.checkpoints import CheckpointKind, inspect_checkpoint
+from kitepond.integrations.vllm.compat import inspect_engine
+from kitepond.models.qwen38flash.capability import (
+    QwenParallelLayout,
+    require_qwen_engine,
+)
+from kitepond.runtime import _without_enable, verify_qwen_native
 
 
 def _require(args: argparse.Namespace, **settings) -> None:
@@ -58,15 +64,68 @@ def _check_gpus(args: argparse.Namespace) -> None:
         raise ValueError("Kitepond needs eight SM120 GPUs for this topology")
 
 
-def _configure_host_pool(args: argparse.Namespace, dp: bool, dcp: int, runtime: Path) -> None:
+def _validate_qwen_native_offload(args: argparse.Namespace, transfer) -> None:
+    options = transfer.kv_connector_extra_config
+    children = options.get("connectors") if isinstance(options, dict) else None
+    expected = ("HiSparseConnector", "OffloadingConnector")
+    if (
+        transfer.kv_role != "kv_both"
+        or transfer.kv_connector_module_path is not None
+        or not isinstance(children, list)
+        or len(children) != 2
+        or not all(isinstance(child, dict) for child in children)
+        or tuple(child.get("kv_connector") for child in children) != expected
+        or any(
+            child.get("kv_role") != "kv_both"
+            or child.get("kv_connector_module_path") is not None
+            for child in children
+        )
+    ):
+        raise ValueError(
+            "Qwen DCP4 MultiConnector requires exactly ordered built-in "
+            "HiSparseConnector and OffloadingConnector children with kv_both"
+        )
+
+    host_options = children[0].get("kv_connector_extra_config")
+    pool = host_options.get("host_pool_gib") if isinstance(host_options, dict) else None
+    if type(pool) not in (int, float) or not math.isfinite(pool) or pool <= 0:
+        raise ValueError("Qwen native HiSparse host_pool_gib must be a positive finite number")
+    cpu_options = children[1].get("kv_connector_extra_config")
+    cpu_bytes = (
+        cpu_options.get("cpu_bytes_to_use") if isinstance(cpu_options, dict) else None
+    )
+    if type(cpu_bytes) is not int or cpu_bytes <= 0:
+        raise ValueError("OffloadingConnector cpu_bytes_to_use must be a positive integer")
+    if type(cpu_options.get("blocks_per_chunk")) is not int or cpu_options[
+        "blocks_per_chunk"
+    ] != 1:
+        raise ValueError("OffloadingConnector blocks_per_chunk must be 1")
+    if cpu_options.get("offload_prompt_only") is not True:
+        raise ValueError("OffloadingConnector offload_prompt_only must be true")
+    if (
+        host_options.get("host_pool_allocator") is not None
+        or (args.additional_config or {}).get("hisparse_host_buffer_provider") is not None
+    ):
+        raise ValueError("Qwen native MultiConnector requires stock rank-local host backing")
+
+
+def _configure_host_pool(
+    args: argparse.Namespace, dp: bool, dcp: int, runtime: Path, *, qwen: bool = False
+) -> None:
     from vllm.config.kv_transfer import KVTransferConfig
 
     from kitepond.hisparse_host import POLICY_ENV, read_policy
     from kitepond.hisparse_host_dcp8 import POLICY_ENV as DCP_POLICY_ENV
+    from kitepond.hisparse_host_qwen import POLICY_ENV as QWEN_POLICY_ENV
 
     transfer = args.kv_transfer_config
     if transfer is None:
         transfer = KVTransferConfig(kv_connector="HiSparseConnector", kv_role="kv_both")
+    if qwen and transfer.kv_connector == "MultiConnector":
+        if dcp != 4:
+            raise ValueError("Qwen native MultiConnector offload requires DCP4")
+        _validate_qwen_native_offload(args, transfer)
+        return
     if (
         transfer.kv_connector != "HiSparseConnector"
         or transfer.kv_role != "kv_both"
@@ -75,27 +134,38 @@ def _configure_host_pool(args: argparse.Namespace, dp: bool, dcp: int, runtime: 
         raise ValueError("--kv-transfer-config must use the built-in HiSparseConnector with kv_both")
 
     options = dict(transfer.kv_connector_extra_config)
+    if qwen and "host_pool_gib" not in options:
+        raise ValueError("Qwen HiSparse requires an explicit per-rank host_pool_gib")
     pool = options.setdefault("host_pool_gib", 48 if dp else 384)
     if type(pool) not in (int, float) or not math.isfinite(pool) or pool <= 0:
         raise ValueError("HiSparse host_pool_gib must be a positive finite number")
 
-    if dp:
-        allocator = "kitepond.hisparse_host.acquire"
-        if options.setdefault("host_pool_allocator", allocator) != allocator:
-            raise ValueError("DP8 requires the Kitepond HiSparse host allocator")
-    elif options.get("host_pool_allocator") is not None:
-        raise ValueError("host_pool_allocator is supported only for DP8")
-
-    if dcp == 8:
-        provider = "kitepond.hisparse_host_dcp8.acquire"
+    if qwen:
+        if options.get("host_pool_allocator") is not None:
+            raise ValueError("Qwen HiSparse does not support the DP8 host_pool_allocator")
+        provider = "kitepond.hisparse_host_qwen.acquire"
         extra = dict(args.additional_config)
         if extra.setdefault("hisparse_host_buffer_provider", provider) != provider:
-            raise ValueError("DCP8 requires the Kitepond HiSparse host buffer provider")
+            raise ValueError("Qwen HiSparse requires its validated host buffer provider")
         args.additional_config = extra
+    else:
+        if dp:
+            allocator = "kitepond.hisparse_host.acquire"
+            if options.setdefault("host_pool_allocator", allocator) != allocator:
+                raise ValueError("DP8 requires the Kitepond HiSparse host allocator")
+        elif options.get("host_pool_allocator") is not None:
+            raise ValueError("host_pool_allocator is supported only for DP8")
 
-    if dp or dcp == 8:
-        env = POLICY_ENV if dp else DCP_POLICY_ENV
-        per_rank = pool if dp else pool / 8
+        if dcp == 8:
+            provider = "kitepond.hisparse_host_dcp8.acquire"
+            extra = dict(args.additional_config)
+            if extra.setdefault("hisparse_host_buffer_provider", provider) != provider:
+                raise ValueError("DCP8 requires the Kitepond HiSparse host buffer provider")
+            args.additional_config = extra
+
+    if qwen or dp or dcp == 8:
+        env = QWEN_POLICY_ENV if qwen else POLICY_ENV if dp else DCP_POLICY_ENV
+        per_rank = pool if qwen or dp else pool / 8
         rank_bytes = math.ceil(per_rank * (1 << 30) / mmap.PAGESIZE) * mmap.PAGESIZE
         if os.environ.get(env):
             policy = Path(os.environ[env])
@@ -105,7 +175,8 @@ def _configure_host_pool(args: argparse.Namespace, dp: bool, dcp: int, runtime: 
             if budget < rank_bytes:
                 raise ValueError(f"HiSparse host_pool_gib exceeds {env}'s per-rank budget")
         else:
-            policy = runtime / "host-pool-policy.json"
+            filename = "qwen-host-pool-policy.json" if qwen else "host-pool-policy.json"
+            policy = runtime / filename
             policy.write_text(
                 json.dumps({"rank_bytes": rank_bytes, "total_bytes": 8 * rank_bytes}),
                 encoding="utf-8",
@@ -169,12 +240,16 @@ def _configure_dcp8_cache(args: argparse.Namespace, kind: CheckpointKind) -> Non
     full_glm = kind == CheckpointKind.MODEL_OPT_MIXED
     enable_apc = args.enable_prefix_caching is True
     if enable_apc and (
-        kind not in (CheckpointKind.FLASH_NVFP4, CheckpointKind.MODEL_OPT_MIXED)
+        kind not in (
+            CheckpointKind.FLASH_FP8,
+            CheckpointKind.FLASH_NVFP4,
+            CheckpointKind.MODEL_OPT_MIXED,
+        )
         or args.speculative_config is None
         or (args.max_num_seqs or 0) > (32 if full_glm else 16)
     ):
         raise ValueError(
-            "DCP8 APC requires native MTP3 and either GLM-5.3-Flash-NVFP4 "
+            "DCP8 APC requires native MTP3 and either GLM-5.3-Flash (FP8 or NVFP4) "
             "with up to 16 sequences or GLM-5.3-NVFP4 with up to 32 sequences."
         )
     _configure_dcp8_speculation(args, full_glm=full_glm)
@@ -201,9 +276,179 @@ def _configure_full_dcp1_cache(args: argparse.Namespace) -> None:
         args,
         block_size=64,
         distributed_executor_backend="mp",
-        enable_prefix_caching=False,
+        enable_prefix_caching=args.enable_prefix_caching is True,
         enable_extensible_kv_cache=False,
     )
+
+
+def _configure_qwen_mtp3(args: argparse.Namespace, layout: QwenParallelLayout) -> None:
+    if any(
+        option is not None
+        for option in (args.spec_method, args.spec_model, args.spec_tokens)
+    ):
+        raise ValueError("Qwen MTP3 requires --speculative-config, not split spec flags")
+    requested = args.speculative_config
+    expected = {
+        "method": "mtp",
+        "num_speculative_tokens": 3,
+        "draft_tensor_parallel_size": layout.tp_size,
+        "draft_decode_context_parallel_size": layout.dcp_size,
+    }
+    if (
+        not isinstance(requested, dict)
+        or requested.get("method") != "mtp"
+        or type(requested.get("num_speculative_tokens")) is not int
+        or requested["num_speculative_tokens"] != 3
+        or any(
+            name not in expected
+            or type(value) is not type(expected[name])
+            or value != expected[name]
+            for name, value in requested.items()
+        )
+    ):
+        raise ValueError(
+            "Qwen supports only native MTP3 with draft "
+            f"TP{layout.tp_size}/DCP{layout.dcp_size}"
+        )
+    args.speculative_config = expected
+
+
+def _prepare_qwen_serve(args: argparse.Namespace, model) -> None:
+    from vllm.config.attention import HiSparseConfig
+    from vllm.config.kv_transfer import KVTransferConfig
+
+    from kitepond.models.qwen38flash.cache import QSA_RING_ROWS_MTP3
+
+    layout = QwenParallelLayout(
+        args.tensor_parallel_size,
+        args.data_parallel_size,
+        args.decode_context_parallel_size,
+    )
+    _configure_qwen_mtp3(args, layout)
+    if args.dtype in (None, "auto"):
+        args.dtype = "bfloat16"
+    if args.quantization in (None, "auto"):
+        args.quantization = "fp8"
+    _require(
+        args,
+        dtype="bfloat16",
+        quantization="fp8",
+        language_model_only=True,
+        enable_expert_parallel=True,
+        data_parallel_size_local=layout.dp_size,
+        kv_cache_dtype="fp8",
+        cp_kv_cache_interleave_size=1,
+        dcp_comm_backend="ag_rs",
+        distributed_executor_backend="mp",
+        enable_prefix_caching=True,
+        enable_extensible_kv_cache=False,
+        gpu_memory_utilization=0.90,
+    )
+    if args.hf_overrides or args.kv_cache_dtype_skip_layers:
+        raise ValueError("Qwen HiSparse does not support HF or per-layer KV dtype overrides")
+    if args.max_model_len is None:
+        args.max_model_len = model.context_limit
+    if (
+        type(args.max_model_len) is not int
+        or not 1 <= args.max_model_len <= model.context_limit
+    ):
+        raise ValueError(f"Qwen max_model_len must be in 1..{model.context_limit}")
+    if args.block_size is not None and (
+        type(args.block_size) is not int
+        or args.block_size <= 0
+        or args.block_size % QSA_RING_ROWS_MTP3
+        or args.block_size % layout.dcp_size
+    ):
+        raise ValueError("Qwen block_size must be divisible by the MTP3 ring and DCP size")
+    if args.max_num_seqs is None:
+        args.max_num_seqs = 32
+    if type(args.max_num_seqs) is not int or not 1 <= args.max_num_seqs <= 32:
+        raise ValueError("Qwen HiSparse supports 1..32 sequences in the declared launch")
+    if args.max_num_batched_tokens is None:
+        args.max_num_batched_tokens = 8192
+    if type(args.max_num_batched_tokens) is not int or args.max_num_batched_tokens < 8192:
+        raise ValueError("Qwen HiSparse requires at least 8192 batched tokens")
+    if args.mamba_block_size is not None and (
+        type(args.mamba_block_size) is not int or args.mamba_block_size <= 0
+    ):
+        raise ValueError("Qwen mamba_block_size must be positive")
+
+    graph = args.compilation_config
+    if graph is not None:
+        if not isinstance(graph, dict):
+            graph = vars(graph)
+        graph_mode = graph.get("cudagraph_mode")
+        graph_mode = getattr(graph_mode, "name", graph_mode)
+        if graph_mode is not None and str(graph_mode).lower() != "full_and_piecewise":
+            raise ValueError("Qwen HiSparse requires FULL_AND_PIECEWISE CUDA graphs")
+    engram = args.engram_config
+    if engram is None:
+        args.engram_config = {"cpu_offload": True}
+    elif (
+        engram.get("cpu_offload") if isinstance(engram, dict)
+        else getattr(engram, "cpu_offload", None)
+    ) is not True:
+        raise ValueError("Qwen HiSparse requires native PLE CPU offload")
+
+    attention = args.attention_config
+    if (
+        args.attention_backend not in (None, "auto")
+        or attention.backend is not None
+        or attention.backend_per_kind
+    ):
+        raise ValueError("Qwen requires native QSA/indexer backend selection without overrides")
+    if attention.indexer_kv_dtype not in (None, "auto", "fp8"):
+        raise ValueError("Qwen HiSparse requires FP8 indexer KV")
+    transfer = args.kv_transfer_config
+    if transfer is None and layout.dcp_size == 4:
+        transfer = KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "connectors": [
+                    {
+                        "kv_connector": "HiSparseConnector",
+                        "kv_role": "kv_both",
+                        "kv_connector_extra_config": {"host_pool_gib": 8},
+                    },
+                    {
+                        "kv_connector": "OffloadingConnector",
+                        "kv_role": "kv_both",
+                        "kv_connector_extra_config": {
+                            "cpu_bytes_to_use": 32 << 30,
+                            "blocks_per_chunk": 1,
+                            "offload_prompt_only": True,
+                        },
+                    },
+                ],
+            },
+        )
+        args.kv_transfer_config = transfer
+    native_host = transfer is not None and transfer.kv_connector == "MultiConnector"
+    engine = inspect_engine()
+    if (
+        layout.dcp_size == 4
+        and not native_host
+        and engine.get("hisparse_dcp_provider_gate") is not True
+    ):
+        raise ValueError(
+            "This Qwen DCP4 runtime requires MultiConnector. Omit --kv-transfer-config "
+            "to use the default HiSparse and CPU offload connectors."
+        )
+    require_qwen_engine(engine, dcp_size=layout.dcp_size, native_host=native_host)
+    verify_qwen_native()
+    sparse = attention.hisparse_config or HiSparseConfig()
+    args.attention_config = replace(
+        attention, indexer_kv_dtype="fp8", hisparse_config=sparse
+    )
+    _configure_host_pool(
+        args,
+        False,
+        layout.dcp_size,
+        Path(os.environ["KITEPOND_RUNTIME_DIR"]),
+        qwen=True,
+    )
+    _check_gpus(args)
 
 
 def _prepare_serve(args: argparse.Namespace) -> None:
@@ -211,8 +456,13 @@ def _prepare_serve(args: argparse.Namespace) -> None:
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
 
     mode = (args.tensor_parallel_size, args.data_parallel_size, args.decode_context_parallel_size)
-    if mode not in ((1, 8, 1), (8, 1, 1), (8, 1, 8)):
-        raise ValueError("supported topologies are DP8/DCP1, TP8/DCP1 and TP8/DCP8")
+    glm_modes = ((1, 8, 1), (8, 1, 1), (8, 1, 8))
+    qwen_modes = ((8, 1, 1), (8, 1, 4), (4, 2, 1), (4, 2, 2))
+    if mode not in glm_modes + qwen_modes:
+        raise ValueError(
+            "supported GLM topologies are DP8/DCP1, TP8/DCP1 and TP8/DCP8; "
+            "Qwen also declares TP8/DCP4 and TP4/DP2/DCP1 or DCP2"
+        )
     if (
         args.pipeline_parallel_size != 1
         or args.prefill_context_parallel_size != 1
@@ -230,6 +480,11 @@ def _prepare_serve(args: argparse.Namespace) -> None:
     # Match ServeSubcommand.cmd before EngineArgs is built for device selection.
     args.model = args.model_tag or args.model
     model = inspect_checkpoint(Path(args.model))
+    if model.kind == CheckpointKind.QWEN38_FLASH_FP8:
+        _prepare_qwen_serve(args, model)
+        return
+    if mode not in glm_modes:
+        raise ValueError("supported GLM topologies are DP8/DCP1, TP8/DCP1 and TP8/DCP8")
     full_glm = model.kind == CheckpointKind.MODEL_OPT_MIXED
     if full_glm and mode not in ((8, 1, 1), (8, 1, 8)):
         raise ValueError("GLM-5.3-NVFP4 requires TP8 with DP1 and DCP1 or DCP8")
@@ -240,7 +495,7 @@ def _prepare_serve(args: argparse.Namespace) -> None:
                     'GLM-5.3-Flash DP8 requires --speculative-config '
                     '{"method":"mtp","num_speculative_tokens":3}'
                 )
-            _require(args, enable_prefix_caching=False)
+            _require(args, enable_prefix_caching=args.enable_prefix_caching is True)
         elif mode == (8, 1, 8) and args.speculative_config is None:
             raise ValueError(
                 'GLM-5.3-Flash FP8 DCP8 requires --speculative-config '
@@ -325,7 +580,7 @@ def run_enabled_serve() -> None:
     if "--omni" in native:
         raise SystemExit("Kitepond preflight: --enable cannot be combined with --omni")
     # Keep the model and options in their original order for vLLM's parser.
-    sys.argv[:] = [arg for arg in native if arg != "--enable"] + sys.argv[option_end:]
+    sys.argv[:] = _without_enable(sys.argv)
 
     class KitepondServe(serve.ServeSubcommand):
         def subparser_init(self, subparsers):
@@ -345,6 +600,29 @@ def run_enabled_serve() -> None:
     # Only the isolated, opt-in vLLM subprocess uses this serve registration.
     serve.cmd_init = lambda: [KitepondServe()]
     main()
+
+
+def parse_serve_model(argv: list[str]) -> str | None:
+    """Resolve the vLLM model selector before loading its compatibility sources."""
+    from vllm.entrypoints.common.cli_args import make_arg_parser
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    class ModelRoutingParser(FlexibleArgumentParser):
+        def _get_value(self, action, arg_string):
+            if action.dest == "attention_config":
+                # The GLM bundle adds fields that the stock attention schema rejects.
+                return arg_string
+            return super()._get_value(action, arg_string)
+
+        def error(self, message):
+            raise ValueError(message)
+
+    parser = ModelRoutingParser(prog="vllm")
+    subparsers = parser.add_subparsers(required=True)
+    serve_parser = make_arg_parser(subparsers.add_parser("serve"))
+    serve_parser.add_argument("--enable", action="store_true")
+    args = parser.parse_args(["serve", *argv])
+    return args.model_tag or args.model
 
 
 def validate_serve_argv(argv: Sequence[str]) -> argparse.Namespace:

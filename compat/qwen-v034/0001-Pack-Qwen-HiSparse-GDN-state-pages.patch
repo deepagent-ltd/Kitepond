@@ -1,0 +1,117 @@
+diff --git a/vllm/v1/hisparse/layout.py b/vllm/v1/hisparse/layout.py
+index 70d1d0e54c..68188f8fb5 100644
+--- a/vllm/v1/hisparse/layout.py
++++ b/vllm/v1/hisparse/layout.py
+@@ -2,13 +2,14 @@
+ # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
+ 
+ from collections import defaultdict
+-from dataclasses import dataclass
++from dataclasses import dataclass, replace
+ from typing import cast
+ 
+ from vllm.config import VllmConfig
+ from vllm.config.kv_transfer import hisparse_host_pool_gib
+ from vllm.logger import init_logger
+ from vllm.utils.math_utils import cdiv
++from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+ from vllm.v1.hisparse.runtime import (
+     ResolvedHiSparseConfig,
+     get_hisparse_host_block_stride,
+@@ -25,6 +26,7 @@ from vllm.v1.kv_cache_interface import (
+     KVCacheSpec,
+     KVCacheTensor,
+     MLAAttentionSpec,
++    MambaSpec,
+     SparseCacheRole,
+     UniformTypeKVCacheSpecs,
+     compute_layout_strides,
+@@ -84,6 +86,66 @@ def get_hisparse_kv_cache_groups(
+     return _lay_out_hisparse_groups(vllm_config, [sparse_group, *regular_groups])
+ 
+ 
++def _pack_qsa_gdn_groups(
++    vllm_config: VllmConfig,
++    sparse_device_groups: list[KVCacheGroupSpec],
++    regular_groups: list[KVCacheGroupSpec],
++) -> list[KVCacheGroupSpec]:
++    from vllm.v1.core.kv_cache_planning import (
++        _get_kv_cache_bytes_per_block,
++        _get_per_layer_spec,
++    )
++
++    layout = vllm_config.cache_config.get_resolved_kv_cache_layout()
++    if not layout.is_block_outermost:
++        return regular_groups
++
++    # Planning the regular groups alone cannot see HiSparse's final stride.
++    stride = _get_kv_cache_bytes_per_block(
++        [*sparse_device_groups, *regular_groups], layout
++    )
++    packed: list[KVCacheGroupSpec] = []
++    last_group_by_spec: dict[tuple[MambaSpec, bool], int] = {}
++    for group in regular_groups:
++        if (
++            len(group.layer_names) != 1
++            or group.role != KVCacheGroupRole.DEFAULT
++            or group.host_resident
++            or group.is_eagle_group
++        ):
++            packed.append(group)
++            continue
++        name = group.layer_names[0]
++        spec = _get_per_layer_spec(group, name)
++        if (
++            not isinstance(spec, MambaSpec)
++            or spec.mamba_type != MambaAttentionBackendEnum.GDN_ATTN
++            or spec.is_draft
++        ):
++            packed.append(group)
++            continue
++
++        key = (spec, group.enable_kv_transfer)
++        index = last_group_by_spec.get(key)
++        if index is not None and len(packed[index].layer_names) < (
++            stride // spec.page_size_bytes
++        ):
++            target = packed[index]
++            layers = [*target.layer_names, name]
++            packed[index] = replace(
++                target,
++                layer_names=layers,
++                kv_cache_spec=UniformTypeKVCacheSpecs(
++                    block_size=spec.block_size, kv_cache_specs=dict.fromkeys(layers, spec)
++                ),
++            )
++            continue
++
++        last_group_by_spec[key] = len(packed)
++        packed.append(group)
++    return packed
++
++
+ def get_hisparse_host_pool_bytes(vllm_config: VllmConfig) -> int:
+     host_pool_gib = hisparse_host_pool_gib(vllm_config.kv_transfer_config)
+     if host_pool_gib is None:
+@@ -223,14 +285,14 @@ def _lay_out_hisparse_groups(
+         host_resident=True,
+         enable_kv_transfer=True,
+     )
++    device_groups = [indexer_group, *resident_groups, *hot_groups]
+     regular_groups = groups[1:]
+-    return [
+-        source_group,
+-        indexer_group,
+-        *resident_groups,
+-        *hot_groups,
+-        *regular_groups,
+-    ]
++    if (
++        vllm_config.parallel_config.decode_context_parallel_size == 4
++        and any(not isinstance(spec, MLAAttentionSpec) for spec in source_specs.values())
++    ):
++        regular_groups = _pack_qsa_gdn_groups(vllm_config, device_groups, regular_groups)
++    return [source_group, *device_groups, *regular_groups]
+ 
+ 
+ def create_hisparse_layout(

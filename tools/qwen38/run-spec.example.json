@@ -1,0 +1,42 @@
+{
+  "run_id": "qwen38-dcp1-off-REPLACE_WITH_UTC_ID",
+  "arm": "dcp1-off",
+  "service": {
+    "base_url": "http://127.0.0.1:18230",
+    "model": "qwen3.8-flash-next"
+  },
+  "launch": {
+    "argv_file": "./artifacts/launch-argv.json",
+    "image_digest": null,
+    "vllm_commit": null,
+    "wheel_sha256": null,
+    "python_version": null,
+    "torch_version": null,
+    "cuda_version": null,
+    "nccl_version": null,
+    "gpu_memory_utilization": 0.9,
+    "tp": 8,
+    "dp": 1,
+    "ep": 8,
+    "dcp": 1,
+    "mtp": 3,
+    "apc": true,
+    "hisparse": false,
+    "block_tokens": 16,
+    "host_pool_gib": null,
+    "compilation_config": "FULL_AND_PIECEWISE; replace with the exact selected capture table",
+    "max_num_seqs": 32,
+    "max_num_batched_tokens": null
+  },
+  "model_files": [
+    "./model/config.json",
+    "./model/model.safetensors.index.json",
+    "./model/tokenizer.json",
+    "./model/tokenizer_config.json",
+    "./model/chat_template.jinja"
+  ],
+  "dataset_files": [],
+  "planned_cases": ["accuracy", "page-boundary", "smoke", "prefill", "decode", "apc"],
+  "capacity_report": null,
+  "notes": "Replace the run ID, argv, exact software identity, block size and all null measured fields before init. No API keys, environment dumps or credential files belong in this spec."
+}

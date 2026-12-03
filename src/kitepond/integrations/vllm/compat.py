@@ -24,6 +24,14 @@ def _methods(root, relative, class_name):
     return {}
 
 
+def _functions(root, relative):
+    return {
+        node.name: node
+        for node in _source_nodes(root, relative)
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+    }
+
+
 def _arguments(method):
     if method is None:
         return ()
@@ -92,6 +100,18 @@ def inspect_engine() -> dict:
         for node in _source_nodes(root, "v1/worker/gpu/warmup.py")
         if isinstance(node, ast.FunctionDef)
     }
+    qsa_root = "models/qwen4_exp/nvidia"
+    qsa_attention = _methods(root, f"{qsa_root}/qsa.py", "Qwen4ExpQSAAttention")
+    qsa_hisparse = _methods(root, f"{qsa_root}/qsa.py", "Qwen4ExpQSAHiSparseBackend")
+    qsa_impl = _methods(root, f"{qsa_root}/qsa.py", "Qwen4ExpQSAImpl")
+    if not qsa_impl:
+        qsa_impl = _methods(
+            root, f"{qsa_root}/qsa.py", "Qwen4ExpQSAFlashAttentionImpl"
+        )
+    qsa_dcp = qsa_impl.get("_forward_qsa_dcp")
+    qsa_spec = qsa_attention.get("get_kv_cache_spec")
+    qsa_indexer = _methods(root, f"{qsa_root}/qsa_indexer.py", "QSAIndexer")
+    hisparse_layout = _functions(root, "v1/hisparse/layout.py")
     late_output = worker_connector.get("finalize_step")
     extension_init = _references(wrapper.get("init_device"), "init_worker_extension")
     extension_destroy = _references(wrapper.get("shutdown"), "destroy_worker_extension")
@@ -122,6 +142,56 @@ def inspect_engine() -> dict:
         ),
         "worker_host_buffer_provider": _references(
             host.get("allocate"), "hisparse_host_buffer_provider"
+        ),
+        "qwen_qsa_hisparse": (
+            bool(qsa_hisparse)
+            and _references(qsa_attention.get("__init__"), "SparseMLAIndexGroupBuilder")
+            and (
+                _references(qsa_attention.get("get_kv_cache_config"), "AttentionSpec")
+                or (
+                    _references(qsa_spec, "FullAttentionSpec")
+                    and _references(qsa_spec, "SparseCacheRole")
+                    and _references(qsa_spec, "SPARSE")
+                )
+            )
+            and {
+                "get_hisparse_kv_cache_groups",
+                "get_hisparse_kv_cache_config",
+                "create_hisparse_layout",
+            }
+            <= hisparse_layout.keys()
+        ),
+        "qwen_qsa_fp8": (
+            _references(qsa_attention.get("__init__"), "fp8")
+            and _references(qsa_attention.get("__init__"), "uint8")
+            and _references(qsa_indexer.get("__init__"), "float8_e4m3fn")
+        ),
+        "native_qwen_hisparse_planner": (
+            _arguments(hisparse_layout.get("get_hisparse_kv_cache_groups"))
+            in (("vllm_config", "layer_configs"), ("vllm_config", "kv_cache_spec"))
+            and _arguments(hisparse_layout.get("get_hisparse_kv_cache_config"))
+            == ("vllm_config", "kv_cache_groups", "available_memory", "host_budget")
+            and _arguments(hisparse_layout.get("create_hisparse_layout"))
+            == ("vllm_config", "groups", "host_budget")
+        ),
+        "qwen_qsa_dcp_api": (
+            (
+                _references(qsa_dcp, "qsa_localize_dcp_indices")
+                or (
+                    _references(qsa_dcp, "_localize_dcp_indices")
+                    and _references(
+                        qsa_impl.get("_localize_dcp_indices"), "qsa_localize_dcp_indices"
+                    )
+                )
+            )
+            and _references(qsa_dcp, "dcp_combine")
+        ),
+        "qwen_native_dcp_gate": any(
+            _references(method, "qwen4_exp_text")
+            and _references(method, "indexer_budget")
+            and _references(method, "decode_context_parallel_size")
+            and _references(method, "is_qwen4_exp_qsa")
+            for method in config.values()
         ),
         "worker_model_runner_factory": "_make_model_runner" in worker,
         "worker_speculator_factory": (
