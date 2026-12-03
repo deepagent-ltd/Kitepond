@@ -285,10 +285,32 @@ def _run_vllm(args: list[str], overlay: Path) -> int:
     return result if result >= 0 else 128 - result
 
 
+def _without_enable(args: list[str]) -> list[str]:
+    option_end = args.index("--") if "--" in args else len(args)
+    return [arg for arg in args[:option_end] if arg != "--enable"] + args[option_end:]
+
+
+def _serve_model(args: list[str]) -> str | None:
+    native = _without_enable(args)
+    option_end = native.index("--") if "--" in native else len(native)
+    if native and not native[0].startswith("-") and not any(
+        arg == "--model" or arg.startswith("--model=") for arg in native[:option_end]
+    ):
+        # vLLM gives the leading positional model precedence over YAML.
+        return native[0]
+    if not native:
+        return None
+
+    from kitepond.vllm_cli import parse_serve_model
+
+    return parse_serve_model(native)
+
+
 def _uses_native_qwen_runtime(args: list[str]) -> bool:
-    if not args or args[0].startswith("-"):
+    selected = _serve_model(args)
+    if not selected:
         return False
-    model = Path(args[0]).expanduser()
+    model = Path(selected).expanduser()
     if not model.is_dir():
         return False
     return inspect_checkpoint(model).kind == CheckpointKind.QWEN38_FLASH_FP8
@@ -317,6 +339,6 @@ def serve(args: list[str]) -> int:
             overlay = Path(tmp)
             assemble_tree(archive, manifest, package, overlay / "vllm")
             return _run_vllm(args, overlay)
-    except (OSError, ValueError, KeyError, BadZipFile, importlib.metadata.PackageNotFoundError) as exc:
+    except (OSError, ValueError, KeyError, BadZipFile, ImportError) as exc:
         print(f"Kitepond runtime preflight failed: {exc}", file=sys.stderr)
         return 2

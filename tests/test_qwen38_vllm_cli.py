@@ -184,6 +184,33 @@ class QwenServePreflightTests(unittest.TestCase):
         self.assertEqual(list(self.runtime.iterdir()), [])
         self.gpus.assert_called_once_with(args)
 
+    def test_public_qwen_dcp4_defaults_to_native_connectors(self):
+        self.engine.return_value = engine_capabilities() | {
+            "worker_host_buffer_provider": False,
+            "hisparse_dcp_provider_gate": False,
+        }
+        args = self.args(kv_transfer_config=None)
+
+        with patch("kitepond.vllm_cli.inspect_checkpoint", return_value=self.model):
+            _prepare_serve(args)
+
+        self.assertEqual(args.kv_transfer_config, self.native_transfer())
+        self.assertNotIn("hisparse_host_buffer_provider", args.additional_config)
+        self.assertEqual(list(self.runtime.iterdir()), [])
+        self.gpus.assert_called_once_with(args)
+
+    def test_public_qwen_dcp4_rejects_single_connector_with_actionable_error(self):
+        self.engine.return_value = engine_capabilities() | {
+            "worker_host_buffer_provider": False,
+            "hisparse_dcp_provider_gate": False,
+        }
+        args = self.args()
+
+        with self.assertRaisesRegex(ValueError, "Omit --kv-transfer-config"):
+            _prepare_qwen_serve(args, self.model)
+
+        self.gpus.assert_not_called()
+
     def test_native_dcp4_pair_rejects_missing_unknown_duplicate_and_wrong_roles(self):
         missing = self.native_transfer()
         missing.kv_connector_extra_config = {}
