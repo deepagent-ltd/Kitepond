@@ -665,7 +665,7 @@ class QwenReleaseBuildTests(unittest.TestCase):
             msg=f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}",
         )
 
-    def test_default_glm_and_explicit_qwen_wip_builds(self):
+    def test_qwen_release_requires_both_resources_and_builds_with_them(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             native = valid_manifest(root)
@@ -674,22 +674,18 @@ class QwenReleaseBuildTests(unittest.TestCase):
             native_manifest.write_text(json.dumps(native), encoding="utf-8")
             default_output = root / "default"
             candidate_output = root / "candidate"
-            self.assert_build_succeeded(self.build(default_output))
+            missing = self.build(default_output)
+            self.assertEqual(missing.returncode, 1)
+            self.assertIn("Qwen releases require QWEN_BUNDLE and QWEN_NATIVE_MANIFEST", missing.stderr)
+            self.assertFalse(default_output.exists())
             self.assert_build_succeeded(self.build(
                 candidate_output,
                 {
                     "QWEN_BUNDLE": str(bundle),
                     "QWEN_NATIVE_MANIFEST": str(native_manifest),
-                    "KITEPOND_INCLUDE_WIP": "1",
                 },
             ))
 
-            default_wheel_path = next(default_output.glob("*.whl"))
-            with ZipFile(default_wheel_path) as wheel:
-                names = set(wheel.namelist())
-                self.assertIn("kitepond/v034-runtime.zip", names)
-                self.assertNotIn("kitepond/qwen-runtime.zip", names)
-                self.assertNotIn("kitepond/qwen-runtime.json", names)
             candidate_wheel_path = next(candidate_output.glob("*.whl"))
             with ZipFile(candidate_wheel_path) as wheel:
                 names = set(wheel.namelist())
@@ -716,6 +712,33 @@ class QwenReleaseBuildTests(unittest.TestCase):
                 self.assertTrue(any(
                     name.endswith("/tools/seal_qwen_runtime.py") for name in source.getnames()
                 ))
+
+    def test_legacy_glm_only_release_accepts_no_qwen_inputs(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            repository = root / "repository"
+            subprocess.run(
+                ["git", "clone", "--quiet", "--shared", str(self.root), str(repository)],
+                check=True,
+            )
+            project_path = repository / "pyproject.toml"
+            project = project_path.read_text(encoding="utf-8")
+            project_path.write_text(
+                project.replace('version = "0.2.1"', 'version = "0.2.0"')
+                .replace(', "qwen-runtime.zip", "qwen-runtime.json"', ''),
+                encoding="utf-8",
+            )
+            (repository / "compat/vllm-v034/qwen-native-runtime.json").unlink()
+            shutil.copyfile(self.script, repository / "tools" / "build_release.sh")
+
+            output = root / "glm-only"
+            self.assert_build_succeeded(self.build(
+                output, {"KITEPOND_INCLUDE_WIP": "1"}, root=repository,
+            ))
+            with ZipFile(output / "kitepond-0.2.0-py3-none-any.whl") as wheel:
+                self.assertIn("kitepond/v034-runtime.zip", wheel.namelist())
+                self.assertNotIn("kitepond/qwen-runtime.zip", wheel.namelist())
+                self.assertNotIn("kitepond/qwen-runtime.json", wheel.namelist())
 
     def test_default_build_validates_with_archived_allowlist_not_worktree(self):
         undeclared = "0123456789abcdef0123456789abcdef01234567"
