@@ -111,6 +111,40 @@ jobs:
           fi
           bash tools/build_release.sh "$vllm_repo" dist
           (cd dist && sha256sum --check --strict SHA256SUMS)
+      - name: Smoke-test the installed release wheel
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/kitepond-wheel-smoke"
+          smoke="$RUNNER_TEMP/kitepond-wheel-smoke/bin"
+          wheels=(dist/*.whl)
+          test "${#wheels[@]}" = 1
+          "$smoke/python" -m pip install --no-index --no-deps "${wheels[0]}"
+          "$smoke/kitepond" --help >/dev/null
+          "$smoke/python" -I - "${wheels[0]}" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          from kitepond.ops.wheel import inspect_wheel
+          from kitepond.runtime import BUNDLE
+
+          wheel = inspect_wheel(Path(sys.argv[1]))
+          with ZipFile(BUNDLE) as stock:
+              if stock.testzip() is not None or not stock.read("manifest.json"):
+                  raise ValueError("Installed GLM runtime bundle failed verification")
+          qwen_members = {"kitepond/qwen-runtime.zip", "kitepond/qwen-runtime.json"}
+          if qwen_members.intersection(wheel["members"]):
+              from kitepond.runtime import (
+                  QWEN_BUNDLE, QWEN_NATIVE_MANIFEST,
+                  _validate_qwen_manifest, validate_qwen_bundle_archive,
+              )
+
+              native = json.loads(QWEN_NATIVE_MANIFEST.read_bytes())
+              _validate_qwen_manifest(native)
+              with ZipFile(QWEN_BUNDLE) as archive:
+                  validate_qwen_bundle_archive(archive, native)
+          PY
       - name: Check the built manifest against the verified digest
         if: inputs.stage_draft == true
         env:

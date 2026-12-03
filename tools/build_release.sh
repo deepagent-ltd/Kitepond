@@ -31,9 +31,6 @@ if [[ -n $qwen_bundle ]]; then
     fi
 fi
 
-upstream=$(cd "$1" && pwd)
-mkdir -p "$2"
-output=$(cd "$2" && pwd)
 scratch=$(mktemp -d)
 trap 'rm -r -- "$scratch"' EXIT
 mkdir "$scratch/source" "$scratch/sdist"
@@ -51,6 +48,30 @@ if [[ $include_wip == 1 ]]; then
         cp "$root/tools/seal_qwen_runtime.py" "$scratch/source/tools/seal_qwen_runtime.py"
     fi
 fi
+release=$(python - "$scratch/source" "$with_qwen" <<'PY'
+import sys
+import tomllib
+from pathlib import Path
+
+source = Path(sys.argv[1])
+with_qwen = sys.argv[2] == "1"
+metadata = tomllib.loads((source / "pyproject.toml").read_text())
+project = metadata["project"]
+package_data = metadata.get("tool", {}).get("setuptools", {}).get("package-data", {})
+runtime_files = set(package_data.get("kitepond", ()))
+qwen_files = {"qwen-runtime.zip", "qwen-runtime.json"}
+declares_qwen = (
+    project["version"] == "0.2.1"
+    or bool(qwen_files & runtime_files)
+    or (source / "compat/vllm-v034/qwen-native-runtime.json").is_file()
+)
+if declares_qwen and not with_qwen:
+    raise SystemExit("Qwen releases require QWEN_BUNDLE and QWEN_NATIVE_MANIFEST.")
+if with_qwen and not qwen_files <= runtime_files:
+    raise SystemExit("Qwen releases must declare both runtime resources in pyproject.toml.")
+print(f"{project['name']}-{project['version']}")
+PY
+)
 if [[ $with_qwen == 1 ]]; then
     cp "$qwen_bundle" "$scratch/source/src/kitepond/qwen-runtime.zip"
     cp "$qwen_native" "$scratch/source/src/kitepond/qwen-runtime.json"
@@ -69,6 +90,10 @@ with ZipFile(sys.argv[2]) as archive:
 print(f"Validated Qwen stock/overlay payload: {native['overlay_commit']}")
 PY
 fi
+
+upstream=$(cd "$1" && pwd)
+mkdir -p "$2"
+output=$(cd "$2" && pwd)
 
 cd "$scratch/source"
 patches=(compat/vllm-v034/*.patch)
@@ -101,14 +126,6 @@ python tools/seal_v034_runtime.py \
     --sources "$scratch/runtime-sources" --output src/kitepond/v034-runtime.zip \
     --target "$target"
 
-release=$(python - <<'PY'
-import tomllib
-from pathlib import Path
-
-project = tomllib.loads(Path("pyproject.toml").read_text())["project"]
-print(f"{project['name']}-{project['version']}")
-PY
-)
 python -c 'import sys; from setuptools.build_meta import build_sdist; build_sdist(sys.argv[1])' "$scratch"
 tar -xzf "$scratch/$release.tar.gz" -C "$scratch/sdist"
 
