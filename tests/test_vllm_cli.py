@@ -186,6 +186,16 @@ class FullDCP1CacheTests(TestCase):
             },
         )
 
+    def test_full_dcp1_honors_explicit_prefix_caching(self):
+        request = {"method": "mtp", "num_speculative_tokens": 3}
+        for enabled in (False, True):
+            with self.subTest(enabled=enabled):
+                args = self.make_args(request, enable_prefix_caching=enabled)
+                _configure_full_dcp1_cache(args)
+                self.assertIs(args.enable_prefix_caching, enabled)
+                self.assertEqual(args.block_size, 64)
+                self.assertEqual(args.speculative_config["draft_decode_context_parallel_size"], 1)
+
     def test_rejects_missing_mtp_and_dcp8_draft_override(self):
         with self.assertRaisesRegex(ValueError, "GLM-5.3-NVFP4 requires"):
             _configure_full_dcp1_cache(self.make_args())
