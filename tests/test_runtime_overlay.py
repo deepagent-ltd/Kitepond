@@ -8,7 +8,13 @@ from unittest import TestCase
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from kitepond.runtime import assemble_tree, file_sha256, verify_base
+from kitepond.checkpoints import CheckpointKind
+from kitepond.runtime import (
+    _uses_native_qwen_runtime,
+    assemble_tree,
+    file_sha256,
+    verify_base,
+)
 from kitepond.ops.cli import main
 
 
@@ -31,6 +37,33 @@ class RuntimeDispatchTests(TestCase):
         with patch("kitepond.runtime.serve", return_value=0) as serve:
             self.assertEqual(main(argv), 0)
             serve.assert_called_once_with(argv[1:])
+
+    def test_enable_before_the_qwen_model_preserves_model_first_dispatch(self):
+        with TemporaryDirectory() as model, patch(
+            "kitepond.runtime.inspect_checkpoint",
+            return_value=SimpleNamespace(kind=CheckpointKind.QWEN38_FLASH_FP8),
+        ) as checkpoint:
+            self.assertTrue(_uses_native_qwen_runtime(["--enable", model, "-tp", "8"]))
+            checkpoint.assert_called_once_with(Path(model))
+
+    def test_nonleading_model_uses_the_native_parser(self):
+        with (
+            TemporaryDirectory() as model,
+            patch("kitepond.vllm_cli.parse_serve_model", return_value=model) as parse,
+            patch("kitepond.runtime.inspect_checkpoint", return_value=SimpleNamespace(
+                kind=CheckpointKind.QWEN38_FLASH_FP8,
+            )) as checkpoint,
+        ):
+            for argv in (
+                ["--model", model, "-tp", "8"],
+                [f"--model={model}", "-tp", "8"],
+                ["--config", "serve.yaml"],
+                ["--port=8000", model, "--served-model-name=--enable"],
+            ):
+                with self.subTest(argv=argv):
+                    self.assertTrue(_uses_native_qwen_runtime(["--enable", *argv]))
+                    parse.assert_called_with(argv)
+                    checkpoint.assert_called_with(Path(model))
 
 
 class RuntimeOverlayTests(TestCase):

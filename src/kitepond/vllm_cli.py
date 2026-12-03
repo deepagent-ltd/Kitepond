@@ -16,7 +16,7 @@ from kitepond.models.qwen38flash.capability import (
     QwenParallelLayout,
     require_qwen_engine,
 )
-from kitepond.runtime import verify_qwen_native
+from kitepond.runtime import _without_enable, verify_qwen_native
 
 
 def _require(args: argparse.Namespace, **settings) -> None:
@@ -311,6 +311,7 @@ def _configure_qwen_mtp3(args: argparse.Namespace, layout: QwenParallelLayout) -
 
 def _prepare_qwen_serve(args: argparse.Namespace, model) -> None:
     from vllm.config.attention import HiSparseConfig
+    from vllm.config.kv_transfer import KVTransferConfig
 
     from kitepond.models.qwen38flash.cache import QSA_RING_ROWS_MTP3
 
@@ -395,10 +396,42 @@ def _prepare_qwen_serve(args: argparse.Namespace, model) -> None:
     if attention.indexer_kv_dtype not in (None, "auto", "fp8"):
         raise ValueError("Qwen HiSparse requires FP8 indexer KV")
     transfer = args.kv_transfer_config
+    if transfer is None and layout.dcp_size == 4:
+        transfer = KVTransferConfig(
+            kv_connector="MultiConnector",
+            kv_role="kv_both",
+            kv_connector_extra_config={
+                "connectors": [
+                    {
+                        "kv_connector": "HiSparseConnector",
+                        "kv_role": "kv_both",
+                        "kv_connector_extra_config": {"host_pool_gib": 8},
+                    },
+                    {
+                        "kv_connector": "OffloadingConnector",
+                        "kv_role": "kv_both",
+                        "kv_connector_extra_config": {
+                            "cpu_bytes_to_use": 32 << 30,
+                            "blocks_per_chunk": 1,
+                            "offload_prompt_only": True,
+                        },
+                    },
+                ],
+            },
+        )
+        args.kv_transfer_config = transfer
     native_host = transfer is not None and transfer.kv_connector == "MultiConnector"
-    require_qwen_engine(
-        inspect_engine(), dcp_size=layout.dcp_size, native_host=native_host
-    )
+    engine = inspect_engine()
+    if (
+        layout.dcp_size == 4
+        and not native_host
+        and engine.get("hisparse_dcp_provider_gate") is not True
+    ):
+        raise ValueError(
+            "This Qwen DCP4 runtime requires MultiConnector. Omit --kv-transfer-config "
+            "to use the default HiSparse and CPU offload connectors."
+        )
+    require_qwen_engine(engine, dcp_size=layout.dcp_size, native_host=native_host)
     verify_qwen_native()
     sparse = attention.hisparse_config or HiSparseConfig()
     args.attention_config = replace(
@@ -543,7 +576,7 @@ def run_enabled_serve() -> None:
     if "--omni" in native:
         raise SystemExit("Kitepond preflight: --enable cannot be combined with --omni")
     # Keep the model and options in their original order for vLLM's parser.
-    sys.argv[:] = [arg for arg in native if arg != "--enable"] + sys.argv[option_end:]
+    sys.argv[:] = _without_enable(sys.argv)
 
     class KitepondServe(serve.ServeSubcommand):
         def subparser_init(self, subparsers):
@@ -563,6 +596,29 @@ def run_enabled_serve() -> None:
     # Only the isolated, opt-in vLLM subprocess uses this serve registration.
     serve.cmd_init = lambda: [KitepondServe()]
     main()
+
+
+def parse_serve_model(argv: list[str]) -> str | None:
+    """Resolve the vLLM model selector before loading its compatibility sources."""
+    from vllm.entrypoints.common.cli_args import make_arg_parser
+    from vllm.utils.argparse_utils import FlexibleArgumentParser
+
+    class ModelRoutingParser(FlexibleArgumentParser):
+        def _get_value(self, action, arg_string):
+            if action.dest == "attention_config":
+                # The GLM bundle adds fields that the stock attention schema rejects.
+                return arg_string
+            return super()._get_value(action, arg_string)
+
+        def error(self, message):
+            raise ValueError(message)
+
+    parser = ModelRoutingParser(prog="vllm")
+    subparsers = parser.add_subparsers(required=True)
+    serve_parser = make_arg_parser(subparsers.add_parser("serve"))
+    serve_parser.add_argument("--enable", action="store_true")
+    args = parser.parse_args(["serve", *argv])
+    return args.model_tag or args.model
 
 
 def validate_serve_argv(argv: Sequence[str]) -> argparse.Namespace:
