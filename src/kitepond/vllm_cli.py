@@ -276,7 +276,7 @@ def _configure_full_dcp1_cache(args: argparse.Namespace) -> None:
         args,
         block_size=64,
         distributed_executor_backend="mp",
-        enable_prefix_caching=False,
+        enable_prefix_caching=args.enable_prefix_caching is True,
         enable_extensible_kv_cache=False,
     )
 
@@ -495,7 +495,7 @@ def _prepare_serve(args: argparse.Namespace) -> None:
                     'GLM-5.3-Flash DP8 requires --speculative-config '
                     '{"method":"mtp","num_speculative_tokens":3}'
                 )
-            _require(args, enable_prefix_caching=False)
+            _require(args, enable_prefix_caching=args.enable_prefix_caching is True)
         elif mode == (8, 1, 8) and args.speculative_config is None:
             raise ValueError(
                 'GLM-5.3-Flash FP8 DCP8 requires --speculative-config '

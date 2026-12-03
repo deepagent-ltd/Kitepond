@@ -66,10 +66,16 @@ def test_public_flash_fp8_dcp8_apc_aligns_native_kda_state(flash_fp8_cli):
     assert args.speculative_config["draft_decode_context_parallel_size"] == 8
 
 
-def test_public_flash_fp8_dp8_admits_native_mtp3(flash_fp8_cli):
-    args = flash_fp8_cli.parse_args(
-        ["/models/flash-fp8", *DP8, *MTP3, "--no-enable-prefix-caching"]
-    )
+@pytest.mark.parametrize(
+    ("apc_flags", "apc_enabled"),
+    [
+        pytest.param(["--enable-prefix-caching"], True, id="on"),
+        pytest.param(["--no-enable-prefix-caching"], False, id="off"),
+        pytest.param([], False, id="omitted"),
+    ],
+)
+def test_public_flash_fp8_dp8_admits_native_mtp3(flash_fp8_cli, apc_flags, apc_enabled):
+    args = flash_fp8_cli.parse_args(["/models/flash-fp8", *DP8, *MTP3, *apc_flags])
     vllm_cli._prepare_serve(args)
 
     assert args.speculative_config == {"method": "mtp", "num_speculative_tokens": 3}
@@ -77,7 +83,7 @@ def test_public_flash_fp8_dp8_admits_native_mtp3(flash_fp8_cli):
     assert args.data_parallel_size == args.data_parallel_size_local == 8
     assert args.enable_expert_parallel
     assert args.kv_cache_dtype == "fp8"
-    assert args.enable_prefix_caching is False
+    assert args.enable_prefix_caching is apc_enabled
     assert not args.attention_config.enable_glm_flash_dcp8_mtp3
     sparse = args.attention_config.hisparse_config
     assert not sparse.enable_dcp8 and sparse.indexer_block_size == 8192
@@ -87,7 +93,8 @@ def test_public_flash_fp8_dp8_admits_native_mtp3(flash_fp8_cli):
     ("flags", "message"),
     [
         (DP8, "GLM-5.3-Flash DP8 requires --speculative-config"),
-        ([*DP8, *MTP3, "--enable-prefix-caching"], "--enable-prefix-caching=True conflicts"),
+        ([*DP8, "--speculative-config", '{"method":"mtp","num_speculative_tokens":5}',
+          "--enable-prefix-caching"], "GLM-5.3-Flash DP8 requires --speculative-config"),
         (DCP8, "Flash FP8 DCP8 requires --speculative-config"),
         ([*DCP8, "--speculative-config", '{"method":"mtp","num_speculative_tokens":5}'],
          "DCP8 supports native MTP3"),
