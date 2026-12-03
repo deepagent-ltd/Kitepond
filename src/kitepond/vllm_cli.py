@@ -240,12 +240,16 @@ def _configure_dcp8_cache(args: argparse.Namespace, kind: CheckpointKind) -> Non
     full_glm = kind == CheckpointKind.MODEL_OPT_MIXED
     enable_apc = args.enable_prefix_caching is True
     if enable_apc and (
-        kind not in (CheckpointKind.FLASH_NVFP4, CheckpointKind.MODEL_OPT_MIXED)
+        kind not in (
+            CheckpointKind.FLASH_FP8,
+            CheckpointKind.FLASH_NVFP4,
+            CheckpointKind.MODEL_OPT_MIXED,
+        )
         or args.speculative_config is None
         or (args.max_num_seqs or 0) > (32 if full_glm else 16)
     ):
         raise ValueError(
-            "DCP8 APC requires native MTP3 and either GLM-5.3-Flash-NVFP4 "
+            "DCP8 APC requires native MTP3 and either GLM-5.3-Flash (FP8 or NVFP4) "
             "with up to 16 sequences or GLM-5.3-NVFP4 with up to 32 sequences."
         )
     _configure_dcp8_speculation(args, full_glm=full_glm)
