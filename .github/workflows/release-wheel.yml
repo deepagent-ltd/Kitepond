@@ -1,6 +1,9 @@
 name: Build release wheel
 
 on:
+  push:
+    branches: [main]
+    tags: ['v[0-9]*']
   release:
     types: [published]
   workflow_dispatch:
@@ -19,11 +22,12 @@ on:
 permissions: {}
 
 concurrency:
-  group: release-wheel-${{ github.ref }}
+  group: release-wheel-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}
   cancel-in-progress: false
 
 jobs:
   build:
+    if: github.event_name != 'release' || !startsWith(github.event.release.tag_name, 'main-')
     runs-on: ubuntu-24.04
     permissions:
       contents: read
@@ -35,13 +39,13 @@ jobs:
         with:
           python-version: '3.12'
       - name: Check release tag matches the package version
-        if: github.event_name == 'release' || inputs.stage_draft == true
+        if: github.ref_type == 'tag' || github.event_name == 'release' || inputs.stage_draft == true
         env:
           RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
         run: |
           version=$(python -c 'import tomllib; from pathlib import Path; print(tomllib.loads(Path("pyproject.toml").read_text())["project"]["version"])')
           if [[ "$RELEASE_TAG" != "v$version" || "$GITHUB_REF" != "refs/tags/$RELEASE_TAG" ]]; then
-            printf 'Expected release tag v%s, got %s\n' "$version" "$RELEASE_TAG" >&2
+            printf 'Expected refs/tags/v%s, got ref %s with release tag %s\n' "$version" "$GITHUB_REF" "$RELEASE_TAG" >&2
             exit 1
           fi
       - name: Bind draft staging to the verified source and manifest
@@ -63,10 +67,84 @@ jobs:
           git clone --depth 1 --branch v0.34.0 https://github.com/vllm-project/vllm.git "$RUNNER_TEMP/vllm-v034"
           test "$(git -C "$RUNNER_TEMP/vllm-v034" rev-parse HEAD)" = 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
       - name: Build and verify release artifacts
+        shell: bash
         run: |
           python -m pip install setuptools==80.9.0
-          bash tools/build_release.sh "$RUNNER_TEMP/vllm-v034" dist
-          (cd dist && sha256sum --check SHA256SUMS)
+          vllm_repo="$RUNNER_TEMP/vllm-v034"
+          native_manifest="$GITHUB_WORKSPACE/compat/vllm-v034/qwen-native-runtime.json"
+          overlay_commit=$(PYTHONPATH="$GITHUB_WORKSPACE/src" python - "$native_manifest" <<'PY'
+          import json
+          from pathlib import Path
+          import sys
+          import tomllib
+
+          manifest = Path(sys.argv[1])
+          with Path("pyproject.toml").open("rb") as stream:
+              project = tomllib.load(stream)
+          package_data = project.get("tool", {}).get("setuptools", {}).get("package-data", {})
+          runtime_files = set(package_data.get("kitepond", ()))
+          qwen_files = {"qwen-runtime.zip", "qwen-runtime.json"}
+          version = project["project"]["version"]
+          if version == "0.2.1" or runtime_files & qwen_files or manifest.exists():
+              if not qwen_files <= runtime_files or not manifest.is_file():
+                  raise SystemExit("Qwen releases require both runtime resources and the qualified native manifest.")
+              from kitepond.runtime import _validate_qwen_manifest
+
+              native = json.loads(manifest.read_bytes())
+              _validate_qwen_manifest(native)
+              print(native["overlay_commit"])
+          PY
+          )
+          unset QWEN_BUNDLE QWEN_NATIVE_MANIFEST
+          export KITEPOND_INCLUDE_WIP=0
+          if [[ -n "$overlay_commit" ]]; then
+            git -C "$vllm_repo" -c user.name=deepagent-ai -c user.email=deepagent-ai@deepagent.ltd \
+              -c commit.gpgSign=false am --committer-date-is-author-date \
+              "$GITHUB_WORKSPACE/compat/qwen-v034/upstream/vllm-qsa-dcp4.patch"
+            test "$(git -C "$vllm_repo" rev-parse HEAD)" = "$overlay_commit"
+            export QWEN_BUNDLE="$RUNNER_TEMP/qwen-runtime.zip"
+            export QWEN_NATIVE_MANIFEST="$native_manifest"
+            PYTHONPATH="$GITHUB_WORKSPACE/src" python -B tools/seal_qwen_runtime.py \
+              --vllm-root "$vllm_repo" \
+              --stock-manifest compat/vllm-v034/stock-runtime.json \
+              --overlay-commit "$overlay_commit" --output "$QWEN_BUNDLE"
+          fi
+          bash tools/build_release.sh "$vllm_repo" dist
+          (cd dist && sha256sum --check --strict SHA256SUMS)
+      - name: Smoke-test the installed release wheel
+        shell: bash
+        run: |
+          python -m venv "$RUNNER_TEMP/kitepond-wheel-smoke"
+          smoke="$RUNNER_TEMP/kitepond-wheel-smoke/bin"
+          wheels=(dist/*.whl)
+          test "${#wheels[@]}" = 1
+          "$smoke/python" -m pip install --no-index --no-deps "${wheels[0]}"
+          "$smoke/kitepond" --help >/dev/null
+          "$smoke/python" -I - "${wheels[0]}" <<'PY'
+          import json
+          import sys
+          from pathlib import Path
+          from zipfile import ZipFile
+
+          from kitepond.ops.wheel import inspect_wheel
+          from kitepond.runtime import BUNDLE
+
+          wheel = inspect_wheel(Path(sys.argv[1]))
+          with ZipFile(BUNDLE) as stock:
+              if stock.testzip() is not None or not stock.read("manifest.json"):
+                  raise ValueError("Installed GLM runtime bundle failed verification")
+          qwen_members = {"kitepond/qwen-runtime.zip", "kitepond/qwen-runtime.json"}
+          if qwen_members.intersection(wheel["members"]):
+              from kitepond.runtime import (
+                  QWEN_BUNDLE, QWEN_NATIVE_MANIFEST,
+                  _validate_qwen_manifest, validate_qwen_bundle_archive,
+              )
+
+              native = json.loads(QWEN_NATIVE_MANIFEST.read_bytes())
+              _validate_qwen_manifest(native)
+              with ZipFile(QWEN_BUNDLE) as archive:
+                  validate_qwen_bundle_archive(archive, native)
+          PY
       - name: Check the built manifest against the verified digest
         if: inputs.stage_draft == true
         env:
@@ -83,7 +161,7 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: github.event_name == 'release' || inputs.stage_draft == true
+    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'release' || inputs.stage_draft == true
     needs: build
     runs-on: ubuntu-24.04
     permissions:
@@ -98,14 +176,40 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
           STAGE_DRAFT: ${{ inputs.stage_draft == true }}
+          PUBLISH_MAIN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           EXPECTED_MANIFEST_SHA256: ${{ inputs.expected_manifest_sha256 }}
         working-directory: dist
+        shell: bash
         run: |
           if [[ "$STAGE_DRAFT" == true ]]; then
             printf '%s  SHA256SUMS\n' "$EXPECTED_MANIFEST_SHA256" | sha256sum --check --strict
           fi
           sha256sum --check --strict SHA256SUMS
-          if [[ "$STAGE_DRAFT" == true ]]; then
+          if [[ "$PUBLISH_MAIN" == true ]]; then
+            RELEASE_TAG="main-$GITHUB_SHA"
+            release_ref="refs/tags/$RELEASE_TAG"
+            tag=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RELEASE_TAG" |
+              jq -c --arg ref "$release_ref" '[.[] | select(.ref == $ref)] | .[0] // {}')
+            if [[ "$tag" == '{}' ]]; then
+              tag=$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+                -f ref="$release_ref" -f sha="$GITHUB_SHA")
+            fi
+            jq -e --arg ref "$release_ref" --arg sha "$GITHUB_SHA" \
+              '.ref == $ref and .object.type == "commit" and .object.sha == $sha' <<<"$tag" >/dev/null
+            release=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --slurp |
+              jq -c --arg tag "$RELEASE_TAG" '
+                [.[][] | select(.tag_name == $tag)] |
+                if length <= 1 then .[0] // {} else error("Multiple releases for the same commit") end')
+            if [[ "$release" == '{}' ]]; then
+              release=$(gh api --method POST "repos/$GITHUB_REPOSITORY/releases" \
+                -f tag_name="$RELEASE_TAG" -f target_commitish="$GITHUB_SHA" \
+                -f name="Kitepond main ${GITHUB_SHA:0:12}" \
+                -f body="Built from $GITHUB_SHA." \
+                -F draft=true -F prerelease=true -f make_latest=false)
+            fi
+            jq -e '.prerelease == true' <<<"$release" >/dev/null
+            STAGE_DRAFT=$(jq -er '.draft | tostring' <<<"$release")
+          elif [[ "$STAGE_DRAFT" == true ]]; then
             release=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --slurp |
               jq -e --arg tag "$RELEASE_TAG" '
                 [.[][] | select(.draft == true and .tag_name == $tag)] |
@@ -148,4 +252,11 @@ jobs:
                 exit 1
               fi
             done
+          fi
+          if [[ "$PUBLISH_MAIN" == true && "$STAGE_DRAFT" == true ]]; then
+            release_id=$(jq -er '.id | numbers' <<<"$release")
+            gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" \
+              -F draft=false -f make_latest=false |
+              jq -er --arg tag "$RELEASE_TAG" \
+                'select(.tag_name == $tag and .draft == false and .prerelease == true) | .html_url'
           fi

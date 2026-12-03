@@ -1,11 +1,20 @@
 import hashlib
+import platform
+import sys
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import SimpleNamespace
 from unittest import TestCase
 from unittest.mock import patch
 from zipfile import ZipFile
 
-from kitepond.runtime import assemble_tree
+from kitepond.checkpoints import CheckpointKind
+from kitepond.runtime import (
+    _uses_native_qwen_runtime,
+    assemble_tree,
+    file_sha256,
+    verify_base,
+)
 from kitepond.ops.cli import main
 
 
@@ -28,6 +37,33 @@ class RuntimeDispatchTests(TestCase):
         with patch("kitepond.runtime.serve", return_value=0) as serve:
             self.assertEqual(main(argv), 0)
             serve.assert_called_once_with(argv[1:])
+
+    def test_enable_before_the_qwen_model_preserves_model_first_dispatch(self):
+        with TemporaryDirectory() as model, patch(
+            "kitepond.runtime.inspect_checkpoint",
+            return_value=SimpleNamespace(kind=CheckpointKind.QWEN38_FLASH_FP8),
+        ) as checkpoint:
+            self.assertTrue(_uses_native_qwen_runtime(["--enable", model, "-tp", "8"]))
+            checkpoint.assert_called_once_with(Path(model))
+
+    def test_nonleading_model_uses_the_native_parser(self):
+        with (
+            TemporaryDirectory() as model,
+            patch("kitepond.vllm_cli.parse_serve_model", return_value=model) as parse,
+            patch("kitepond.runtime.inspect_checkpoint", return_value=SimpleNamespace(
+                kind=CheckpointKind.QWEN38_FLASH_FP8,
+            )) as checkpoint,
+        ):
+            for argv in (
+                ["--model", model, "-tp", "8"],
+                [f"--model={model}", "-tp", "8"],
+                ["--config", "serve.yaml"],
+                ["--port=8000", model, "--served-model-name=--enable"],
+            ):
+                with self.subTest(argv=argv):
+                    self.assertTrue(_uses_native_qwen_runtime(["--enable", *argv]))
+                    parse.assert_called_with(argv)
+                    checkpoint.assert_called_with(Path(model))
 
 
 class RuntimeOverlayTests(TestCase):
@@ -56,3 +92,27 @@ class RuntimeOverlayTests(TestCase):
                     original.write_bytes(b"different")
                     assemble_tree(archive, manifest, stock, root / "rejected")
                 self.assertFalse((root / "rejected").exists())
+
+    def test_glm_base_verification_keeps_overlay_records_out_of_qwen_hash_checks(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            package = root / "vllm"
+            package.mkdir()
+            native = package / "_C.abi3.so"
+            native.write_bytes(b"native")
+            (package / "glm-extra.abi3.so").write_bytes(b"unchanged GLM policy")
+            manifest = {
+                "python": list(sys.version_info[:2]),
+                "system": platform.system(),
+                "machine": platform.machine(),
+                "distributions": {"vllm": "0.34.0"},
+                "native": {"vllm/_C.abi3.so": file_sha256(native)},
+                "python_files": {"vllm/config/vllm.py": {
+                    "base": "a" * 64, "overlay": "b" * 64,
+                }},
+            }
+            distribution = SimpleNamespace(locate_file=lambda name: package)
+            with patch("kitepond.runtime.importlib.metadata") as metadata:
+                metadata.version.return_value = "0.34.0"
+                metadata.distribution.return_value = distribution
+                self.assertEqual(verify_base(manifest), package.resolve())

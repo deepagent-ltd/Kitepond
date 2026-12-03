@@ -1,0 +1,127 @@
+diff --git a/vllm/v1/hisparse/dcp_layout.py b/vllm/v1/hisparse/dcp_layout.py
+--- a/vllm/v1/hisparse/dcp_layout.py
++++ b/vllm/v1/hisparse/dcp_layout.py
+@@ -76,11 +76,11 @@
+     )
+ 
+ 
+-def _matches_glm_flash_nvfp4(config: VllmConfig) -> bool:
++def _matches_compact_glm_flash(config: VllmConfig, *, allow_fp8: bool) -> bool:
+     model = config.model_config
+     text = model.hf_text_config if model is not None else None
+     quant = getattr(model.hf_config, "quantization_config", None) if model else None
+-    return not (
++    if (
+         model is None
+         or model.architecture != "Glm5NextForConditionalGeneration"
+         or model.dtype != torch.bfloat16
+@@ -93,8 +93,20 @@
+         or getattr(text, "index_kpool", None) != 4
+         or not getattr(text, "index_kpool_compress", False)
+         or not isinstance(quant, dict)
+-        or quant.get("quant_method") != "modelopt"
+-        or quant.get("quant_algo") != "NVFP4"
++    ):
++        return False
++    if quant.get("quant_method") == "modelopt" and quant.get("quant_algo") == "NVFP4":
++        return True
++    weight_block_size = quant.get("weight_block_size")
++    return (
++        allow_fp8
++        and model.quantization == "fp8"
++        and quant.get("quant_method") == "fp8"
++        and quant.get("fmt") == "e4m3"
++        and quant.get("activation_scheme") == "dynamic"
++        and isinstance(weight_block_size, list)
++        and weight_block_size == [128, 128]
++        and all(type(value) is int for value in weight_block_size)
+     )
+ 
+ 
+@@ -125,7 +137,7 @@
+         not config.attention_config.enable_glm_flash_dcp4_mtp3
+         or config.attention_config.hisparse_config is not None
+         or not _matches_dcp_topology(config, 4)
+-        or not _matches_glm_flash_nvfp4(config)
++        or not _matches_compact_glm_flash(config, allow_fp8=False)
+         or not _matches_sm120_sparse_mla(config)
+         or config.parallel_config.use_ubatching
+         or config.compilation_config.cudagraph_mode != CUDAGraphMode.FULL_AND_PIECEWISE
+@@ -164,7 +176,7 @@
+ 
+ 
+ def flash_dcp8_apc_enabled(config: VllmConfig) -> bool:
+-    """Use rank-wide publication and partial restores for local Flash NVFP4 APC."""
++    """Use rank-wide publication and partial restores for compact Flash DCP8 APC."""
+     cache = config.cache_config
+     attention = config.attention_config
+     sparse = attention.hisparse_config
+@@ -180,7 +192,7 @@
+         or not scheduler.enable_chunked_prefill
+         or scheduler.max_num_seqs > 16
+         or not _matches_dcp_topology(config, 8)
+-        or not _matches_glm_flash_nvfp4(config)
++        or not _matches_compact_glm_flash(config, allow_fp8=True)
+     ):
+         return False
+     connector = config.kv_transfer_config
+@@ -280,7 +292,7 @@
+             f"HiSparse DCP8 requires explicit B{physical_rows}, "
+             "fp8_ds_mla, eager host "
+             "mirroring and hybrid KV management with extensible KV cache disabled. "
+-            "APC requires a supported GLM-5.3 NVFP4 MTP3 layout."
++            "APC requires a qualified GLM-5.3 Flash FP8/NVFP4 or full NVFP4 MTP3 layout."
+         )
+ 
+     kv = config.kv_transfer_config
+@@ -312,28 +324,6 @@
+     )
+     from vllm.v1.attention.backends.registry import AttentionBackendEnum
+ 
+-    model = config.model_config
+-    text = model.hf_text_config if model is not None else None
+-    quant = getattr(model.hf_config, "quantization_config", None) if model else None
+-    weight_block_size = (
+-        quant.get("weight_block_size") if isinstance(quant, dict) else None
+-    )
+-    is_flash_nvfp4 = (
+-        isinstance(quant, dict)
+-        and quant.get("quant_method") == "modelopt"
+-        and quant.get("quant_algo") == "NVFP4"
+-    )
+-    is_flash_fp8 = (
+-        isinstance(quant, dict)
+-        and model is not None
+-        and quant.get("quant_method") == "fp8"
+-        and model.quantization == "fp8"
+-        and quant.get("fmt") == "e4m3"
+-        and quant.get("activation_scheme") == "dynamic"
+-        and isinstance(weight_block_size, list)
+-        and weight_block_size == [128, 128]
+-        and all(type(value) is int for value in weight_block_size)
+-    )
+     if packed_row_bytes == 656:
+         if (
+             not FlashInferMLASparseSM120Backend.supports_glm53_full_dcp8(config)
+@@ -343,20 +333,7 @@
+                 "Full GLM-5.3 HiSparse DCP8 requires the original "
+                 "GLM packed-RoPE layout and uncompressed B64 indexer."
+             )
+-    elif (
+-        model is None
+-        or model.architecture != "Glm5NextForConditionalGeneration"
+-        or model.dtype != torch.bfloat16
+-        or getattr(text, "model_type", None) != "glm5_next_text"
+-        or getattr(text, "num_attention_heads", None) != 64
+-        or getattr(text, "kv_lora_rank", None) != 512
+-        or getattr(text, "qk_nope_head_dim", None) != 256
+-        or getattr(text, "qk_rope_head_dim", None) != 0
+-        or getattr(text, "index_topk", None) != 2048
+-        or getattr(text, "index_kpool", None) != 4
+-        or not getattr(text, "index_kpool_compress", False)
+-        or not (is_flash_nvfp4 or is_flash_fp8)
+-    ):
++    elif not _matches_compact_glm_flash(config, allow_fp8=True):
+         raise ValueError(
+             "HiSparse DCP8 requires compact GLM-5.3-Flash NVFP4 "
+             "or native E4M3 block FP8."

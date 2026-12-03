@@ -1,0 +1,242 @@
+diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
+index 539686b..c3d8855 100644
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -79,6 +79,7 @@ from vllm.multimodal.inputs import MultiModalFeatureSpec
+ from vllm.sequence import IntermediateTensors
+ from vllm.tokenizers.registry import cached_tokenizer_from_config
+ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
++from vllm.v1.hisparse.runtime import ResolvedHiSparseConfig
+ from vllm.v1.kv_cache_interface import MambaSpec
+ 
+ from ..common.hyperconnection import is_hc_sequence_parallel_enabled
+@@ -450,14 +451,19 @@ class Qwen4ExpModel(nn.Module):
+         parallel_config = vllm_config.parallel_config
+         # Target HiSparse QSA layers run serially outside microbatch overlap.
+         # Share their localization workspace and leave the draft independent.
+-        dcp_local_indices_buffer = (
+-            torch.empty_like(self.topk_indices_buffer)
+-            if self.topk_indices_buffer is not None
+-            and vllm_config.attention_config.hisparse_config is not None
++        dcp_local_indices_buffer = None
++        if (
++            self.topk_indices_buffer is not None
+             and parallel_config.decode_context_parallel_size > 1
+             and not parallel_config.use_ubatching
+-            else None
+-        )
++        ):
++            model_top_k = self.topk_indices_buffer.shape[1] - 1
++            sparse = ResolvedHiSparseConfig.from_vllm_config(vllm_config, model_top_k)
++            if sparse is not None:
++                local_top_k = sparse.local_top_k or model_top_k
++                dcp_local_indices_buffer = self.topk_indices_buffer.new_empty(
++                    (self.topk_indices_buffer.shape[0], local_top_k + 1)
++                )
+         self.embed_tokens: VocabParallelEmbedding | PPMissingLayer
+         if get_pp_group().is_first_rank:
+             self.embed_tokens = VocabParallelEmbedding(
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa.py b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
+index a404d5e..d8d636f 100644
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa.py
+@@ -724,6 +724,7 @@ def qsa_sparse_paged_attention(
+     output_gate: torch.Tensor | None = None,
+     return_lse: bool = False,
+     valid_counts: torch.Tensor | None = None,
++    config_selection_width: int | None = None,
+ ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+     """Run sparse GQA directly over paged BF16 or FP8-e4m3 K/V caches.
+ 
+@@ -838,8 +839,13 @@ def qsa_sparse_paged_attention(
+         selection_width = indices.shape[1]
+     group_size = q.shape[1] // k_cache.shape[2]
+     block_m = triton.next_power_of_2(group_size)
++    # Compact rank-local buffers keep the full-width split-K partition.
+     block_n, partial_warps, num_tiles, num_splits = _select_config(
+-        q.shape[0], k_cache.shape[2], use_prefill_config, selection_width, is_fp8
++        q.shape[0],
++        k_cache.shape[2],
++        use_prefill_config,
++        config_selection_width or selection_width,
++        is_fp8,
+     )
+ 
+     # Split=1 writes output directly and compiles out all workspace accesses.
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_dcp.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_dcp.py
+index 3434d21..6e14d7d 100644
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa_dcp.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_dcp.py
+@@ -19,6 +19,7 @@ def _qsa_localize_dcp_kernel(
+     RANK: tl.constexpr,
+     INTERLEAVE: tl.constexpr,
+     SELECTION_WIDTH: tl.constexpr,
++    LOCAL_SELECTION_WIDTH: tl.constexpr,
+     BLOCK_W: tl.constexpr,
+ ) -> None:
+     row = tl.program_id(0)
+@@ -40,9 +41,15 @@ def _qsa_localize_dcp_kernel(
+     dest = tl.cumsum(owned.to(tl.int32), axis=0) - 1
+     kept = tl.sum(owned.to(tl.int32), axis=0)
+ 
+-    tl.store(dst + columns, -1, mask=in_range & (columns >= kept))
+-    tl.store(dst + dest, local, mask=owned)
+-    tl.store(dst + SELECTION_WIDTH, kept)
++    if LOCAL_SELECTION_WIDTH < SELECTION_WIDTH:
++        tl.device_assert(
++            kept <= LOCAL_SELECTION_WIDTH, "QSA DCP selection exceeds local width"
++        )
++    tl.store(
++        dst + columns, -1, mask=(columns < LOCAL_SELECTION_WIDTH) & (columns >= kept)
++    )
++    tl.store(dst + dest, local, mask=owned & (dest < LOCAL_SELECTION_WIDTH))
++    tl.store(dst + LOCAL_SELECTION_WIDTH, kept)
+ 
+ 
+ def _qsa_localize_dcp_indices_cpu(
+@@ -60,6 +67,8 @@ def _qsa_localize_dcp_indices_cpu(
+             for g in selected
+             if g >= 0 and (g // interleave) % dcp_world_size == dcp_rank
+         ]
++        if len(local) >= out.shape[1]:
++            raise ValueError("QSA DCP selection exceeds local width")
+         out[row].fill_(-1)
+         if local:
+             out[row, : len(local)] = torch.tensor(
+@@ -75,12 +84,12 @@ def qsa_localize_dcp_indices(
+     dcp_world_size: int,
+     dcp_rank: int,
+     cp_kv_cache_interleave_size: int,
++    *,
++    local_selection_width: int | None = None,
+ ) -> torch.Tensor:
+     """Copy the selection ids this rank owns into local slots."""
+     if packed_indices.ndim != 2:
+         raise ValueError("QSA packed indices must be two-dimensional")
+-    if out.shape != packed_indices.shape:
+-        raise ValueError("QSA localized output must match the selection shape")
+     if out.dtype != packed_indices.dtype:
+         raise ValueError("QSA localized output must match the selection dtype")
+     rows, width_plus_count = packed_indices.shape
+@@ -90,7 +99,16 @@ def qsa_localize_dcp_indices(
+         raise ValueError("QSA DCP rank is outside the world")
+     if cp_kv_cache_interleave_size <= 0:
+         raise ValueError("QSA DCP interleave must be positive")
++    selection_width = width_plus_count - 1
++    if local_selection_width is None:
++        local_selection_width = selection_width
++    if not 0 < local_selection_width <= selection_width:
++        raise ValueError("QSA local selection width must fit the input width")
++    if out.shape != (rows, local_selection_width + 1):
++        raise ValueError("QSA localized output must match the selection shape")
+     if dcp_world_size <= 1:
++        if local_selection_width != selection_width:
++            raise ValueError("QSA cannot compact rank-local indices without DCP")
+         out.copy_(packed_indices)
+         return out
+     if rows == 0:
+@@ -104,7 +122,6 @@ def qsa_localize_dcp_indices(
+             cp_kv_cache_interleave_size,
+         )
+ 
+-    selection_width = width_plus_count - 1
+     _qsa_localize_dcp_kernel[(rows,)](
+         packed_indices,
+         out,
+@@ -115,7 +132,9 @@ def qsa_localize_dcp_indices(
+         RANK=dcp_rank,
+         INTERLEAVE=cp_kv_cache_interleave_size,
+         SELECTION_WIDTH=selection_width,
++        LOCAL_SELECTION_WIDTH=local_selection_width,
+         BLOCK_W=triton.next_power_of_2(max(selection_width, 1)),
++        debug=local_selection_width < selection_width,
+     )
+     return out
+ 
+@@ -140,6 +159,7 @@ def warmup_qsa_localize_dcp_indices(
+         RANK=dcp_rank,
+         INTERLEAVE=cp_kv_cache_interleave_size,
+         SELECTION_WIDTH=selection_width,
++        LOCAL_SELECTION_WIDTH=selection_width,
+         BLOCK_W=triton.next_power_of_2(max(selection_width, 1)),
+         grid=(16,),
+     )
+diff --git a/vllm/models/qwen4_exp/nvidia/qsa.py b/vllm/models/qwen4_exp/nvidia/qsa.py
+index a8ea743..a50ddbb 100644
+--- a/vllm/models/qwen4_exp/nvidia/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa.py
+@@ -354,11 +354,12 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
+     def _localize_dcp_indices(
+         self, topk_buffer: torch.Tensor, num_tokens: int
+     ) -> torch.Tensor:
+-        if (
+-            self._dcp_local_indices is None
+-            or self._dcp_local_indices.shape != topk_buffer.shape
+-        ):
+-            self._dcp_local_indices = torch.empty_like(topk_buffer)
++        selection_width = topk_buffer.shape[1] - 1
++        if self.index_group is not None:
++            selection_width = self.index_group.cache(0).runtime.selection_width
++        shape = (topk_buffer.shape[0], selection_width + 1)
++        if self._dcp_local_indices is None or self._dcp_local_indices.shape != shape:
++            self._dcp_local_indices = topk_buffer.new_empty(shape)
+         from .ops.qsa_dcp import qsa_localize_dcp_indices
+ 
+         return qsa_localize_dcp_indices(
+@@ -367,6 +368,7 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
+             self.dcp_world_size,
+             self.dcp_rank,
+             self.cp_kv_cache_interleave_size,
++            local_selection_width=selection_width,
+         )
+ 
+     def forward(
+@@ -603,6 +605,11 @@ class Qwen4ExpQSAImpl(AttentionImplBase[Qwen4ExpQSAMetadata]):
+             v_scale=v_scale,
+             return_lse=True,
+             valid_counts=valid_counts,
++            config_selection_width=(
++                self.index_group.logical_topk_indices.shape[1]
++                if self.index_group is not None
++                else None
++            ),
+         )
+         merged = cast(
+             torch.Tensor,
+diff --git a/vllm/v1/hisparse/runtime.py b/vllm/v1/hisparse/runtime.py
+index 197d1c0..4308a0d 100644
+--- a/vllm/v1/hisparse/runtime.py
++++ b/vllm/v1/hisparse/runtime.py
+@@ -147,6 +147,7 @@ class ResolvedHiSparseConfig:
+     # verification row's top-k.
+     max_union_rows: int
+     eager_host_mirror: bool = True
++    local_top_k: int | None = None
+ 
+     @classmethod
+     def from_vllm_config(
+@@ -217,6 +218,7 @@ class ResolvedHiSparseConfig:
+             device_buffer_size=device_buffer_size,
+             max_union_rows=max_union_rows,
+             eager_host_mirror=config.eager_host_mirror,
++            local_top_k=local_top_k if local_top_k < model_top_k else None,
+         )
+ 
+ 
+@@ -705,6 +707,7 @@ class HiSparseRuntime:
+         # block table and need not be contiguous in the shared slab.
+         self.region_stride = config.device_buffer_size
+         self.max_union_rows = config.max_union_rows
++        self.selection_width = config.local_top_k or config.top_k
+         if self.device.type == "cuda":
+             _check_residency_shared_memory(self.device, config)
+ 
+@@ -721,7 +724,7 @@ class HiSparseRuntime:
+                 max_num_reqs,
+                 self.region_stride,
+                 max_swap_rows or max_num_reqs,
+-                config.top_k,
++                self.selection_width,
+                 copy_stream,
+                 logical_topk_ready,
+             )

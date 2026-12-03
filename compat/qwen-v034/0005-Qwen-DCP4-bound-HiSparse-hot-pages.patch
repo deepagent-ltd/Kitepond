@@ -1,0 +1,77 @@
+diff --git a/vllm/v1/hisparse/runtime.py b/vllm/v1/hisparse/runtime.py
+index 82a25d0..197d1c0 100644
+--- a/vllm/v1/hisparse/runtime.py
++++ b/vllm/v1/hisparse/runtime.py
+@@ -40,6 +40,36 @@ HiSparseTopKResult: TypeAlias = torch.Tensor | tuple[torch.Tensor, torch.Tensor]
+ # trtllm-gen sparse MLA reads up to ~250 rows from the start of its KV cache
+ # whatever the cache's size: https://github.com/flashinfer-ai/flashinfer/issues/6484
+ _MIN_STAGED_PREFILL_KV_ROWS = 256
++_QWEN_QSA_DCP4_PAGE_SIZE = 832
++_QWEN_QSA_DCP4_HOT_ROWS = 4 * _QWEN_QSA_DCP4_PAGE_SIZE
++
++
++def _qwen_qsa_dcp4_local_top_k(
++    vllm_config: VllmConfig, model_top_k: int, max_query_len: int
++) -> int:
++    """Return the local QSA bound for the four-page MTP3 candidate."""
++    if model_top_k != 2051 or max_query_len != 4:
++        return model_top_k
++
++    model_config = vllm_config.model_config
++    text_config = getattr(model_config, "hf_text_config", None)
++    parallel_config = vllm_config.parallel_config
++    speculative_config = vllm_config.speculative_config
++    if not (
++        getattr(text_config, "model_type", None) in ("qwen4_exp_text", "qwen4_exp_mtp")
++        and getattr(text_config, "indexer_budget", None) == 2048
++        and getattr(text_config, "indexer_compress_ratio", None) == 4
++        and parallel_config.decode_context_parallel_size == 4
++        and parallel_config.cp_kv_cache_interleave_size == 1
++        and speculative_config is not None
++        and speculative_config.method == "mtp"
++        and speculative_config.num_speculative_tokens == 3
++    ):
++        return model_top_k
++
++    # QSA expands each selected four-token group and its open causal tail.
++    # DCP4 round-robin keeps one row per group and at most one tail row per rank.
++    return 2048 // 4 + 1
+ 
+ 
+ def is_hisparse_decode_batch(attn_metadata: Any | None) -> bool:
+@@ -130,10 +160,24 @@ class ResolvedHiSparseConfig:
+             return None
+ 
+         max_query_len = max_decode_query_len(vllm_config)
+-        min_device_buffer_size = max_query_len * model_top_k
++        configured_size = config.device_buffer_size
++        local_top_k = model_top_k
++        if configured_size == _QWEN_QSA_DCP4_HOT_ROWS:
++            local_top_k = _qwen_qsa_dcp4_local_top_k(
++                vllm_config, model_top_k, max_query_len
++            )
++            if local_top_k < model_top_k and block_size not in (
++                None,
++                _QWEN_QSA_DCP4_PAGE_SIZE,
++            ):
++                raise ValueError(
++                    "Qwen QSA DCP4 four-page hot cache requires "
++                    f"{_QWEN_QSA_DCP4_PAGE_SIZE} rows per page, got {block_size}."
++                )
++        max_union_rows = max_query_len * local_top_k
++        min_device_buffer_size = max(model_top_k, max_union_rows)
+         # Retain the worst-case union of every speculative step's top-k and
+         # leave one additional top-k of LRU slack.
+-        configured_size = config.device_buffer_size
+         if configured_size is None:
+             device_buffer_size = (max_query_len + 1) * model_top_k
+         else:
+@@ -171,7 +215,7 @@ class ResolvedHiSparseConfig:
+         return cls(
+             top_k=model_top_k,
+             device_buffer_size=device_buffer_size,
+-            max_union_rows=min_device_buffer_size,
++            max_union_rows=max_union_rows,
+             eager_host_mirror=config.eager_host_mirror,
+         )
+ 
