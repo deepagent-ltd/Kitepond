@@ -1,0 +1,474 @@
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py
+index 778fdd1..97b54d0 100644
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py
+@@ -20,6 +20,66 @@ from vllm.triton_utils import tl, triton
+ from vllm.utils.math_utils import cdiv
+ 
+ 
++@triton.jit(do_not_specialize=["num_rows", "source_rows"])
++def _gather_nvfp4_resident_rows_kernel(
++    src,
++    dst,
++    row_ids,
++    num_rows,
++    source_rows,
++    PAGE_SIZE: tl.constexpr,
++    BLOCK_STRIDE: tl.constexpr,
++    ROW_WORDS: tl.constexpr,
++    ROW_TILE: tl.constexpr,
++    WORD_TILE: tl.constexpr,
++):
++    row = tl.program_id(0) * ROW_TILE + tl.arange(0, ROW_TILE)
++    source_row = tl.load(row_ids + row, row < num_rows, other=-1)
++    valid = (source_row >= 0) & (source_row < source_rows)
++    if tl.sum(valid.to(tl.int32), axis=0) > 0:
++        word = tl.arange(0, WORD_TILE)
++        source_offset = (
++            (source_row // PAGE_SIZE).to(tl.int64) * BLOCK_STRIDE
++            + (source_row % PAGE_SIZE) * ROW_WORDS
++        )
++        keep = valid[:, None] & (word[None, :] < ROW_WORDS)
++        payload = tl.load(src + source_offset[:, None] + word[None, :], keep, 0)
++        destination_offset = row.to(tl.int64) * ROW_WORDS
++        tl.store(dst + destination_offset[:, None] + word[None, :], payload, keep)
++
++
++def gather_nvfp4_resident_rows(
++    source: torch.Tensor, destination: torch.Tensor, row_ids: torch.Tensor
++) -> None:
++    """Write packed resident rows directly into their staging positions.
++
++    The native host gather fills the misses on the same stream. Positions
++    outside the staging plan are never referenced by the page table.
++    """
++    assert source.dtype == destination.dtype == torch.uint8
++    assert source.stride(1) == source.shape[2] == destination.shape[1]
++    assert destination.is_contiguous() and row_ids.is_contiguous()
++    assert row_ids.dtype == torch.int32 and row_ids.shape == (destination.shape[0],)
++    if not row_ids.numel():
++        return
++    src = source.view(torch.int32)
++    dst = destination.view(torch.int32)
++    row_words = dst.shape[1]
++    row_tile = 16
++    _gather_nvfp4_resident_rows_kernel[(cdiv(row_ids.numel(), row_tile),)](
++        src,
++        dst,
++        row_ids,
++        row_ids.numel(),
++        source.shape[0] * source.shape[1],
++        PAGE_SIZE=source.shape[1],
++        BLOCK_STRIDE=src.stride(0),
++        ROW_WORDS=row_words,
++        ROW_TILE=row_tile,
++        WORD_TILE=triton.next_power_of_2(row_words),
++    )
++
++
+ @triton.jit
+ def _e2m1_to_fp16(packed):
+     """fp16 of the low (even-dim) and high (odd-dim) E2M1 nibble of each byte."""
+@@ -104,6 +164,8 @@ def _qsa_nvfp4_splitk_kernel(
+     num_requests,
+     BLOCK_TOPK: tl.constexpr,
+     COMPRESS_RATIO: tl.constexpr,
++    PHYSICAL_SLOTS: tl.constexpr,
++    PHYSICAL_BLOCK_STRIDE_ROWS: tl.constexpr,
+     PAGE_SIZE: tl.constexpr,
+     PAGE_TABLE_WIDTH: tl.constexpr,
+     GROUP_SIZE: tl.constexpr,
+@@ -123,10 +185,13 @@ def _qsa_nvfp4_splitk_kernel(
+     split_id = tl.program_id(2)
+     if launch_pdl:
+         tl.extra.cuda.gdc_wait()
+-    request = tl.load(token_to_req_ptr + row)
+-    safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
+     position = tl.load(positions_ptr + row)
+-    valid_count = qsa_selection_count(position, BLOCK_TOPK, COMPRESS_RATIO)
++    # A HiSparse row can contain holes. Its valid-entry count is not the
++    # column of its last selected token.
++    selection_extent = qsa_selection_count(position, BLOCK_TOPK, COMPRESS_RATIO)
++    if not PHYSICAL_SLOTS:
++        request = tl.load(token_to_req_ptr + row)
++        safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
+ 
+     head_offsets = tl.arange(0, BLOCK_M)
+     pair_offsets = tl.arange(0, HALF)
+@@ -151,34 +216,51 @@ def _qsa_nvfp4_splitk_kernel(
+ 
+     k_head_ptr = k_cache_ptr + kv_head * stride_kv_head
+     v_head_ptr = v_cache_ptr + kv_head * stride_kv_head
+-    for tile in range(split_id, tl.cdiv(valid_count, BLOCK_N), NUM_SPLITS):
+-        selected_token = qsa_selected_tokens(
+-            block_ids_ptr + row * stride_block_ids_row,
+-            position,
+-            tile * BLOCK_N + column_offsets,
+-            BLOCK_TOPK,
+-            COMPRESS_RATIO,
+-        )
+-        safe_token = tl.maximum(selected_token, 0)
+-        selected_page = safe_token // PAGE_SIZE
+-        valid = (
+-            (request >= 0)
+-            & (request < num_requests)
+-            & (selected_token >= 0)
+-            & (selected_page < PAGE_TABLE_WIDTH)
+-        )
+-        physical_page = tl.load(
+-            block_table_ptr
+-            + safe_request * stride_table_req
+-            + tl.minimum(selected_page, PAGE_TABLE_WIDTH - 1),
+-            mask=valid,
+-            other=-1,
+-        )
+-        valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
++    for tile in range(split_id, tl.cdiv(selection_extent, BLOCK_N), NUM_SPLITS):
++        columns = tile * BLOCK_N + column_offsets
++        if PHYSICAL_SLOTS:
++            slot = tl.load(
++                block_ids_ptr + row * stride_block_ids_row + columns,
++                mask=columns < selection_extent,
++                other=-1,
++            )
++            safe_slot = tl.maximum(slot, 0)
++            physical_page = safe_slot // PHYSICAL_BLOCK_STRIDE_ROWS
++            page_offset = safe_slot % PHYSICAL_BLOCK_STRIDE_ROWS
++            valid = (
++                (slot >= 0)
++                & (physical_page < num_cache_blocks)
++                & (page_offset < PAGE_SIZE)
++            )
++        else:
++            selected_token = qsa_selected_tokens(
++                block_ids_ptr + row * stride_block_ids_row,
++                position,
++                columns,
++                BLOCK_TOPK,
++                COMPRESS_RATIO,
++            )
++            safe_token = tl.maximum(selected_token, 0)
++            selected_page = safe_token // PAGE_SIZE
++            page_offset = safe_token % PAGE_SIZE
++            valid = (
++                (request >= 0)
++                & (request < num_requests)
++                & (selected_token >= 0)
++                & (selected_page < PAGE_TABLE_WIDTH)
++            )
++            physical_page = tl.load(
++                block_table_ptr
++                + safe_request * stride_table_req
++                + tl.minimum(selected_page, PAGE_TABLE_WIDTH - 1),
++                mask=valid,
++                other=-1,
++            )
++            valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
+         # int64: the block stride spans every layer of the KV pool.
+         token_offset = (
+             tl.maximum(physical_page, 0).to(tl.int64) * stride_kv_block
+-            + (safe_token % PAGE_SIZE) * stride_kv_token
++            + page_offset * stride_kv_token
+         )
+         key_even, key_odd = _load_qat_rows(k_head_ptr + token_offset, valid, HEAD_DIM)
+         value_even, value_odd = _load_qat_rows(
+@@ -286,6 +368,7 @@ def _launch(
+     gate,
+     config: tuple[int, int],
+     warmup: bool = False,
++    physical_slots: bool = False,
+ ) -> None:
+     """Run (or, with TritonWarmupTensor inputs and `warmup`, only compile) the
+     split-K kernel and its merge."""
+@@ -309,6 +392,7 @@ def _launch(
+         return functools.partial(kernel.warmup, grid=grid) if warmup else kernel[grid]
+ 
+     use_pdl = NUM_SPLITS > 1 and current_platform.is_arch_support_pdl()
++    block_topk = block_ids.shape[1] // compress_ratio if physical_slots else block_ids.shape[1]
+     launcher(_qsa_nvfp4_splitk_kernel, (num_rows, num_kv_heads, NUM_SPLITS))(
+         q,
+         k,
+@@ -334,8 +418,10 @@ def _launch(
+         num_rows,
+         k.shape[0],
+         table.shape[0],
+-        BLOCK_TOPK=block_ids.shape[1],
++        BLOCK_TOPK=block_topk,
+         COMPRESS_RATIO=compress_ratio,
++        PHYSICAL_SLOTS=physical_slots,
++        PHYSICAL_BLOCK_STRIDE_ROWS=k.stride(0) // k.stride(1) if physical_slots else 0,
+         PAGE_SIZE=k.shape[1],
+         PAGE_TABLE_WIDTH=table.shape[1],
+         GROUP_SIZE=GROUP_SIZE,
+@@ -381,13 +467,20 @@ def qsa_nvfp4_triton(
+     compress_ratio: int,
+     out: torch.Tensor,
+     gate: torch.Tensor,
++    *,
++    physical_slots: bool = False,
+ ) -> None:
+-    """NVFP4 QSA paged attention with the Triton split-K kernel."""
++    """Attend to logical QSA blocks or to HiSparse's resolved physical slots."""
+     assert k.stride() == v.stride() and k.stride(3) == 1
+-    assert positions.dtype == torch.int64
++    assert positions.dtype == torch.int64 and positions.stride(0) == 1
++    if physical_slots:
++        assert k.stride(0) % k.stride(1) == 0
++        selection_width = block_ids.shape[1]
++        assert selection_width % compress_ratio == compress_ratio - 1
++    else:
++        selection_width = qsa_selection_width(block_ids.shape[1], compress_ratio)
+     if not q.shape[0]:
+         return
+-    selection_width = qsa_selection_width(block_ids.shape[1], compress_ratio)
+     config = _launch_config(q.shape[0], k.shape[2], selection_width)
+     gate = gate.view_as(q)
+     _launch(
+@@ -402,6 +495,7 @@ def qsa_nvfp4_triton(
+         out,
+         gate,
+         config,
++        physical_slots=physical_slots,
+     )
+ 
+ 
+diff --git a/vllm/models/qwen4_exp/nvidia/qsa.py b/vllm/models/qwen4_exp/nvidia/qsa.py
+index f92fa9d..ac526fa 100644
+--- a/vllm/models/qwen4_exp/nvidia/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa.py
+@@ -83,7 +83,7 @@ from .ops.qsa_nvfp4 import (
+     qsa_nvfp4_primts_attention,
+     qsa_store_nvfp4_cache,
+ )
+-from .ops.qsa_nvfp4_triton import qsa_nvfp4_triton
++from .ops.qsa_nvfp4_triton import gather_nvfp4_resident_rows, qsa_nvfp4_triton
+ from .qsa_hisparse import (
+     Qwen4ExpQSAHiSparseMetadata,
+     Qwen4ExpQSAHiSparseMetadataBuilder,
+@@ -455,14 +455,20 @@ class Qwen4ExpQSAImpl(
+             nvfp4_kv_cache_full_dim(head_size) if self.is_nvfp4 else head_size
+         )
+         self.index_group = index_group
++        if (
++            self.is_nvfp4
++            and index_group is not None
++            and not current_platform.is_device_capability(120)
++        ):
++            raise NotImplementedError("QSA NVFP4 HiSparse requires SM120")
+         if self.is_nvfp4 and index_group is not None:
+-            raise NotImplementedError("QSA NVFP4 does not support HiSparse")
++            index_group.cache(0).runtime.gather_resident_rows = gather_nvfp4_resident_rows
+ 
+     def kv_view(self, rows: torch.Tensor) -> torch.Tensor:
+         """View `[blocks, block_size, row_width]` rows as this impl's KV cache."""
+-        return rows.unflatten(-1, (self.num_kv_heads, 2 * self.head_size)).transpose(
+-            1, 2
+-        )
++        return rows.unflatten(
++            -1, (self.num_kv_heads, 2 * self.cache_head_size)
++        ).transpose(1, 2)
+ 
+     def do_kv_cache_update(
+         self,
+@@ -518,7 +524,7 @@ class Qwen4ExpQSAImpl(
+         token_to_req = token_to_req[:num_tokens]
+         out = output[:num_tokens]
+         output_gate = output_gate[:num_tokens]
+-        if self.is_nvfp4:
++        if self.is_nvfp4 and self.index_group is None:
+             nvidia_metadata = cast(Qwen4ExpQSANvidiaMetadata, attn_metadata)
+             key_cache, value_cache = kv_cache.transpose(1, 2).split(
+                 self.cache_head_size, dim=-1
+@@ -677,7 +683,25 @@ class Qwen4ExpQSAImpl(
+     ) -> None:
+         if query.shape[0] == 0:
+             return
+-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
++        key_cache, value_cache = kv_cache.transpose(1, 2).split(
++            self.cache_head_size, dim=-1
++        )
++        if self.is_nvfp4:
++            assert positions is not None
++            qsa_nvfp4_triton(
++                query,
++                key_cache,
++                value_cache,
++                selected_indices,
++                block_table,
++                token_to_req,
++                positions,
++                layer.indexer.compress_ratio,
++                output,
++                output_gate,
++                physical_slots=valid_counts is not None,
++            )
++            return
+         k_scale = v_scale = None
+         if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
+             # The cache is allocated as uint8; on sm_89+ reinterpret the e4m3
+@@ -869,16 +893,25 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+         self.kv_cache = torch.tensor([])
+         set_default_quant_scales(self, register_buffer=True)
+ 
++        cache_head_size = (
++            nvfp4_kv_cache_full_dim(self.head_dim)
++            if self.kv_cache_dtype == "nvfp4"
++            else self.head_dim
++        )
+         index_group = build_qsa_hisparse_index_group(
+             vllm_config,
+             config.indexer_budget // config.indexer_compress_ratio,
+             config.indexer_compress_ratio,
+-            row_width=self.num_kv_heads * 2 * self.head_dim,
++            row_width=self.num_kv_heads * 2 * cache_head_size,
+             kv_cache_dtype=self.kv_cache_dtype,
+             device=topk_indices_buffer.device,
+         )
+         self.index_group = index_group
+         self.hisparse_cache = index_group.cache(0) if index_group else None
++        if self.hisparse_cache is not None and self.kv_cache_dtype == "nvfp4":
++            self.hisparse_cache.runtime.prefill_staging_context_tokens = (
++                vllm_config.model_config.max_model_len
++            )
+         self.attn_backend = (
+             Qwen4ExpQSAHiSparseBackend if index_group else Qwen4ExpQSABackend
+         )
+diff --git a/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py b/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
+index a3a63a8..2cf0aa4 100644
+--- a/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
+@@ -281,6 +281,7 @@ def run_hisparse_qsa_attention(
+             use_prefill_config,
+             out[:num_decode_tokens],
+             output_gate[:num_decode_tokens],
++            positions=positions[:num_decode_tokens] if impl.is_nvfp4 else None,
+             valid_counts=valid_counts,
+         )
+     if num_decode_tokens < num_tokens:
+diff --git a/vllm/v1/hisparse/layout.py b/vllm/v1/hisparse/layout.py
+index 3f6edfd..5d362f1 100644
+--- a/vllm/v1/hisparse/layout.py
++++ b/vllm/v1/hisparse/layout.py
+@@ -120,7 +120,19 @@ def _lay_out_hisparse_groups(
+     )
+     if not block_bytes or vllm_config.cache_config.kv_cache_layout is None:
+         return groups
+-    if _pool_bytes_per_block(vllm_config, groups) == block_bytes:
++    parallel = vllm_config.parallel_config
++    pack_qwen4 = (
++        vllm_config.cache_config.cache_dtype == "nvfp4"
++        and (
++            parallel.tensor_parallel_size,
++            parallel.data_parallel_size,
++            parallel.decode_context_parallel_size,
++        ) == (1, 1, 1)
++        and getattr(vllm_config.model_config, "architecture", None)
++        == "Qwen4MoeForConditionalGeneration"
++        and vllm_config.cache_config.get_resolved_kv_cache_layout().is_block_outermost
++    )
++    if not pack_qwen4 and _pool_bytes_per_block(vllm_config, groups) == block_bytes:
+         return groups
+     other_groups = [
+         group for group in groups if group.role is not KVCacheGroupRole.HISPARSE_INDEXER
+@@ -135,17 +147,51 @@ def _lay_out_hisparse_groups(
+             spread_indexer_pages=True,
+         ),
+     ]
+-    return min(
+-        candidates,
+-        key=lambda groups: (
+-            _pool_bytes_per_block(vllm_config, groups)
+-            * sum(
+-                group.max_allocated_blocks_per_request(vllm_config)
+-                for group in groups
+-                if not group.host_resident
++    def request_bytes(candidate: list[KVCacheGroup]) -> int:
++        blocks = sum(
++            group.max_allocated_blocks_per_request(vllm_config)
++            for group in candidate
++            if not group.host_resident
++        )
++        return _pool_bytes_per_block(vllm_config, candidate) * blocks
++
++    if pack_qwen4:
++        source, indexer = _partition_hisparse_specs(
++            {name: lc.spec for name, lc in sparse_layers.items()}
++        )
++        source_sizes = {spec.page_size_bytes for spec in source.values()}
++        regular_blocks = sum(
++            group.max_allocated_blocks_per_request(vllm_config)
++            for group in regular_groups
++        )
++        if (
++            len(source_sizes) == 1
++            and all(spec.is_index_group_leader for spec in source.values())
++            and regular_blocks
++        ):
++            # Wider pool blocks can hold another indexer page or another QSA
++            # layer. Between those boundaries the same groups need blocks, so
++            # test only the exact packing thresholds.
++            bound = min(map(request_bytes, candidates)) // regular_blocks
++            index_page = sum(spec.page_size_bytes for spec in indexer.values())
++            source_page = next(iter(source_sizes))
++            thresholds = set()
++            for size in (index_page, source_page):
++                thresholds.update(range(cdiv(block_bytes, size) * size, bound + 1, size))
++            candidates.extend(
++                _fill_hisparse_groups(vllm_config, sparse_layers, regular_groups, size)
++                for size in sorted(thresholds)
+             )
+-        ),
+-    )
++    chosen = min(candidates, key=request_bytes)
++    if pack_qwen4:
++        logger.info_once(
++            "Qwen4 TP1 HiSparse page packing: %d candidate layouts, "
++            "%d -> %d GPU bytes per admitted request.",
++            len(candidates),
++            request_bytes(groups),
++            request_bytes(chosen),
++        )
++    return chosen
+ 
+ 
+ def get_hisparse_host_pool_bytes(vllm_config: VllmConfig) -> int:
+diff --git a/vllm/v1/hisparse/runtime.py b/vllm/v1/hisparse/runtime.py
+index 6dc2d74..9eaf616 100644
+--- a/vllm/v1/hisparse/runtime.py
++++ b/vllm/v1/hisparse/runtime.py
+@@ -680,6 +680,8 @@ class HiSparseRuntime:
+     ) -> None:
+         self.backend = get_hisparse_backend()
+         self.backend.check_available()
++        self.gather_resident_rows = self.backend.gather_resident_rows
++        self.prefill_staging_context_tokens: int | None = None
+         self.max_num_reqs = max_num_reqs
+         self.row_width = row_width
+         self.kv_dtype = kv_dtype
+@@ -825,13 +827,24 @@ class HiSparseRuntime:
+ 
+         num_blocks = plan.row_ids.shape[1] // plan.block_size
+         min_blocks = cdiv(_MIN_STAGED_PREFILL_KV_ROWS, plan.block_size)
++        allocated_blocks = max(num_blocks, min_blocks)
++        if self.prefill_staging_context_tokens is not None:
++            # The remap reserves one extra null page. Reuse allocation sizes
++            # as a long prefill grows, without padding its maximum extent.
++            max_context_blocks = cdiv(
++                self.prefill_staging_context_tokens, plan.block_size
++            ) + 1
++            if allocated_blocks < max_context_blocks:
++                allocated_blocks = min(
++                    max_context_blocks, 1 << (allocated_blocks - 1).bit_length()
++                )
+         staged = torch.empty(
+-            (max(num_blocks, min_blocks), plan.block_size, row_width),
++            (allocated_blocks, plan.block_size, row_width),
+             dtype=kv_cache.dtype,
+             device=plan.block_table.device,
+         )[:num_blocks]
+         if plan.gpu_row_ids is not None and resident_cache is not None:
+-            self.backend.gather_resident_rows(
++            self.gather_resident_rows(
+                 resident_cache, staged.view(-1, row_width), plan.gpu_row_ids[0]
+             )
+         self.cache_ops.hisparse_gather_plan(

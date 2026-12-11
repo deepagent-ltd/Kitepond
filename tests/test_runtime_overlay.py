@@ -10,9 +10,10 @@ from zipfile import ZipFile
 
 from kitepond.checkpoints import CheckpointKind
 from kitepond.runtime import (
-    _uses_native_qwen_runtime,
+    _serve_checkpoint_kind,
     assemble_tree,
     file_sha256,
+    serve,
     verify_base,
 )
 from kitepond.ops.cli import main
@@ -43,8 +44,27 @@ class RuntimeDispatchTests(TestCase):
             "kitepond.runtime.inspect_checkpoint",
             return_value=SimpleNamespace(kind=CheckpointKind.QWEN38_FLASH_FP8),
         ) as checkpoint:
-            self.assertTrue(_uses_native_qwen_runtime(["--enable", model, "-tp", "8"]))
+            self.assertEqual(
+                _serve_checkpoint_kind(["--enable", model, "-tp", "8"]),
+                CheckpointKind.QWEN38_FLASH_FP8,
+            )
             checkpoint.assert_called_once_with(Path(model))
+
+    def test_qwen4_serve_uses_the_isolated_v035_runtime(self):
+        with (
+            TemporaryDirectory() as model,
+            patch("kitepond.runtime.inspect_checkpoint", return_value=SimpleNamespace(
+                kind=CheckpointKind.QWEN4_35B_NVFP4,
+            )),
+            patch("kitepond.models.qwen435b.runtime.assemble_qwen4_runtime") as assemble,
+            patch("kitepond.runtime._run_vllm", return_value=0) as run,
+        ):
+            argv = [model, "--enable", "-tp", "1"]
+            self.assertEqual(serve(argv), 0)
+            assemble.assert_called_once()
+            (overlay,) = assemble.call_args.args
+            run.assert_called_once_with(argv, overlay)
+            self.assertFalse(overlay.exists())
 
     def test_nonleading_model_uses_the_native_parser(self):
         with (
@@ -61,7 +81,10 @@ class RuntimeDispatchTests(TestCase):
                 ["--port=8000", model, "--served-model-name=--enable"],
             ):
                 with self.subTest(argv=argv):
-                    self.assertTrue(_uses_native_qwen_runtime(["--enable", *argv]))
+                    self.assertEqual(
+                        _serve_checkpoint_kind(["--enable", *argv]),
+                        CheckpointKind.QWEN38_FLASH_FP8,
+                    )
                     parse.assert_called_with(argv)
                     checkpoint.assert_called_with(Path(model))
 

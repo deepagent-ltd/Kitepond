@@ -24,3 +24,4 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 kitepond = ["v034-runtime.zip", "qwen-runtime.zip", "qwen-runtime.json"]
+"kitepond.models.qwen435b" = ["*.patch"]

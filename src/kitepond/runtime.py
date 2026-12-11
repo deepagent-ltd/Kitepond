@@ -306,19 +306,27 @@ def _serve_model(args: list[str]) -> str | None:
     return parse_serve_model(native)
 
 
-def _uses_native_qwen_runtime(args: list[str]) -> bool:
+def _serve_checkpoint_kind(args: list[str]) -> CheckpointKind | None:
     selected = _serve_model(args)
     if not selected:
-        return False
+        return None
     model = Path(selected).expanduser()
     if not model.is_dir():
-        return False
-    return inspect_checkpoint(model).kind == CheckpointKind.QWEN38_FLASH_FP8
+        return None
+    return inspect_checkpoint(model).kind
 
 
 def serve(args: list[str]) -> int:
     try:
-        if _uses_native_qwen_runtime(args):
+        kind = _serve_checkpoint_kind(args)
+        if kind == CheckpointKind.QWEN4_35B_NVFP4:
+            from kitepond.models.qwen435b.runtime import assemble_qwen4_runtime
+
+            with TemporaryDirectory(prefix="kitepond-qwen4-vllm-") as tmp:
+                overlay = Path(tmp)
+                assemble_qwen4_runtime(overlay)
+                return _run_vllm(args, overlay)
+        if kind == CheckpointKind.QWEN38_FLASH_FP8:
             package, native = _read_qwen_native()
             with ZipFile(QWEN_BUNDLE) as archive, TemporaryDirectory(
                 prefix="kitepond-qwen-vllm-"
