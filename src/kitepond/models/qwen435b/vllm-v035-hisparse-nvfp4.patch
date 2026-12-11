@@ -714,7 +714,7 @@ index f92fa9d..af1a5a6 100644
              Qwen4ExpQSAHiSparseBackend if index_group else Qwen4ExpQSABackend
          )
 diff --git a/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py b/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
-index a3a63a8..96269e6 100644
+index a3a63a8..71cbd9e 100644
 --- a/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
 +++ b/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
 @@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
@@ -801,20 +801,7 @@ index a3a63a8..96269e6 100644
                      first_request=num_decodes,
                  )
              )
-@@ -237,7 +258,11 @@ def run_hisparse_qsa_attention(
-     cache = group.cache(0)
-     num_tokens = query.shape[0]
-     num_decode_tokens = metadata.num_decode_tokens
--    if cache.all_context_pages_resident and num_decode_tokens < num_tokens:
-+    if (
-+        impl.dcp_world_size == 1
-+        and cache.all_context_pages_resident
-+        and num_decode_tokens < num_tokens
-+    ):
-         # The kernel resolves logical indices against the resident view.
-         state_indices = cache.runtime.request_state_indices
-         assert cache.view is not None and cache.block_table is not None
-@@ -262,6 +287,8 @@ def run_hisparse_qsa_attention(
+@@ -262,6 +283,8 @@ def run_hisparse_qsa_attention(
              positions[:num_decode_tokens],
              layer.indexer.compress_ratio,
              logical,
@@ -823,7 +810,7 @@ index a3a63a8..96269e6 100644
          )
          group.set_logical_topk_ready(0)
          physical, valid_counts = group.convert_logical_to_physical_topk(
-@@ -281,6 +308,7 @@ def run_hisparse_qsa_attention(
+@@ -281,6 +304,7 @@ def run_hisparse_qsa_attention(
              use_prefill_config,
              out[:num_decode_tokens],
              output_gate[:num_decode_tokens],
@@ -862,6 +849,53 @@ index 09d6a19..4484acb 100644
                      f"{g.manager_cls.__name__}."
                  )
          # Fine-grained hash hits require compatible cache managers in every
+diff --git a/vllm/v1/hisparse/coordinator.py b/vllm/v1/hisparse/coordinator.py
+index 3220792..12fb92e 100644
+--- a/vllm/v1/hisparse/coordinator.py
++++ b/vllm/v1/hisparse/coordinator.py
+@@ -838,6 +838,8 @@ class HiSparseCoordinator:
+         if not self.resident_managers or self.host_manager is None:
+             return ()
+         block_size = self.resident_managers[0].block_size
++        dcp_size = self.resident_managers[0].dcp_world_size
++        rows_per_page = block_size // dcp_size
+         mirrors: list[SparseKVRowMirror] = []
+         for request_id, num_computed_tokens, num_scheduled_tokens in requests:
+             host_blocks = self.host_manager.req_to_blocks.get(request_id)
+@@ -851,6 +853,11 @@ class HiSparseCoordinator:
+             while token_position < end_position:
+                 page_idx, row_offset = divmod(token_position, block_size)
+                 num_rows = min(block_size - row_offset, end_position - token_position)
++                # The scheduler describes a token interval shared by all ranks.
++                # For interleave=1 this envelope spans every rank's physical
++                # rows. The workers intersect it with their actual slot mapping.
++                first_row = row_offset // dcp_size
++                local_rows = cdiv(row_offset + num_rows, dcp_size) - first_row
+                 # A page without a GPU copy has no mirror source, and a page
+                 # without a host block has no destination. Skip just that page:
+                 # its neighbours in the window are still mirrorable, and a
+@@ -861,7 +868,7 @@ class HiSparseCoordinator:
+                     block = manager.get_resident_page(request_id, page_idx)
+                     if block is None:
+                         break
+-                    source_starts.append(block.block_id * block_size + row_offset)
++                    source_starts.append(block.block_id * rows_per_page + first_row)
+                 if len(source_starts) != len(self.resident_managers):
+                     token_position += num_rows
+                     continue
+@@ -876,10 +883,8 @@ class HiSparseCoordinator:
+                 mirrors.append(
+                     SparseKVRowMirror(
+                         source_starts=tuple(source_starts),
+-                        destination_start=(
+-                            host_block.block_id * block_size + row_offset
+-                        ),
+-                        num_rows=num_rows,
++                        destination_start=host_block.block_id * rows_per_page + first_row,
++                        num_rows=local_rows,
+                     )
+                 )
+                 token_position += num_rows
 diff --git a/vllm/v1/hisparse/layout.py b/vllm/v1/hisparse/layout.py
 index 3f6edfd..c78772b 100644
 --- a/vllm/v1/hisparse/layout.py

@@ -41,11 +41,15 @@ SOURCES = {
     ),
     "vllm/models/qwen4_exp/nvidia/qsa_hisparse.py": (
         "ee06f50b7b044d08b0fac2ab36c65e9e4fde1f1b125683f9c63fe88be361517b",
-        "e0980770f556ef904b96cda7fd608cfd12ae9772006118fe65a65e40e2f3add0",
+        "9dc18ce912d73e6f70563bed7e55aa781039793ac0f4c4b92e21786d7d4ebbf7",
     ),
     "vllm/v1/core/kv_cache_coordinator.py": (
         "6e82b81fda262db8ecb6dad86cd7beec2410349ffaaec296020e211145c902f1",
         "dfde46a4660dfe3e5ea1bd658f05ebd9937042aa8fc3e2399926af30117adcb9",
+    ),
+    "vllm/v1/hisparse/coordinator.py": (
+        "042a6087337fbe960a4ff2fd4cde199608505d4461a20e27c027a35d062d3575",
+        "cb98d33576c9e9c6b7d9df713f00c3eb199ccd3fb41e9b4955cc2039f00a1b27",
     ),
     "vllm/v1/hisparse/layout.py": (
         "a3cf287fc58b13ccfd53121d690785dac174ecd5b1d2cdc77ccb4dc7fa2a60a7",
