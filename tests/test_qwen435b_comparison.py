@@ -22,6 +22,18 @@ def run_result():
 
 
 class CompareRunsTests(unittest.TestCase):
+    def test_graph_replays_include_the_padded_long_prefill_tail(self):
+        graph_replays = runpy.run_path(str(SCRIPT))["graph_replays"]
+        prefill, long_prefill, long_decode = graph_replays(
+            "| 8192 | 8192 | 0 | PIECEWISE | 1 |",
+            "| 3904 | 4096 | 192 | PIECEWISE | 1 |\n"
+            "| 4 | 4 | 0 | FULL | 71 |\n"
+            "| 1 | 1 | 0 | PIECEWISE | 2 |",
+        )
+        self.assertEqual(prefill, [(8192, 8192, "PIECEWISE", 1)])
+        self.assertEqual(long_prefill, [(3904, 4096, "PIECEWISE", 1)])
+        self.assertEqual(long_decode, [(4, 4, "FULL", 71)])
+
     def compare(self, packed, *, strict=True):
         main = runpy.run_path(str(SCRIPT))["main"]
         argv = [str(SCRIPT), "stock", "packed"]

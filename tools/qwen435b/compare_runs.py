@@ -65,22 +65,38 @@ def nsight_replays(run):
     return graph_launch_counts(database)
 
 
+def graph_rows(log):
+    return [
+        (int(unpadded), int(padded), mode, int(count))
+        for unpadded, padded, mode, count in GRAPH_ROW.findall(log)
+    ]
+
+
+def graph_replays(prefill_log, long_log):
+    prefill = [
+        row for row in graph_rows(prefill_log)
+        if row[0] == 8192 and row[2] == "PIECEWISE"
+    ]
+    long_rows = graph_rows(long_log)
+    # The tail of a long prefill can use a 4096-token graph with fewer input rows.
+    long_prefill = [
+        row for row in long_rows
+        if row[0] > 4 and row[1] >= 4096 and row[2] in ("FULL", "PIECEWISE")
+    ]
+    long_decode = [row for row in long_rows if row[0] <= 4 and row[2] == "FULL"]
+    return prefill, long_prefill, long_decode
+
+
 def summarize(run, *, packed):
     server = (run / "server.log").read_text()
     cold = json.loads((run / "long-1m.json").read_text())
     warm = json.loads((run / "warm-1m.json").read_text())
     prefill = json.loads((run / "prefill-8192.json").read_text())
     graph = (run / "long-1m.log").read_text()
-    rows = [
-        (int(unpadded), int(padded), mode, int(count))
-        for unpadded, padded, mode, count in GRAPH_ROW.findall(graph)
-    ]
-    prefill_replays = [
-        row for row in rows if row[0] >= 4096 and row[2] in ("FULL", "PIECEWISE")
-    ]
-    decode_replays = [
-        row for row in rows if row[0] <= 4 and row[2] == "FULL"
-    ]
+    prefill_log = run / "prefill-8192.log"
+    prefill_8192_replays, prefill_replays, decode_replays = graph_replays(
+        prefill_log.read_text() if prefill_log.is_file() else "", graph
+    )
     retrieval = [
         json.loads(line)
         for line in (run / "retrieval-1m.jsonl").read_text().splitlines()
@@ -131,8 +147,10 @@ def summarize(run, *, packed):
         errors.append("Incorrect 1M request length")
     if prefill["prompt_tokens"] != 8192 or prefill["output_tokens"] != 1:
         errors.append("Missing the 8192-token prefill probe")
-    if "FULL_AND_PIECEWISE" not in graph or "FULL" not in completed_capture_modes:
-        errors.append("Missing completed FULL graph capture")
+    if "FULL_AND_PIECEWISE" not in graph or completed_capture_modes != ["FULL", "PIECEWISE"]:
+        errors.append("Missing completed FULL and PIECEWISE graph capture")
+    if not prefill_8192_replays:
+        errors.append("Missing PIECEWISE replay for the 8192-token prefill probe")
     if not prefill_replays or not decode_replays:
         errors.append("Missing prefill or decode replay in the 1M runtime metrics")
     if (
@@ -181,6 +199,7 @@ def summarize(run, *, packed):
             request_peak_mib - warm_idle_mib if request_peak_mib is not None else None
         ),
         "captured_graph_modes": completed_capture_modes,
+        "prefill_8192_graph_rows": prefill_8192_replays,
         "long_prefill_graph_rows": prefill_replays,
         "long_decode_graph_rows": decode_replays,
         "nsight_graph_replay": nsight,
