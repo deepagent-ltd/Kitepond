@@ -165,6 +165,8 @@ with_qwen = sys.argv[2] == "1"
 with ZipFile(sys.argv[1]) as wheel:
     if not wheel.read("kitepond/v034-runtime.zip"):
         raise ValueError("The wheel must include the sealed vLLM runtime")
+    if not wheel.read("kitepond/models/qwen435b/vllm-v035-hisparse-nvfp4.patch"):
+        raise ValueError("The wheel must include the Qwen4 vLLM patch")
     if with_qwen:
         for name in ("kitepond/qwen-runtime.zip", "kitepond/qwen-runtime.json"):
             if not wheel.read(name):
