@@ -37,6 +37,8 @@ def sample_metrics(url):
 
 
 def measure(args, tokens):
+    prompt = tokens[:args.prompt_tokens]
+    prompt_hash = sha256(json.dumps(prompt, separators=(",", ":")).encode()).hexdigest()
     before = sample_metrics(args.url)
     finished = Event()
     peak = before.copy()
@@ -51,7 +53,7 @@ def measure(args, tokens):
                 failures.append(str(exc))
 
     payload = json.dumps({
-        "model": args.model, "prompt": tokens[:args.prompt_tokens],
+        "model": args.model, "prompt": prompt,
         "max_tokens": args.output_tokens, "ignore_eos": True, "temperature": 0,
         "seed": 42, "cache_salt": args.cache_salt or str(uuid4()),
         "return_token_ids": True, "stream": True,
@@ -99,6 +101,7 @@ def measure(args, tokens):
     }
     return {
         "prompt_tokens": args.prompt_tokens,
+        "prompt_token_ids_sha256": prompt_hash,
         "output_tokens": len(ids),
         "output_token_ids_sha256": sha256(json.dumps(ids).encode()).hexdigest(),
         "output_token_ids": ids,

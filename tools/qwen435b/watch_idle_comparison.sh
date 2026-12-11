@@ -18,7 +18,7 @@ while [[ ! -e "$root/pack-monitor.stop" ]]; do
     arm=$candidate
     if [[ -s "$root/$candidate-complete" ]]; then arm=stock; fi
     if [[ -s "$root/$candidate-complete" && -s "$root/stock-complete" ]]; then
-        python3 "$here/compare_runs.py" "$(cat "$root/stock-complete")" \
+        python3 "$here/compare_runs.py" --require-token-match "$(cat "$root/stock-complete")" \
             "$(cat "$root/$candidate-complete")" > "$report"
         printf '%s Comparison saved to %s\n' "$(date -u +%FT%TZ)" "$report"
         exit 0

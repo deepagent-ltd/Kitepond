@@ -199,6 +199,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("stock", type=Path)
     parser.add_argument("packed", type=Path)
+    parser.add_argument(
+        "--require-token-match", action="store_true",
+        help="Require identical prompt and output tokens for the cold and warm 1M requests.",
+    )
     args = parser.parse_args()
     stock = summarize(args.stock, packed=False)
     packed = summarize(args.packed, packed=True)
@@ -207,6 +211,20 @@ def main():
     missed_baseline_hits = sorted(stock_hits - packed_hits)
     if missed_baseline_hits:
         packed["errors"].append(f"Retrieval regression at depths {missed_baseline_hits}")
+    prompt_matches = {}
+    output_matches = {}
+    for case in ("cold_1m", "warm_1m"):
+        stock_hash = stock[case].get("prompt_token_ids_sha256")
+        packed_hash = packed[case].get("prompt_token_ids_sha256")
+        prompt_matches[case] = stock_hash == packed_hash if stock_hash and packed_hash else None
+        output_matches[case] = stock[case]["output_token_ids"] == packed[case]["output_token_ids"]
+        if prompt_matches[case] is False:
+            packed["errors"].append(f"{case} prompt token IDs differ")
+        if args.require_token_match:
+            if prompt_matches[case] is None:
+                packed["errors"].append(f"{case} is missing prompt token hashes")
+            if not output_matches[case]:
+                packed["errors"].append(f"{case} output token IDs differ")
     stock_ids = stock["cold_1m"]["output_token_ids"]
     packed_ids = packed["cold_1m"]["output_token_ids"]
     shared = next(
@@ -216,7 +234,10 @@ def main():
     print(json.dumps({
         "stock": stock,
         "packed": packed,
-        "cold_outputs_match": stock_ids == packed_ids,
+        "cold_prompts_match": prompt_matches["cold_1m"],
+        "warm_prompts_match": prompt_matches["warm_1m"],
+        "cold_outputs_match": output_matches["cold_1m"],
+        "warm_outputs_match": output_matches["warm_1m"],
         "cold_matching_output_prefix_tokens": shared,
         "retrieval_regression_depths_pct": missed_baseline_hits,
     }, indent=2))
