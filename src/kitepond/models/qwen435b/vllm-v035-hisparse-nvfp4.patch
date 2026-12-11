@@ -62,7 +62,7 @@ index 0a64759..7b9569e 100644
                      "HiSparse does not support decode context parallelism."
                  )
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
-index ebc7db3..f0a72a4 100644
+index ebc7db3..7b70499 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
 @@ -670,6 +670,7 @@ class MooncakeXferMetadata(
@@ -89,7 +89,25 @@ index ebc7db3..f0a72a4 100644
          logger.info_once(
              "MooncakeConnector setting KV cache layout to LBHNC for "
              "heterogeneous TP-safe KV transfer."
-@@ -1658,6 +1668,10 @@ class MooncakeConnectorWorker:
+@@ -1149,6 +1159,17 @@ class MooncakeConnectorScheduler:
+         backoff = self._prefill_backoff()
+         if backoff and num_prompt_tokens <= backoff:
+             return 0
++        model = getattr(self.vllm_config, "model_config", None)
++        if (
++            getattr(model, "architecture", None) == "Qwen4MoeForConditionalGeneration"
++            and model.qwen4_replicates_dcp_kv(self.vllm_config.parallel_config)
++        ):
++            # Transfer complete QSA index groups. D rebuilds the open group
++            # from its local suffix so it never depends on P's raw-key ring.
++            ratio = model.hf_text_config.indexer_compress_ratio
++            aligned_prefix = (num_prompt_tokens - backoff) // ratio * ratio
++            if aligned_prefix:
++                backoff = num_prompt_tokens - aligned_prefix
+         if not self._mamba_checkpoint_backoff:
+             return backoff
+         if self._kv_cache_manager is not None:
+@@ -1658,6 +1679,10 @@ class MooncakeConnectorWorker:
          self.cache_config = vllm_config.cache_config
          self.kv_cache_config = kv_cache_config
          self.use_mla = self.model_config.use_mla
@@ -100,7 +118,7 @@ index ebc7db3..f0a72a4 100644
          self._physical_blocks_per_logical_kv_block = 1
          self._sync_block_size_with_kernel()
  
-@@ -1891,6 +1905,14 @@ class MooncakeConnectorWorker:
+@@ -1891,6 +1916,14 @@ class MooncakeConnectorWorker:
          self, identity: bytes, sock: zmq.asyncio.Socket, meta: MooncakeXferMetadata
      ):
          pending_reqs: dict[ReqId, SendBlockMeta] = {}
@@ -115,7 +133,7 @@ index ebc7db3..f0a72a4 100644
          remote_tp_ranks = self.transfer_topo.handshake_target_ranks(meta.remote_tp_size)
          if meta.remote_tp_rank not in remote_tp_ranks:
              # This D worker does not pair with the P worker.
-@@ -3519,6 +3541,7 @@ class MooncakeConnectorWorker:
+@@ -3519,6 +3552,7 @@ class MooncakeConnectorWorker:
                  remote_tp_size=self.tp_size,
                  remote_tp_rank=self.tp_rank,
                  remote_pp_size=self.pp_size,
@@ -123,7 +141,7 @@ index ebc7db3..f0a72a4 100644
                  layout_id=self._kv_layout_id,
                  req_blocks=req_blocks,
                  kv_caches_base_addr=[],
-@@ -3531,6 +3554,7 @@ class MooncakeConnectorWorker:
+@@ -3531,6 +3565,7 @@ class MooncakeConnectorWorker:
              remote_tp_size=self.tp_size,
              remote_tp_rank=self.tp_rank,
              remote_pp_size=self.pp_size,
