@@ -15,11 +15,15 @@ import torch
 from kitepond.checkpoints import CheckpointKind, inspect_checkpoint
 from vllm.config.kv_transfer import KVTransferConfig
 from vllm.config.vllm import set_current_vllm_config
+from vllm.distributed.kv_transfer.kv_connector.utils import get_kv_connector_cache_layout
 from vllm.engine.arg_utils import EngineArgs
 from vllm.model_executor.models import ModelRegistry
 from vllm.models.qwen4_exp.common.qsa_indexer import QSACompressedKeyCache, QSARawKeyCache
 from vllm.platforms import current_platform
-from vllm.v1.attention.backends.utils import resolve_kv_cache_layout
+from vllm.v1.attention.backends.utils import (
+    get_supported_kv_cache_layouts,
+    resolve_kv_cache_layout,
+)
 from vllm.v1.core.kv_cache_planning import (
     _pool_bytes_per_block,
     get_global_kv_cache_groups,
@@ -84,6 +88,7 @@ def layer_configs(cfg, model_cls):
         if cfg.attention_config.hisparse_config
         else Qwen4ExpQSABackend
     )
+    backends = {backend}
     layers = {}
     attn_layers = {}
     for i, kind in enumerate([*text.layer_types, "full_attention"]):
@@ -109,15 +114,17 @@ def layer_configs(cfg, model_cls):
             )
             for indexer in (raw, index):
                 attn_layers[indexer.prefix] = indexer
+                indexer_backend = indexer.get_attn_backend()
+                backends.add(indexer_backend)
                 layers[indexer.prefix] = customize_layer_config(
-                    indexer.get_attn_backend(), indexer.get_kv_cache_config(cfg), indexer.prefix
+                    indexer_backend, indexer.get_kv_cache_config(cfg), indexer.prefix
                 )
         if i + 1 in text.ple_layer_ids:
             attn_layers[f"{name}.ple"] = ple_layer
             layers[f"{name}.ple"] = ple_layer.get_kv_cache_config(cfg)
     if cfg.attention_config.hisparse_config:
         layers = resolve_hisparse_specs(cfg, layers, attn_layers)
-    return layers
+    return layers, backends
 
 
 def trace_allocations(config, allocated, scheduler_block, hash_block):
@@ -224,12 +231,25 @@ def trace_allocations(config, allocated, scheduler_block, hash_block):
 
 
 def plan(opts):
-    transfer = None
+    connector = None
     if opts.host:
-        transfer = KVTransferConfig(
-            kv_connector="HiSparseConnector", kv_role="kv_both",
-            kv_connector_extra_config={"host_pool_gib": opts.host_pool_gib},
-        )
+        connector = {
+            "kv_connector": "HiSparseConnector", "kv_role": "kv_both",
+            "kv_connector_extra_config": {"host_pool_gib": opts.host_pool_gib},
+        }
+    if opts.pd_role:
+        mooncake = {
+            "kv_connector": "MooncakeConnector",
+            "kv_role": "kv_producer" if opts.pd_role == "prefill" else "kv_consumer",
+        }
+        if connector is None:
+            connector = mooncake
+        else:
+            connector = {
+                "kv_connector": "MultiConnector", "kv_role": "kv_both",
+                "kv_connector_extra_config": {"connectors": [mooncake, connector]},
+            }
+    transfer = KVTransferConfig(**connector) if connector is not None else None
     config = EngineArgs(
         model=str(opts.model), trust_remote_code=True, dtype="bfloat16",
         quantization="modelopt_mixed", tensor_parallel_size=opts.tp,
@@ -255,8 +275,9 @@ def plan(opts):
         from vllm.models.qwen4_exp.nvidia.qsa import Qwen4ExpQSABackend
 
         current_platform._align_hybrid_block_size(config, Qwen4ExpQSABackend)
-        layers = layer_configs(config, model_cls)
-        layout = resolve_kv_cache_layout(config, [["BLNHC"]], layers.values())
+        layers, backends = layer_configs(config, model_cls)
+        supported_layouts = [layout.name for layout in get_supported_kv_cache_layouts(backends)]
+        layout = resolve_kv_cache_layout(config, [supported_layouts] * opts.tp, layers.values())
         # DP1/PP1 gives every worker the same layer geometry and local budget.
         workers = [layers] * opts.tp
         budgets = [int(opts.pool_gib * GIB)] * opts.tp
@@ -334,6 +355,9 @@ def plan(opts):
     return {
         "tensor_parallel_size": opts.tp,
         "decode_context_parallel_size": opts.tp,
+        "pd_role": opts.pd_role,
+        "kv_connector": transfer.kv_connector if transfer is not None else None,
+        "connector_preferred_layout": get_kv_connector_cache_layout(config),
         "max_model_len": opts.max_model_len,
         "kv_heads_per_rank": config.model_config.get_num_kv_heads(config.parallel_config),
         "tp_total_gpu_pool_bytes": allocated_bytes * opts.tp,
@@ -346,6 +370,7 @@ def plan(opts):
         "gdn_page_tokens": config.cache_config.mamba_block_size,
         "gpu_pool_block_bytes": stride, "gpu_pool_blocks": allocated.num_blocks,
         "gpu_pool_bytes": allocated_bytes,
+        "gpu_pool_capacity_tokens": allocated_bytes * opts.max_model_len // gpu_request_bytes,
         "combined_capacity_tokens": capacity_tokens,
         "combined_capacity_requests": capacity_requests,
         "scheduler_block_tokens": scheduler_block,
@@ -377,13 +402,19 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
     parser.add_argument("--tp", type=int, choices=(1, 4), default=1)
+    parser.add_argument(
+        "--pd-role", choices=("prefill", "decode"),
+        help="Plan one TP4/DCP4 Mooncake engine. Use --host to add HiSparse.",
+    )
     parser.add_argument("--max-model-len", type=int, default=1048576)
     parser.add_argument("--host", action="store_true")
     parser.add_argument("--sequences", type=int, default=16)
-    parser.add_argument("--pool-gib", type=float, default=41.29)
+    parser.add_argument("--pool-gib", type=float, default=41.29, help="GPU KV budget per rank.")
     parser.add_argument("--host-pool-gib", type=float, default=16)
     parser.add_argument("--trace-allocations", action="store_true")
     opts = parser.parse_args()
+    if opts.pd_role and opts.tp != 4:
+        parser.error("--pd-role requires --tp 4")
     if not 1 <= opts.max_model_len <= 1048576:
         parser.error("max model length must be in 1..1048576")
     if opts.trace_allocations and opts.max_model_len < 2:
