@@ -458,24 +458,28 @@ def _prepare_qwen4_serve(args: argparse.Namespace, model) -> None:
 
     from kitepond.models.qwen435b.runtime import verify_qwen4_runtime
 
+    tp = args.tensor_parallel_size
+    if tp not in (1, 4):
+        raise ValueError("Qwen4 --tensor-parallel-size must be 1 or 4")
     _require(
         args,
-        tensor_parallel_size=1,
         data_parallel_size=1,
         data_parallel_size_local=1,
-        decode_context_parallel_size=1,
+        decode_context_parallel_size=tp,
         cp_kv_cache_interleave_size=1,
         kv_cache_dtype="nvfp4",
         enable_prefix_caching=True,
         enable_expert_parallel=False,
     )
+    if tp == 4:
+        _require(args, dcp_comm_backend="ag_rs", dcp_q_replicate=False)
     if args.dtype in (None, "auto"):
         args.dtype = "bfloat16"
     if args.quantization in (None, "auto"):
         args.quantization = "modelopt_mixed"
     _require(args, dtype="bfloat16", quantization="modelopt_mixed")
     if args.hf_overrides or args.kv_cache_dtype_skip_layers:
-        raise ValueError("Qwen4 TP1 requires the checkpoint geometry and NVFP4 main KV")
+        raise ValueError("Qwen4 requires the checkpoint geometry and NVFP4 main KV")
     if args.max_model_len is None:
         args.max_model_len = model.context_limit
     if (
@@ -495,7 +499,7 @@ def _prepare_qwen4_serve(args: argparse.Namespace, model) -> None:
         options = graph if isinstance(graph, dict) else vars(graph)
         mode = options.get("cudagraph_mode")
         if mode is not None and getattr(mode, "name", mode) != "FULL_AND_PIECEWISE":
-            raise ValueError("Qwen4 TP1 uses FULL_AND_PIECEWISE CUDA graphs")
+            raise ValueError("Qwen4 uses FULL_AND_PIECEWISE CUDA graphs")
         options["cudagraph_mode"] = CUDAGraphMode.FULL_AND_PIECEWISE
         if options.get("prefill_cudagraph_capture_token_sizes") is None and (
             options.get("max_prefill_cudagraph_capture_tokens") is None
@@ -520,7 +524,7 @@ def _prepare_qwen4_serve(args: argparse.Namespace, model) -> None:
             for key, value in requested.items()
         )
     ):
-        raise ValueError("Qwen4 TP1 uses MTP3 with NVFP4 draft LM head and index sharing")
+        raise ValueError("Qwen4 uses MTP3 with NVFP4 draft LM head and index sharing")
     args.speculative_config = mtp
 
     attention = args.attention_config
@@ -530,7 +534,7 @@ def _prepare_qwen4_serve(args: argparse.Namespace, model) -> None:
         or attention.backend_per_kind
         or attention.indexer_kv_dtype not in (None, "auto", "fp8")
     ):
-        raise ValueError("Qwen4 TP1 requires native QSA and FP8 indexer KV")
+        raise ValueError("Qwen4 requires native QSA and FP8 indexer KV")
     args.attention_config = replace(
         attention,
         indexer_kv_dtype="fp8",
@@ -540,19 +544,41 @@ def _prepare_qwen4_serve(args: argparse.Namespace, model) -> None:
         kv_connector="HiSparseConnector", kv_role="kv_both",
         kv_connector_extra_config={"host_pool_gib": 16},
     )
-    pool = transfer.kv_connector_extra_config.get("host_pool_gib")
+    local_transfer = transfer
+    if transfer.kv_connector == "MultiConnector":
+        children = transfer.kv_connector_extra_config.get("connectors")
+        if (
+            tp != 4
+            or transfer.kv_role != "kv_both"
+            or transfer.kv_connector_module_path is not None
+            or not isinstance(children, list)
+            or len(children) != 2
+            or not all(isinstance(child, dict) for child in children)
+            or [child.get("kv_connector") for child in children]
+            != ["MooncakeConnector", "HiSparseConnector"]
+        ):
+            raise ValueError(
+                "Qwen4 P/D requires TP4 with native MooncakeConnector followed by HiSparseConnector"
+            )
+        mooncake, local_transfer = (KVTransferConfig(**child) for child in children)
+        if (
+            mooncake.kv_role not in ("kv_producer", "kv_consumer")
+            or mooncake.kv_connector_module_path is not None
+        ):
+            raise ValueError("Qwen4 P/D requires a native Mooncake producer or consumer")
+    pool = local_transfer.kv_connector_extra_config.get("host_pool_gib")
     if (
-        transfer.kv_connector != "HiSparseConnector"
-        or transfer.kv_role != "kv_both"
-        or transfer.kv_connector_module_path is not None
+        local_transfer.kv_connector != "HiSparseConnector"
+        or local_transfer.kv_role != "kv_both"
+        or local_transfer.kv_connector_module_path is not None
         or type(pool) not in (int, float)
         or not math.isfinite(pool)
         or pool <= 0
     ):
-        raise ValueError("Qwen4 TP1 requires the native HiSparseConnector and positive host_pool_gib")
+        raise ValueError("Qwen4 requires the native HiSparseConnector and positive host_pool_gib")
     args.kv_transfer_config = transfer
     verify_qwen4_runtime()
-    _check_gpus(args, count=1)
+    _check_gpus(args, count=tp)
 
 
 def _prepare_serve(args: argparse.Namespace) -> None:
@@ -562,11 +588,11 @@ def _prepare_serve(args: argparse.Namespace) -> None:
     mode = (args.tensor_parallel_size, args.data_parallel_size, args.decode_context_parallel_size)
     glm_modes = ((1, 8, 1), (8, 1, 1), (8, 1, 8))
     qwen_modes = ((8, 1, 1), (8, 1, 4), (4, 2, 1), (4, 2, 2))
-    if mode not in glm_modes + qwen_modes + ((1, 1, 1),):
+    if mode not in glm_modes + qwen_modes + ((1, 1, 1), (4, 1, 4)):
         raise ValueError(
             "supported GLM topologies are DP8/DCP1, TP8/DCP1 and TP8/DCP8; "
             "Qwen3.8 also declares TP8/DCP4 and TP4/DP2/DCP1 or DCP2; "
-            "Qwen4-35B declares TP1/DP1/DCP1"
+            "Qwen4-35B declares TP1/DCP1 and TP4/DCP4 with DP1"
         )
     if (
         args.pipeline_parallel_size != 1

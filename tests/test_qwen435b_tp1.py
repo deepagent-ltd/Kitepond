@@ -102,6 +102,8 @@ class Qwen435BTP1Tests(TestCase):
             "data_parallel_size": 1,
             "data_parallel_size_local": None,
             "decode_context_parallel_size": 1,
+            "dcp_comm_backend": None,
+            "dcp_q_replicate": None,
             "cp_kv_cache_interleave_size": 1,
             "kv_cache_dtype": "auto",
             "enable_prefix_caching": None,
@@ -129,7 +131,6 @@ class Qwen435BTP1Tests(TestCase):
         )
         compilation = ModuleType("vllm.config.compilation")
         compilation.CUDAGraphMode = GraphMode
-        args = self.serve_args()
         model = SimpleNamespace(context_limit=1048576)
         with (
             patch.dict("sys.modules", {
@@ -141,9 +142,12 @@ class Qwen435BTP1Tests(TestCase):
             patch("kitepond.vllm_cli._check_gpus") as gpus,
             patch.dict(os.environ, {}, clear=True),
         ):
-            _prepare_qwen4_serve(args, model)
-        verify.assert_called_once_with()
-        gpus.assert_called_once_with(args, count=1)
+            for tp in (4, 1):
+                with self.subTest(tp=tp):
+                    args = self.serve_args(tensor_parallel_size=tp, decode_context_parallel_size=tp)
+                    _prepare_qwen4_serve(args, model)
+                    gpus.assert_called_with(args, count=tp)
+        self.assertEqual(verify.call_count, 2)
         self.assertEqual(args.kv_cache_dtype, "nvfp4")
         self.assertEqual(args.attention_config.indexer_kv_dtype, "fp8")
         self.assertEqual(args.max_model_len, 1048576)
@@ -156,7 +160,7 @@ class Qwen435BTP1Tests(TestCase):
         self.assertEqual(args.kv_transfer_config.kv_connector, "HiSparseConnector")
         self.assertEqual(args.kv_transfer_config.kv_connector_extra_config, {"host_pool_gib": 16})
 
-    def test_serve_rejects_fp8_and_tp8_before_runtime(self):
+    def test_serve_rejects_fp8_and_unsupported_tp_before_runtime(self):
         attention = ModuleType("vllm.config.attention")
         attention.HiSparseConfig = object
         transfer = ModuleType("vllm.config.kv_transfer")
@@ -168,6 +172,42 @@ class Qwen435BTP1Tests(TestCase):
             compilation.__name__: compilation,
         }):
             for opts, flag in (({"kv_cache_dtype": "fp8"}, "kv-cache-dtype"),
-                               ({"tensor_parallel_size": 8}, "tensor-parallel-size")):
+                               ({"tensor_parallel_size": 8}, "tensor-parallel-size"),
+                               ({"tensor_parallel_size": 4}, "decode-context-parallel-size")):
                 with self.subTest(opts=opts), self.assertRaisesRegex(ValueError, flag):
                     _prepare_qwen4_serve(self.serve_args(**opts), SimpleNamespace(context_limit=1048576))
+
+    def test_qwen4_pd_preserves_mooncake_roles_and_local_hisparse(self):
+        attention = ModuleType("vllm.config.attention")
+        attention.HiSparseConfig = object
+        compilation = ModuleType("vllm.config.compilation")
+        compilation.CUDAGraphMode = GraphMode
+        transfer = ModuleType("vllm.config.kv_transfer")
+        transfer.KVTransferConfig = lambda **kwargs: SimpleNamespace(
+            kv_connector_module_path=None, **kwargs
+        )
+        with (
+            patch.dict("sys.modules", {
+                attention.__name__: attention,
+                compilation.__name__: compilation,
+                transfer.__name__: transfer,
+            }),
+            patch("kitepond.models.qwen435b.runtime.verify_qwen4_runtime"),
+            patch("kitepond.vllm_cli._check_gpus"),
+        ):
+            for role in ("kv_producer", "kv_consumer"):
+                with self.subTest(role=role):
+                    connector = transfer.KVTransferConfig(
+                        kv_connector="MultiConnector", kv_role="kv_both",
+                        kv_connector_extra_config={"connectors": [
+                            {"kv_connector": "MooncakeConnector", "kv_role": role},
+                            {"kv_connector": "HiSparseConnector", "kv_role": "kv_both",
+                             "kv_connector_extra_config": {"host_pool_gib": 16}},
+                        ]},
+                    )
+                    args = self.serve_args(tensor_parallel_size=4, decode_context_parallel_size=4,
+                                           kv_transfer_config=connector)
+                    _prepare_qwen4_serve(args, SimpleNamespace(context_limit=1048576))
+                    self.assertIs(args.kv_transfer_config, connector)
+                    self.assertEqual(args.dcp_comm_backend, "ag_rs")
+                    self.assertEqual(args.speculative_config["num_speculative_tokens"], 3)

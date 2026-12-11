@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Run vLLM's Qwen4 TP1 KV planner from checkpoint metadata, without weights."""
+"""Run vLLM's Qwen4 KV planner from checkpoint metadata, without weights."""
 
 import argparse
 import json
@@ -72,7 +72,7 @@ def layer_configs(cfg, model_cls):
     ple_layer = state_layer(ple, MambaAttentionBackendEnum.SHORT_CONV)
     ratio = text.indexer_compress_ratio
     attn = SimpleNamespace(
-        num_kv_heads=text.num_key_value_heads,
+        num_kv_heads=cfg.model_config.get_num_kv_heads(cfg.parallel_config),
         head_dim=text.head_dim,
         kv_cache_torch_dtype=torch.uint8,
         kv_cache_dtype="nvfp4",
@@ -137,6 +137,7 @@ def trace_allocations(config, allocated, scheduler_block, hash_block):
         allocated, max_len, scheduler_block, hash_block,
         max_in_flight_tokens=config.max_in_flight_tokens,
         num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+        dcp_world_size=config.parallel_config.decode_context_parallel_size,
         enable_mamba_shared_prefix_checkpoint=config.cache_config.enable_mamba_shared_prefix_checkpoint,
     )
     hisparse = None
@@ -216,9 +217,9 @@ def trace_allocations(config, allocated, scheduler_block, hash_block):
 
     last_boundary = (max_len - 1) // scheduler_block * scheduler_block
     return {
-        "cold_1m": drive("cold", max_len - 192, "paired-bench"),
-        "apc_1m": drive("replay", max_len - 192, "paired-bench"),
-        "decode_crossing_boundary": drive("boundary", last_boundary - 32, "cross-boundary"),
+        "cold_1m": drive("cold", max(max_len - 192, 1), "paired-bench"),
+        "apc_1m": drive("replay", max(max_len - 192, 1), "paired-bench"),
+        "decode_crossing_boundary": drive("boundary", max(last_boundary - 32, 1), "cross-boundary"),
     }
 
 
@@ -231,7 +232,9 @@ def plan(opts):
         )
     config = EngineArgs(
         model=str(opts.model), trust_remote_code=True, dtype="bfloat16",
-        quantization="modelopt_mixed", tensor_parallel_size=1, max_model_len=1048576,
+        quantization="modelopt_mixed", tensor_parallel_size=opts.tp,
+        decode_context_parallel_size=opts.tp,
+        max_model_len=opts.max_model_len,
         max_num_seqs=opts.sequences, max_num_batched_tokens=8192,
         kv_cache_dtype="nvfp4", enable_prefix_caching=True,
         attention_config={"indexer_kv_dtype": "fp8"}, kv_transfer_config=transfer,
@@ -254,8 +257,11 @@ def plan(opts):
         current_platform._align_hybrid_block_size(config, Qwen4ExpQSABackend)
         layers = layer_configs(config, model_cls)
         layout = resolve_kv_cache_layout(config, [["BLNHC"]], layers.values())
-        groups = get_global_kv_cache_groups(config, [layers])
-        (allocated,) = get_kv_cache_configs(config, [layers], [int(opts.pool_gib * GIB)], groups)
+        # DP1/PP1 gives every worker the same layer geometry and local budget.
+        workers = [layers] * opts.tp
+        budgets = [int(opts.pool_gib * GIB)] * opts.tp
+        groups = get_global_kv_cache_groups(config, workers)
+        allocated = get_kv_cache_configs(config, workers, budgets, groups)[0]
         groups = allocated.kv_cache_groups
         stride = _pool_bytes_per_block(config, groups)
         (allocated_bytes,) = {t.size for t in allocated.kv_cache_tensors if not t.host_resident}
@@ -294,7 +300,7 @@ def plan(opts):
     if opts.host:
         source_group, = [group for group in groups if group.host_resident]
         block = source_group.block_size
-        context = config.model_config.max_model_len
+        context = cdiv(config.model_config.max_model_len, opts.tp)
         pages = cdiv(context, block)
         page_table = torch.arange(1, pages + 1, dtype=torch.int32).view(1, -1)
         staging_plan = build_hisparse_prefill_staging_plan(
@@ -320,7 +326,21 @@ def plan(opts):
         if not hasattr(nvfp4_ops, "gather_nvfp4_resident_rows"):
             resident_gather_copy_bytes = staging_bytes
     gpu_request_bytes = sum(g["charged_bytes"] for g in per_group if not g["host"])
+    host_request_bytes = sum(g["charged_bytes"] for g in per_group if g["host"])
+    host_pool_bytes = sum(tensor.size for tensor in allocated.kv_cache_tensors if tensor.host_resident)
+    gpu_context_bytes = (
+        gpu_request_bytes + staging_bytes + staging_metadata_bytes + resident_gather_copy_bytes
+    )
     return {
+        "tensor_parallel_size": opts.tp,
+        "decode_context_parallel_size": opts.tp,
+        "max_model_len": opts.max_model_len,
+        "kv_heads_per_rank": config.model_config.get_num_kv_heads(config.parallel_config),
+        "tp_total_gpu_pool_bytes": allocated_bytes * opts.tp,
+        "tp_total_gpu_request_plus_prefill_staging_bytes": gpu_context_bytes * opts.tp,
+        "host_pool_bytes_per_rank": host_pool_bytes,
+        "tp_total_host_pool_bytes": host_pool_bytes * opts.tp,
+        "tp_total_host_request_bytes": host_request_bytes * opts.tp,
         "mode": "hisparse" if opts.host else "gpu",
         "layout": layout.name, "attention_page_tokens": config.cache_config.block_size,
         "gdn_page_tokens": config.cache_config.mamba_block_size,
@@ -335,10 +355,8 @@ def plan(opts):
         "one_request_full_prefix_staging_payload_bytes": staging_bytes,
         "one_request_full_prefix_staging_metadata_bytes": staging_metadata_bytes,
         "one_request_full_prefix_resident_gather_copy_bytes": resident_gather_copy_bytes,
-        "gpu_request_plus_prefill_staging_bytes": (
-            gpu_request_bytes + staging_bytes + staging_metadata_bytes + resident_gather_copy_bytes
-        ),
-        "host_request_bytes": sum(g["charged_bytes"] for g in per_group if g["host"]),
+        "gpu_request_plus_prefill_staging_bytes": gpu_context_bytes,
+        "host_request_bytes": host_request_bytes,
         "gpu_request_page_slack_bytes": sum(
             g["charged_bytes"] - g["payload_bytes"] for g in per_group if not g["host"]
         ),
@@ -358,12 +376,18 @@ def plan(opts):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("model", type=Path)
+    parser.add_argument("--tp", type=int, choices=(1, 4), default=1)
+    parser.add_argument("--max-model-len", type=int, default=1048576)
     parser.add_argument("--host", action="store_true")
     parser.add_argument("--sequences", type=int, default=16)
     parser.add_argument("--pool-gib", type=float, default=41.29)
     parser.add_argument("--host-pool-gib", type=float, default=16)
     parser.add_argument("--trace-allocations", action="store_true")
     opts = parser.parse_args()
+    if not 1 <= opts.max_model_len <= 1048576:
+        parser.error("max model length must be in 1..1048576")
+    if opts.trace_allocations and opts.max_model_len < 2:
+        parser.error("allocation tracing needs room for at least one prompt and one output token")
     if opts.sequences < 1 or any(
         not math.isfinite(value) or value <= 0
         for value in (opts.pool_gib, opts.host_pool_gib)

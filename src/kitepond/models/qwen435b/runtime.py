@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Install the TP1 HiSparse change into an isolated vLLM 0.35 source view."""
+"""Install the NVFP4 HiSparse change into an isolated vLLM 0.35 source view."""
 
 from hashlib import sha256
 from importlib.metadata import distribution
@@ -11,21 +11,45 @@ import subprocess
 VLLM_VERSION = "0.35.0rc1.dev335+g4f086f584"
 PATCH_FILE = Path(__file__).with_name("vllm-v035-hisparse-nvfp4.patch")
 SOURCES = {
+    "vllm/config/model.py": (
+        "9ce0e2f1a1ba6f2a2276f066540363906d58952329be58ee50a16b1e6f519211",
+        "f1ced427078bcd3f22fd808ee8745ef659418be1855ee4cf35e6809413fcb693",
+    ),
+    "vllm/config/vllm.py": (
+        "d1adb4361898be4cca81308879a9ba2b971cce19b04f7a6ae12193df64792a03",
+        "ea4ed4f2a26877dcd34807479f572610161decb40f5b3b1611b84ee19564a8b9",
+    ),
+    "vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py": (
+        "c2dde762cc540570258f8504a33c7c75426d6e74e3f772263b2a6b2b4aaae5e5",
+        "4983506d788655651b52088de1afc26b6379b1438729a0bfc979743729a219df",
+    ),
+    "vllm/model_executor/layers/linear.py": (
+        "086d7846cbe362d96f90276641462bde294f5c4af19c3f20fc3a79a8503cace0",
+        "14d1f58b98d350528fd4b679a78bdb11be7a17fc958dcf070a6a6be4e15dd8a5",
+    ),
+    "vllm/models/qwen4_exp/common/qsa_indexer.py": (
+        "24bbe175c54f74f71f11017d7cc945c000c5631888f8d1b07f9ff6cc34dabf66",
+        "d87157f17b50b55b8ec918de34ebe0b105bdcd9453e201ea546ee77f10bac1f4",
+    ),
     "vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py": (
         "6c05aaafb23107c62b4ba10bc5599d6737d19691fd9a4f42474177da6a84ad5e",
-        "2e6ea96956506ea4f5d33fec70b6101cb27049dc298f8203890622c4913677a1",
+        "55780ddee274b801e60620e640f017373e5167ca28606bdca079f673d6017666",
     ),
     "vllm/models/qwen4_exp/nvidia/qsa.py": (
         "bba8ebb4f038ef6f2db7b2e88475587c898135726c242265b9f2bde86d195d69",
-        "85d97ddc70bc1937737b5f10080afbc4a32bb11164d2edcf2fc47506f4a1eaa7",
+        "3eeb5de330b18329680435765077669fd5c9c74729167abd16f7e1b594f3b505",
     ),
     "vllm/models/qwen4_exp/nvidia/qsa_hisparse.py": (
         "ee06f50b7b044d08b0fac2ab36c65e9e4fde1f1b125683f9c63fe88be361517b",
-        "bf94c18fc8c0c8366c0fb1a94713431265b5f8cdf0256d2df746bf0238596f8b",
+        "e0980770f556ef904b96cda7fd608cfd12ae9772006118fe65a65e40e2f3add0",
+    ),
+    "vllm/v1/core/kv_cache_coordinator.py": (
+        "6e82b81fda262db8ecb6dad86cd7beec2410349ffaaec296020e211145c902f1",
+        "dfde46a4660dfe3e5ea1bd658f05ebd9937042aa8fc3e2399926af30117adcb9",
     ),
     "vllm/v1/hisparse/layout.py": (
         "a3cf287fc58b13ccfd53121d690785dac174ecd5b1d2cdc77ccb4dc7fa2a60a7",
-        "105c2fd4a75e9b8642c889112ecd3358a061ab5264165a76ed0bf6195036d628",
+        "f43de928e2311964c6ae09d06a7739a844d20142e9ec4bf5a4e0c37e45060a58",
     ),
     "vllm/v1/hisparse/runtime.py": (
         "f76faf95413f49894d255e7aad7168c59fca1967818b3e7e218486d25ae70239",
@@ -37,7 +61,7 @@ SOURCES = {
 def _vllm_root() -> Path:
     installed = distribution("vllm")
     if installed.version != VLLM_VERSION:
-        raise ValueError(f"Qwen4 TP1 requires vLLM {VLLM_VERSION}; found {installed.version}")
+        raise ValueError(f"Qwen4 requires vLLM {VLLM_VERSION}; found {installed.version}")
     return Path(installed.locate_file("vllm")).parent
 
 
@@ -46,7 +70,7 @@ def _verify_sources(root: Path, *, patched: bool) -> None:
         expected = patched_hash if patched else base_hash
         if sha256((root / name).read_bytes()).hexdigest() != expected:
             mode = "patched" if patched else "base"
-            raise ValueError(f"Qwen4 TP1 {mode} source mismatch: {name}")
+            raise ValueError(f"Qwen4 {mode} source mismatch: {name}")
 
 
 def verify_qwen4_runtime() -> None:
@@ -58,7 +82,7 @@ def assemble_qwen4_runtime(overlay: Path) -> None:
     _verify_sources(root, patched=False)
     metadata = root / f"vllm-{VLLM_VERSION}.dist-info"
     if not metadata.is_dir():
-        raise ValueError("Qwen4 TP1 requires vLLM distribution metadata beside the sources")
+        raise ValueError("Qwen4 requires vLLM distribution metadata beside the sources")
     # Patch regular copies first so the source view cannot modify the base tree.
     staged = overlay / "patch-input"
     for name in SOURCES:
@@ -71,7 +95,7 @@ def assemble_qwen4_runtime(overlay: Path) -> None:
     )
     if result.returncode:
         detail = (result.stdout + result.stderr).decode(errors="replace").strip()
-        raise ValueError(f"Cannot apply Qwen4 TP1 HiSparse patch: {detail}")
+        raise ValueError(f"Cannot apply Qwen4 NVFP4 HiSparse patch: {detail}")
     _verify_sources(staged, patched=True)
     shutil.copytree(
         root / "vllm", overlay / "vllm", copy_function=os.symlink,
