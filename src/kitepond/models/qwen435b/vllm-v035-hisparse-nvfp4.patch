@@ -62,18 +62,38 @@ index 0a64759..7b9569e 100644
                      "HiSparse does not support decode context parallelism."
                  )
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
-index ebc7db3..7b70499 100644
+index ebc7db3..66008d8 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
-@@ -670,6 +670,7 @@ class MooncakeXferMetadata(
+@@ -648,6 +648,18 @@ def _get_tensor_dense_flag(tensor: torch.Tensor) -> bool | None:
+     return None
+ 
+ 
++def _qwen4_qsa_handoff_group_size(config: VllmConfig) -> int:
++    model = config.model_config
++    if (
++        config.cache_config.cache_dtype == "nvfp4"
++        and model is not None
++        and model.architecture == "Qwen4MoeForConditionalGeneration"
++        and model.qwen4_replicates_dcp_kv(config.parallel_config)
++    ):
++        return model.hf_text_config.indexer_compress_ratio
++    return 0
++
++
+ class MooncakeXferMetadata(
+     msgspec.Struct,
+     omit_defaults=True,  # type: ignore[call-arg]
+@@ -670,6 +682,8 @@ class MooncakeXferMetadata(
      # peer did not send the field, so the run must not be promoted.
      registered_row_offsets: list[int] = msgspec.field(default_factory=list)
      remote_pp_size: int = 1
 +    remote_dcp_size: int = 1
++    qsa_handoff_group_size: int = 0
      # Random per register_kv_caches, so ids never repeat across restarts.
      # 0 means the peer sends the layout on every pull.
      layout_id: int = 0
-@@ -865,6 +866,15 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
+@@ -865,6 +879,15 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
              return None
          if vllm_config.model_config.use_mla:
              return None
@@ -89,66 +109,190 @@ index ebc7db3..7b70499 100644
          logger.info_once(
              "MooncakeConnector setting KV cache layout to LBHNC for "
              "heterogeneous TP-safe KV transfer."
-@@ -1149,6 +1159,17 @@ class MooncakeConnectorScheduler:
+@@ -1046,6 +1069,7 @@ class MooncakeConnectorScheduler:
+         self.vllm_config = vllm_config
+         self.block_size = vllm_config.cache_config.block_size
+         self.kv_cache_config = kv_cache_config
++        self.qsa_handoff_group_size = _qwen4_qsa_handoff_group_size(vllm_config)
+ 
+         assert vllm_config.kv_transfer_config
+         self.is_kv_producer: bool = (
+@@ -1135,11 +1159,18 @@ class MooncakeConnectorScheduler:
+     def _prefill_backoff(self) -> int:
+         """Trailing prompt tokens the prefiller must not compute; the decoder
+         recomputes them locally."""
++        needs_replay = (
++            self._has_mamba or self._bounded_replay or self.qsa_handoff_group_size
++        )
+         return max(
+-            1 if self._has_mamba or self._bounded_replay else 0,
++            1 if needs_replay else 0,
+             self.vllm_config.num_reprefillable_tokens,
+         )
+ 
++    def _qwen4_prefill_handoff_tokens(self, num_prompt_tokens: int) -> int:
++        limit = max(num_prompt_tokens - self._prefill_backoff(), 0)
++        return limit - limit % self.qsa_handoff_group_size
++
+     def _num_prefill_backoff_tokens(self, num_prompt_tokens: int) -> int:
+         """Trailing prompt tokens the prefiller skips and the decoder
+         recomputes: `_prefill_backoff()`. With `mamba_checkpoint_backoff`, it
+@@ -1149,6 +1180,11 @@ class MooncakeConnectorScheduler:
          backoff = self._prefill_backoff()
          if backoff and num_prompt_tokens <= backoff:
              return 0
-+        model = getattr(self.vllm_config, "model_config", None)
-+        if (
-+            getattr(model, "architecture", None) == "Qwen4MoeForConditionalGeneration"
-+            and model.qwen4_replicates_dcp_kv(self.vllm_config.parallel_config)
-+        ):
-+            # Transfer complete QSA index groups. D rebuilds the open group
-+            # from its local suffix so it never depends on P's raw-key ring.
-+            ratio = model.hf_text_config.indexer_compress_ratio
-+            aligned_prefix = (num_prompt_tokens - backoff) // ratio * ratio
-+            if aligned_prefix:
-+                backoff = num_prompt_tokens - aligned_prefix
++        if self.qsa_handoff_group_size:
++            prefix = self._qwen4_prefill_handoff_tokens(num_prompt_tokens)
++            # Keep the producer's request non-empty for short prompts.
++            # The decoder will pull no pages and release the producer's blocks.
++            return num_prompt_tokens - prefix if prefix else backoff
          if not self._mamba_checkpoint_backoff:
              return backoff
          if self._kv_cache_manager is not None:
-@@ -1658,6 +1679,10 @@ class MooncakeConnectorWorker:
+@@ -1167,6 +1203,21 @@ class MooncakeConnectorScheduler:
+         disagrees with the mirrored cut, follow it unless a recurrent state
+         sits past what this decoder must recompute."""
+         num_prompt_tokens = len(request.prompt_token_ids or [])
++        params = request.kv_transfer_params or {}
++        remote_num_tokens = params.get("remote_num_tokens")
++        if self.qsa_handoff_group_size:
++            if request.skip_reading_external_kv:
++                return 0
++            expected = self._qwen4_prefill_handoff_tokens(num_prompt_tokens)
++            if remote_num_tokens is not None and remote_num_tokens != expected:
++                logger.warning_once(
++                    "Qwen4 prefill reported %r tokens, expected %d at the "
++                    "QSA group boundary. Recomputing the prompt locally.",
++                    remote_num_tokens,
++                    expected,
++                )
++                return 0
++            return expected
+         backoff = self._prefill_backoff()
+         max_tokens = (
+             num_prompt_tokens - backoff
+@@ -1178,8 +1229,6 @@ class MooncakeConnectorScheduler:
+         expected = num_prompt_tokens - self._num_prefill_backoff_tokens(
+             num_prompt_tokens
+         )
+-        params = request.kv_transfer_params or {}
+-        remote_num_tokens = params.get("remote_num_tokens")
+         if not remote_num_tokens or remote_num_tokens == expected:
+             return expected
+         if remote_num_tokens <= max_tokens or not self._has_mamba:
+@@ -1658,6 +1707,7 @@ class MooncakeConnectorWorker:
          self.cache_config = vllm_config.cache_config
          self.kv_cache_config = kv_cache_config
          self.use_mla = self.model_config.use_mla
-+        self.qwen4_dcp_handoff = (
-+            vllm_config.cache_config.cache_dtype == "nvfp4"
-+            and self.model_config.qwen4_replicates_dcp_kv(vllm_config.parallel_config)
-+        )
++        self.qsa_handoff_group_size = _qwen4_qsa_handoff_group_size(vllm_config)
          self._physical_blocks_per_logical_kv_block = 1
          self._sync_block_size_with_kernel()
  
-@@ -1891,6 +1916,14 @@ class MooncakeConnectorWorker:
+@@ -1755,6 +1805,7 @@ class MooncakeConnectorWorker:
+             tp_rank=self.tp_rank,
+             pp_rank=self.pp_rank,
+             addr=worker_addr,
++            qsa_handoff_group_size=self.qsa_handoff_group_size,
+         )
+         timeout = envs.VLLM_MOONCAKE_CONNECTOR_TIMEOUT
+         max_attempts = _BOOTSTRAP_MAX_ATTEMPTS
+@@ -1891,6 +1942,21 @@ class MooncakeConnectorWorker:
          self, identity: bytes, sock: zmq.asyncio.Socket, meta: MooncakeXferMetadata
      ):
          pending_reqs: dict[ReqId, SendBlockMeta] = {}
-+        dcp = 4 if self.qwen4_dcp_handoff else 1
-+        if meta.remote_dcp_size != dcp or (dcp > 1 and meta.remote_tp_size != self.tp_size):
++        dcp = 4 if self.qsa_handoff_group_size else 1
++        if (
++            meta.remote_dcp_size != dcp
++            or meta.qsa_handoff_group_size != self.qsa_handoff_group_size
++            or (dcp > 1 and meta.remote_tp_size != self.tp_size)
++        ):
 +            response = MooncakeXferResponse(
 +                status=MooncakeXferResponseStatus.ERROR,
-+                err_msg="Qwen4 NVFP4 DCP KV handoff requires the same TP and DCP on both engines.",
++                err_msg=(
++                    "Qwen4 NVFP4 DCP KV handoff requires the same TP, DCP, "
++                    "and QSA group size on both engines."
++                ),
 +            )
 +            await sock.send_multipart((identity, self._encoder.encode(response)))
 +            return
          remote_tp_ranks = self.transfer_topo.handshake_target_ranks(meta.remote_tp_size)
          if meta.remote_tp_rank not in remote_tp_ranks:
              # This D worker does not pair with the P worker.
-@@ -3519,6 +3552,7 @@ class MooncakeConnectorWorker:
+@@ -3104,6 +3170,17 @@ class MooncakeConnectorWorker:
+                 data: dict = response.json()
+                 for _, dp_entry in data.items():
+                     remote_engine_id = dp_entry["engine_id"]
++                    if (
++                        dp_entry.get("qsa_handoff_group_size", 0)
++                        != self.qsa_handoff_group_size
++                    ):
++                        logger.warning_once(
++                            "Mooncake peer %s at %s has an incompatible QSA "
++                            "handoff group size. Upgrade both engines together.",
++                            remote_engine_id,
++                            remote_bootstrap_addr,
++                        )
++                        continue
+                     self._remote_agents[remote_engine_id] = {
+                         int(tp_rank): {
+                             int(pp_rank): worker_addr
+@@ -3519,6 +3596,8 @@ class MooncakeConnectorWorker:
                  remote_tp_size=self.tp_size,
                  remote_tp_rank=self.tp_rank,
                  remote_pp_size=self.pp_size,
-+                remote_dcp_size=4 if self.qwen4_dcp_handoff else 1,
++                remote_dcp_size=4 if self.qsa_handoff_group_size else 1,
++                qsa_handoff_group_size=self.qsa_handoff_group_size,
                  layout_id=self._kv_layout_id,
                  req_blocks=req_blocks,
                  kv_caches_base_addr=[],
-@@ -3531,6 +3565,7 @@ class MooncakeConnectorWorker:
+@@ -3531,6 +3610,8 @@ class MooncakeConnectorWorker:
              remote_tp_size=self.tp_size,
              remote_tp_rank=self.tp_rank,
              remote_pp_size=self.pp_size,
-+            remote_dcp_size=4 if self.qwen4_dcp_handoff else 1,
++            remote_dcp_size=4 if self.qsa_handoff_group_size else 1,
++            qsa_handoff_group_size=self.qsa_handoff_group_size,
              layout_id=self._kv_layout_id,
              req_blocks=req_blocks,
              kv_caches_base_addr=self.kv_caches_base_addr,
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_utils.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_utils.py
+index 0db8715..abd7848 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_utils.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_utils.py
+@@ -23,6 +23,7 @@ class RegisterWorkerPayload(BaseModel):
+     tp_rank: int
+     pp_rank: int
+     addr: WorkerAddr
++    qsa_handoff_group_size: int = 0
+ 
+ 
+ @dataclass(slots=True)
+@@ -30,6 +31,7 @@ class EngineEntry:
+     engine_id: EngineId
+     # {tp_rank: {pp_rank: worker_addr}}
+     worker_addr: dict[int, dict[int, WorkerAddr]]
++    qsa_handoff_group_size: int = 0
+ 
+ 
+ class MooncakeBootstrapServer:
+@@ -130,6 +132,7 @@ class MooncakeBootstrapServer:
+             self.workers[payload.dp_rank] = EngineEntry(
+                 engine_id=payload.engine_id,
+                 worker_addr={},
++                qsa_handoff_group_size=payload.qsa_handoff_group_size,
+             )
+ 
+         dp_entry = self.workers[payload.dp_rank]
+@@ -141,6 +144,10 @@ class MooncakeBootstrapServer:
+                     f"expected {dp_entry.engine_id}, got {payload.engine_id}"
+                 ),
+             )
++        if dp_entry.qsa_handoff_group_size != payload.qsa_handoff_group_size:
++            raise HTTPException(
++                status_code=400, detail="QSA handoff group size mismatch between ranks"
++            )
+         if payload.tp_rank not in dp_entry.worker_addr:
+             dp_entry.worker_addr[payload.tp_rank] = {}
+ 
 diff --git a/vllm/model_executor/layers/linear.py b/vllm/model_executor/layers/linear.py
 index cef74de..db567f2 100644
 --- a/vllm/model_executor/layers/linear.py
