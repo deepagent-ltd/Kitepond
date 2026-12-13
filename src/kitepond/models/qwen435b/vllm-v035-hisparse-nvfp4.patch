@@ -390,6 +390,39 @@ index 41fc28f..3f40e62 100644
              num_kv_heads=1,
              head_size=self.head_size,
              dtype=self.dtype,
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
+index 4ce1ced..c86de5a 100644
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
+@@ -584,6 +584,28 @@
+     if use_gvr2_topk(topk_backend, block_topk, logits.shape[1]):
+         _gvr2_topk(logits, visible_blocks, block_topk, block_indices, prefill)
+         return
++    if (
++        topk_backend == "auto"
++        and block_topk == 512
++        and current_platform.is_device_capability_family(120)
++    ):
++        from flashinfer.topk import TopKTieBreak, top_k_ragged_transform
++
++        # QSA may leave the logits past each causal prefix uninitialized.
++        # Select equal scores by logical block, then use a fixed reduction
++        # order even when CUB emits the chosen set in a different order.
++        lengths = visible_blocks.clamp(0, logits.shape[1])
++        selected = top_k_ragged_transform(
++            logits,
++            torch.zeros_like(lengths),
++            lengths,
++            block_topk,
++            tie_break=TopKTieBreak.SMALL,
++            dsa_graph_safe=True,
++        )
++        # The -1 padding must follow every selected block.
++        block_indices.copy_(selected.sort(dim=-1, descending=True).values)
++        return
+     cooperative_supported = (
+         logits.shape[0] <= 64
+         and logits.stride(0) % 4 == 0
 diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py
 index 778fdd1..286b38c 100644
 --- a/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py

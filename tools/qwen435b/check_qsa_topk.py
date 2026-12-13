@@ -1,0 +1,75 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Check Qwen4 QSA block selection and graph replay in the SM120 overlay."""
+
+import torch
+
+from kitepond.models.qwen435b.runtime import verify_qwen4_runtime
+
+
+def reference(scores, lengths, k):
+    # A stable descending sort breaks score ties in favor of earlier blocks.
+    # Use a full sort as an independent oracle, including for partial rows.
+    valid = torch.arange(scores.size(1), device=scores.device) < lengths[:, None]
+    order = torch.argsort(scores.masked_fill(~valid, -torch.inf), descending=True, stable=True)
+    kept = order[:, :k]
+    kept = kept.masked_fill(kept >= lengths[:, None], -1)
+    kept = torch.nn.functional.pad(kept, (0, k - kept.size(1)), value=-1)
+    return kept.sort(descending=True).values.to(torch.int32)
+
+
+def check_shape(rows, width, prefill):
+    from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import _TOPK_WORKSPACE_BYTES, _topk
+
+    k = 512
+    scores = torch.empty((rows, width), device="cuda", dtype=torch.float32)
+    output = torch.empty((rows, k), device="cuda", dtype=torch.int32)
+    workspace = torch.empty(_TOPK_WORKSPACE_BYTES, device="cuda", dtype=torch.uint8)
+    lengths = torch.full((rows,), width, device="cuda", dtype=torch.int32)
+
+    def select():
+        _topk(scores, lengths, k * 4, 4, output, workspace, "auto", prefill)
+
+    scores.zero_()
+    select()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+        select()
+
+    for i in range(3):
+        # Replay with different live lengths, including padding rows. Poison
+        # masked columns so any selection outside the causal window is visible.
+        if i:
+            scores.normal_()
+            if i == 1:
+                scores.mul_(8).round_()
+            limits = [-1, 0, 37, k - 1, k, k + 1, width - 1, width + 1]
+            lengths.copy_(torch.tensor(
+                [limits[(j + 4 * (i - 1)) % len(limits)] for j in range(rows)],
+                device=scores.device, dtype=lengths.dtype,
+            ))
+        scores.masked_fill_(torch.arange(width, device=scores.device) >= lengths[:, None], torch.inf)
+        expected = reference(scores, lengths, k)
+        for _ in range(3):
+            output.fill_(-2)
+            graph.replay()
+            torch.testing.assert_close(output, expected, rtol=0, atol=0)
+    print(f"QSA top-k passed for {rows} rows, {width} columns, prefill={prefill}")
+
+
+def main():
+    verify_qwen4_runtime()
+    if torch.cuda.get_device_capability() != (12, 0):
+        raise RuntimeError("The Qwen4 selection check requires SM120")
+    torch.manual_seed(5143)
+    with torch.cuda.stream(torch.cuda.Stream()):
+        for rows, width, prefill in (
+            (4, 262144, False), (64, 262144, False),
+            (64, 64, True), (64, 512, True), (64, 576, True),
+            (64, 3136, True), (64, 262144, True),
+        ):
+            check_shape(rows, width, prefill)
+
+
+if __name__ == "__main__":
+    main()
