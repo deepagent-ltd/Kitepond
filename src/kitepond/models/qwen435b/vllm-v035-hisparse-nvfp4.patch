@@ -62,7 +62,7 @@ index 0a64759..7b9569e 100644
                      "HiSparse does not support decode context parallelism."
                  )
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
-index ebc7db3..66008d8 100644
+index ebc7db3..de92098 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
 @@ -648,6 +648,18 @@ def _get_tensor_dense_flag(tensor: torch.Tensor) -> bool | None:
@@ -93,7 +93,15 @@ index ebc7db3..66008d8 100644
      # Random per register_kv_caches, so ids never repeat across restarts.
      # 0 means the peer sends the layout on every pull.
      layout_id: int = 0
-@@ -865,6 +879,15 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
+@@ -759,6 +773,7 @@ class SendBlockMeta:
+     need_send: int = 0
+     sent: int = 0
+     sending: int = 0
++    waiters: int = 0
+ 
+ 
+ class MooncakeConnectorMetadata(KVConnectorMetadata):
+@@ -865,6 +880,15 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
              return None
          if vllm_config.model_config.use_mla:
              return None
@@ -109,7 +117,7 @@ index ebc7db3..66008d8 100644
          logger.info_once(
              "MooncakeConnector setting KV cache layout to LBHNC for "
              "heterogeneous TP-safe KV transfer."
-@@ -1046,6 +1069,7 @@ class MooncakeConnectorScheduler:
+@@ -1046,6 +1070,7 @@ class MooncakeConnectorScheduler:
          self.vllm_config = vllm_config
          self.block_size = vllm_config.cache_config.block_size
          self.kv_cache_config = kv_cache_config
@@ -117,7 +125,7 @@ index ebc7db3..66008d8 100644
  
          assert vllm_config.kv_transfer_config
          self.is_kv_producer: bool = (
-@@ -1135,11 +1159,18 @@ class MooncakeConnectorScheduler:
+@@ -1135,11 +1160,18 @@ class MooncakeConnectorScheduler:
      def _prefill_backoff(self) -> int:
          """Trailing prompt tokens the prefiller must not compute; the decoder
          recomputes them locally."""
@@ -137,7 +145,7 @@ index ebc7db3..66008d8 100644
      def _num_prefill_backoff_tokens(self, num_prompt_tokens: int) -> int:
          """Trailing prompt tokens the prefiller skips and the decoder
          recomputes: `_prefill_backoff()`. With `mamba_checkpoint_backoff`, it
-@@ -1149,6 +1180,11 @@ class MooncakeConnectorScheduler:
+@@ -1149,6 +1181,11 @@ class MooncakeConnectorScheduler:
          backoff = self._prefill_backoff()
          if backoff and num_prompt_tokens <= backoff:
              return 0
@@ -149,7 +157,7 @@ index ebc7db3..66008d8 100644
          if not self._mamba_checkpoint_backoff:
              return backoff
          if self._kv_cache_manager is not None:
-@@ -1167,6 +1203,21 @@ class MooncakeConnectorScheduler:
+@@ -1167,6 +1204,21 @@ class MooncakeConnectorScheduler:
          disagrees with the mirrored cut, follow it unless a recurrent state
          sits past what this decoder must recompute."""
          num_prompt_tokens = len(request.prompt_token_ids or [])
@@ -171,7 +179,7 @@ index ebc7db3..66008d8 100644
          backoff = self._prefill_backoff()
          max_tokens = (
              num_prompt_tokens - backoff
-@@ -1178,8 +1229,6 @@ class MooncakeConnectorScheduler:
+@@ -1178,8 +1230,6 @@ class MooncakeConnectorScheduler:
          expected = num_prompt_tokens - self._num_prefill_backoff_tokens(
              num_prompt_tokens
          )
@@ -180,7 +188,7 @@ index ebc7db3..66008d8 100644
          if not remote_num_tokens or remote_num_tokens == expected:
              return expected
          if remote_num_tokens <= max_tokens or not self._has_mamba:
-@@ -1658,6 +1707,7 @@ class MooncakeConnectorWorker:
+@@ -1658,6 +1708,7 @@ class MooncakeConnectorWorker:
          self.cache_config = vllm_config.cache_config
          self.kv_cache_config = kv_cache_config
          self.use_mla = self.model_config.use_mla
@@ -188,7 +196,7 @@ index ebc7db3..66008d8 100644
          self._physical_blocks_per_logical_kv_block = 1
          self._sync_block_size_with_kernel()
  
-@@ -1755,6 +1805,7 @@ class MooncakeConnectorWorker:
+@@ -1755,6 +1806,7 @@ class MooncakeConnectorWorker:
              tp_rank=self.tp_rank,
              pp_rank=self.pp_rank,
              addr=worker_addr,
@@ -196,7 +204,7 @@ index ebc7db3..66008d8 100644
          )
          timeout = envs.VLLM_MOONCAKE_CONNECTOR_TIMEOUT
          max_attempts = _BOOTSTRAP_MAX_ATTEMPTS
-@@ -1891,6 +1942,21 @@ class MooncakeConnectorWorker:
+@@ -1891,6 +1943,21 @@ class MooncakeConnectorWorker:
          self, identity: bytes, sock: zmq.asyncio.Socket, meta: MooncakeXferMetadata
      ):
          pending_reqs: dict[ReqId, SendBlockMeta] = {}
@@ -218,7 +226,31 @@ index ebc7db3..66008d8 100644
          remote_tp_ranks = self.transfer_topo.handshake_target_ranks(meta.remote_tp_size)
          if meta.remote_tp_rank not in remote_tp_ranks:
              # This D worker does not pair with the P worker.
-@@ -3104,6 +3170,17 @@ class MooncakeConnectorWorker:
+@@ -2003,8 +2070,21 @@ class MooncakeConnectorWorker:
+         async def wait_and_ret(
+             d_req_id: ReqId, send_meta: SendBlockMeta
+         ) -> tuple[ReqId, SendBlockMeta]:
+-            await send_meta.ready.wait()
+-            return d_req_id, send_meta
++            send_meta.waiters += 1
++            try:
++                await send_meta.ready.wait()
++                return d_req_id, send_meta
++            finally:
++                # The expiry sweep only visits transfers owned by P. Drop
++                # an unmatched pull after its last decoder stops waiting.
++                send_meta.waiters -= 1
++                key = send_meta.transfer_id
++                if (
++                    not send_meta.p_req_id
++                    and not send_meta.waiters
++                    and self.reqs_need_send.get(key) is send_meta
++                ):
++                    del self.reqs_need_send[key]
+ 
+         wait_tasks = [
+             asyncio.create_task(wait_and_ret(d_req_id, send_meta))
+@@ -3104,6 +3184,17 @@ class MooncakeConnectorWorker:
                  data: dict = response.json()
                  for _, dp_entry in data.items():
                      remote_engine_id = dp_entry["engine_id"]
@@ -236,7 +268,18 @@ index ebc7db3..66008d8 100644
                      self._remote_agents[remote_engine_id] = {
                          int(tp_rank): {
                              int(pp_rank): worker_addr
-@@ -3519,6 +3596,8 @@ class MooncakeConnectorWorker:
+@@ -3289,6 +3380,10 @@ class MooncakeConnectorWorker:
+                         local_block_ids=[],
+                         ready=asyncio.Event(),
+                     )
++                elif not self.reqs_need_send[transfer_id].p_req_id:
++                    # Claim an early pull before the decoder can time out
++                    # while P is still computing the prefix.
++                    self.reqs_need_send[transfer_id].p_req_id = p_req_id
+         for transfer_id in metadata.reqs_not_processed:
+             aborted_meta = self.reqs_need_send.pop(transfer_id, None)
+             if aborted_meta is not None:
+@@ -3519,6 +3614,8 @@ class MooncakeConnectorWorker:
                  remote_tp_size=self.tp_size,
                  remote_tp_rank=self.tp_rank,
                  remote_pp_size=self.pp_size,
@@ -245,7 +288,7 @@ index ebc7db3..66008d8 100644
                  layout_id=self._kv_layout_id,
                  req_blocks=req_blocks,
                  kv_caches_base_addr=[],
-@@ -3531,6 +3610,8 @@ class MooncakeConnectorWorker:
+@@ -3531,6 +3628,8 @@ class MooncakeConnectorWorker:
              remote_tp_size=self.tp_size,
              remote_tp_rank=self.tp_rank,
              remote_pp_size=self.pp_size,
