@@ -21,7 +21,7 @@ SOURCES = {
     ),
     "vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py": (
         "c2dde762cc540570258f8504a33c7c75426d6e74e3f772263b2a6b2b4aaae5e5",
-        "842f9a1ee0e9dc9b23b58bcb36514d7c06990ed84a160cfbd04b2fa8e98b1b8b",
+        "b9fb060e9707a5741e2364b4f6ba02e4bbe2c5720afa9d509a5aa2546b2225d1",
     ),
     "vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_utils.py": (
         "7685719620910675e1fbacc565c01ff50a5030bb9b217022e86bdc5d23c5c983",

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Exercise early decode pulls against the installed Qwen4 Mooncake worker."""
+"""Check Qwen4 page selection and early pulls in the installed Mooncake runtime."""
 
 import asyncio
 from types import SimpleNamespace
@@ -11,6 +11,45 @@ import msgspec
 
 from kitepond.models.qwen435b.runtime import verify_qwen4_runtime
 from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_connector as mc
+
+
+class MooncakePageTests(unittest.TestCase):
+    def test_only_computed_host_pages_are_offered_for_transfer(self):
+        verify_qwen4_runtime()
+        scheduler = object.__new__(mc.MooncakeConnectorScheduler)
+        scheduler._lease_reqs = {}
+        scheduler._reqs_need_send = {}
+        scheduler._is_hma_required = True
+        scheduler.blocks_per_sw = [0, 0, 0]
+        scheduler.is_kv_consumer = False
+        scheduler.vllm_config = SimpleNamespace(
+            parallel_config=SimpleNamespace(decode_context_parallel_size=4),
+        )
+        host = SimpleNamespace(host_resident=True, block_size=576, dcp_sharded=True)
+        scheduler.kv_cache_config = SimpleNamespace(
+            transfer_group_ids=[0, 1, 2],
+            transfer_groups=[
+                host, SimpleNamespace(host_resident=False), SimpleNamespace(host_resident=False),
+            ],
+        )
+        request = SimpleNamespace(
+            request_id="producer", status=mc.RequestStatus.FINISHED_LENGTH_CAPPED,
+            kv_transfer_params={"do_remote_decode": True, "transfer_id": "transfer"},
+        )
+        # Indexer blocks and GDN state/scratch blocks must remain intact.
+        blocks = ([11, 22, 33, 44], [21, 32, 43, 54], [0, 0, 64, 65, 66, 67])
+        for tokens, expected in ((6908, 3), (6912, 3), (6916, 4)):
+            with self.subTest(tokens=tokens):
+                request.num_prompt_tokens = tokens
+                scheduler.qsa_handoff_group_size = 4
+                scheduler.request_finished(request, blocks)
+                _, selected = scheduler._reqs_need_send[request.request_id]
+                self.assertEqual(selected, [blocks[0][:expected], *blocks[1:]])
+                self.assertEqual(len(blocks[0]), 4)
+        request.num_prompt_tokens = 6912
+        scheduler.qsa_handoff_group_size = 0
+        scheduler.request_finished(request, blocks)
+        self.assertEqual(scheduler._reqs_need_send["producer"][1], list(blocks))
 
 
 class MooncakePullTests(unittest.IsolatedAsyncioTestCase):
