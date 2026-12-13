@@ -952,7 +952,7 @@ index f92fa9d..af1a5a6 100644
              Qwen4ExpQSAHiSparseBackend if index_group else Qwen4ExpQSABackend
          )
 diff --git a/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py b/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
-index a3a63a8..71cbd9e 100644
+index a3a63a8..6b4e10f 100644
 --- a/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
 +++ b/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
 @@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
@@ -1015,7 +1015,20 @@ index a3a63a8..71cbd9e 100644
          launch_pdl=current_platform.is_arch_support_pdl(),
          num_warps=4,
      )
-@@ -194,14 +210,19 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
+@@ -172,7 +188,11 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
+         device: torch.device,
+     ) -> None:
+         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+-        self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
++        # DCP expands QSA selections into rank-local rows. Keep MTP
++        # verification on that path instead of staging a prefill for it.
++        self._init_reorder_batch_threshold(
++            1, supports_spec_as_decode=True, supports_dcp_with_varlen=True
++        )
+         self.token_to_req_buffer = torch.empty(
+             vllm_config.scheduler_config.max_num_batched_tokens,
+             dtype=torch.int32,
+@@ -194,14 +214,19 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
          if num_prefills:
              seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
              assert seq_lens_cpu is not None
@@ -1039,7 +1052,7 @@ index a3a63a8..71cbd9e 100644
                      first_request=num_decodes,
                  )
              )
-@@ -262,6 +283,8 @@ def run_hisparse_qsa_attention(
+@@ -262,6 +287,8 @@ def run_hisparse_qsa_attention(
              positions[:num_decode_tokens],
              layer.indexer.compress_ratio,
              logical,
@@ -1048,7 +1061,7 @@ index a3a63a8..71cbd9e 100644
          )
          group.set_logical_topk_ready(0)
          physical, valid_counts = group.convert_logical_to_physical_topk(
-@@ -281,6 +304,7 @@ def run_hisparse_qsa_attention(
+@@ -281,6 +308,7 @@ def run_hisparse_qsa_attention(
              use_prefill_config,
              out[:num_decode_tokens],
              output_gate[:num_decode_tokens],

@@ -49,7 +49,7 @@ SOURCES = {
     ),
     "vllm/models/qwen4_exp/nvidia/qsa_hisparse.py": (
         "ee06f50b7b044d08b0fac2ab36c65e9e4fde1f1b125683f9c63fe88be361517b",
-        "9dc18ce912d73e6f70563bed7e55aa781039793ac0f4c4b92e21786d7d4ebbf7",
+        "29a71d83718dfecd223c9b9abf569109ea3f47a4936a2a46271e8c3e03217d2f",
     ),
     "vllm/v1/core/kv_cache_coordinator.py": (
         "6e82b81fda262db8ecb6dad86cd7beec2410349ffaaec296020e211145c902f1",
