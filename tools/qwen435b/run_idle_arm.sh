@@ -12,9 +12,10 @@ case "$arm" in
 esac
 root="$control/kitepond-qwen435b-tp1"
 here=$(cd "$(dirname "$0")" && pwd)
-name="deepagent-kitepond-qwen4-$arm-1m"
-label="$arm-1m"
-base=http://127.0.0.1:18845
+# A resumed run must use the mounts from this control directory.
+run_id=$(printf '%s' "$control" | sha256sum | cut -c1-16)
+label="$run_id-$arm-1m"
+name="deepagent-kitepond-qwen4-$label"
 image=vllm/vllm-openai@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89acec55a6cc3c56
 stamp=$(date -u +%Y%m%dT%H%M%SZ)
 running() { [[ "$(docker inspect -f '{{.State.Running}}' "$name" 2>/dev/null)" == true ]]; }
@@ -120,9 +121,8 @@ if ! running; then
         fi
         gpu_available || exit 42
         docker run -d --name "$name" --label "kitepond.qwen4.goal=$label" \
-            --gpus device=0 --ipc=host -p 127.0.0.1:18845:8000 \
+            --gpus device=0 --ipc=host -p 127.0.0.1::8000 \
             -v "$control/official:/overlay:ro" \
-            -v "$control/cache/long-context/hyperconnection_hc_verify.py:/overlay/vllm/models/qwen4_exp/nvidia/hyperconnection.py:ro" \
             -v "$cache:/root/.cache" -v "$control/cache/long-context:/bench:ro" \
             -v "$HOME/models/Qwen4-35B-A3B-NVFP4:/model:ro" "${mounts[@]}" \
             -e "PYTHONPATH=$env_path" -e HF_HUB_OFFLINE=1 -e TRANSFORMERS_OFFLINE=1 \
@@ -137,6 +137,7 @@ if ! running; then
     fi
 fi
 owned=true
+base="http://$(docker port "$name" 8000/tcp)"
 boot_since=$(docker inspect -f '{{.State.StartedAt}}' "$name")
 docker inspect -f '{{json .Config.Cmd}}' "$name" | python3 -c '
 import json, sys
