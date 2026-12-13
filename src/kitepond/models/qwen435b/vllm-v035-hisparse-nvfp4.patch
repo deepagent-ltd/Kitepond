@@ -62,7 +62,7 @@ index 0a64759..7b9569e 100644
                      "HiSparse does not support decode context parallelism."
                  )
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
-index ebc7db3..de92098 100644
+index ebc7db3..3273f2a 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
 @@ -648,6 +648,18 @@ def _get_tensor_dense_flag(tensor: torch.Tensor) -> bool | None:
@@ -200,7 +200,7 @@ index ebc7db3..de92098 100644
              tp_rank=self.tp_rank,
              pp_rank=self.pp_rank,
              addr=worker_addr,
-+            qsa_handoff_group_size=self.qsa_handoff_group_size,
++            qsa_handoff_group_size=getattr(self, "qsa_handoff_group_size", 0),
          )
          timeout = envs.VLLM_MOONCAKE_CONNECTOR_TIMEOUT
          max_attempts = _BOOTSTRAP_MAX_ATTEMPTS
