@@ -53,7 +53,7 @@ SOURCES = {
     ),
     "vllm/models/qwen4_exp/nvidia/qsa_hisparse.py": (
         "ee06f50b7b044d08b0fac2ab36c65e9e4fde1f1b125683f9c63fe88be361517b",
-        "030283b656c17b42349b8754ec5ba477e14bec92675077918aec7e9eba2ca063",
+        "fc0e6ff617b398939e6ef0c8bfac9c8eb2c715eb9df729a955b5eda7e5d57c76",
     ),
     "vllm/models/qwen4_exp/nvidia/qsa_indexer.py": (
         "36099fd07515359669518fbbbefc0bd59de7afe3ac382e76d020f699d4516202",
@@ -81,7 +81,7 @@ SOURCES = {
     ),
     "vllm/v1/hisparse/runtime.py": (
         "f76faf95413f49894d255e7aad7168c59fca1967818b3e7e218486d25ae70239",
-        "0c0d424f3058555f9e568ffea9b47dd7a825185114e3e5515c8026d7b738a097",
+        "09f5167a1c50acd23fd1184ab738272d2e93cd0df9250ba03ee65e2fb18bbe9c",
     ),
 }
 

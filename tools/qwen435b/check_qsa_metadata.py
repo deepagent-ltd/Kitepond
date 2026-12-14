@@ -283,6 +283,33 @@ class QSAGroupingTests(unittest.TestCase):
 
 
 class HiSparseDispatchTests(unittest.TestCase):
+    def test_shared_prefill_limits_row_storage_to_bound_host_pages(self):
+        builder = make_builder(4, 3)
+        runtime = SimpleNamespace()
+        layer = SimpleNamespace(hisparse_cache=SimpleNamespace(runtime=runtime))
+        builder.vllm_config.compilation_config = SimpleNamespace(
+            static_forward_context={"qsa": layer},
+        )
+        request = batch(16, 16)
+        request.seq_lens.fill_(1024)
+        request.seq_lens_cpu_upper_bound.fill_(1024)
+        request.max_seq_len = 1024
+        request.block_table_tensor = torch.tensor(
+            [[1, 2, 3, 4], [1, 2, 3, 5]], dtype=torch.int32,
+        )
+        with patch("vllm.models.qwen4_exp.nvidia.qsa_hisparse.get_dcp_group",
+                   return_value=SimpleNamespace(rank_in_group=0)):
+            before = builder.build(0, request).prefill.host_staging_plan
+            runtime.host_cache = torch.empty(6 * 64, 576, dtype=torch.uint8)
+            after = builder.build(0, request).prefill.host_staging_plan
+        self.assertEqual(before.row_ids.numel(), 9 * 64)
+        torch.testing.assert_close(after.block_table, before.block_table)
+        self.assertEqual(after.block_table[1, -1].item(), 5)
+        for attr in ("row_ids", "dst_rows", "miss_mask"):
+            rows = getattr(after, attr)
+            torch.testing.assert_close(rows, getattr(before, attr)[:, :6 * 64])
+            self.assertEqual(rows.untyped_storage().nbytes(), 6 * 64 * rows.element_size())
+
     def test_verification_uses_hot_rows(self):
         verify_qwen4_runtime()
         for dcp in (1, 4):
