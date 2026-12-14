@@ -285,16 +285,22 @@ class QSAGroupingTests(unittest.TestCase):
 
 class HiSparseDispatchTests(unittest.TestCase):
     def test_shared_prefill_limits_row_storage_to_bound_host_pages(self):
-        builder = make_builder(4, 3)
+        for dcp in (1, 4):
+            with self.subTest(dcp=dcp):
+                self._check_shared_prefill(dcp)
+
+    def _check_shared_prefill(self, dcp):
+        builder = make_builder(dcp, 3)
         runtime = SimpleNamespace()
         layer = SimpleNamespace(hisparse_cache=SimpleNamespace(runtime=runtime))
         builder.vllm_config.compilation_config = SimpleNamespace(
             static_forward_context={"qsa": layer},
         )
         request = batch(16, 16)
-        request.seq_lens.fill_(1024)
-        request.seq_lens_cpu_upper_bound.fill_(1024)
-        request.max_seq_len = 1024
+        length = 4 * 64 * dcp
+        request.seq_lens.fill_(length)
+        request.seq_lens_cpu_upper_bound.fill_(length)
+        request.max_seq_len = length
         request.block_table_tensor = torch.tensor(
             [[1, 2, 3, 4], [1, 2, 3, 5]], dtype=torch.int32,
         )

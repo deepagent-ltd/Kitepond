@@ -1559,7 +1559,7 @@ index f92fa9d..4050fbe 100644
                      logits_bytes += get_workspace_size(
                          cfg.scheduler_config.max_num_batched_tokens,
 diff --git a/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py b/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
-index a3a63a8..f81c22d 100644
+index a3a63a8..bb6d177 100644
 --- a/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
 +++ b/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
 @@ -4,21 +4,28 @@
@@ -1824,14 +1824,14 @@ index a3a63a8..f81c22d 100644
 +                rank = get_dcp_group().rank_in_group
 +                local_lens = get_dcp_local_seq_lens(local_lens, dcp_size, rank, 1)
 +                local_upper = get_dcp_local_seq_lens(local_upper, dcp_size, rank, 1)
-+                # Every distinct page, including block zero, belongs to the
-+                # same host pool. Read the live binding after cache setup.
-+                layers = self.vllm_config.compilation_config.static_forward_context
-+                cache = getattr(layers.get(self.layer_names[0]), "hisparse_cache", None)
-+                if cache is not None:
-+                    host = getattr(cache.runtime, "host_cache", None)
-+                    if host is not None:
-+                        host_blocks = host.shape[0] // block_size
++            # Every distinct page, including block zero, belongs to the
++            # same host pool. Read the live binding after cache setup.
++            layers = self.vllm_config.compilation_config.static_forward_context
++            cache = getattr(layers.get(self.layer_names[0]), "hisparse_cache", None)
++            if cache is not None:
++                host = getattr(cache.runtime, "host_cache", None)
++                if host is not None:
++                    host_blocks = host.shape[0] // block_size
              prefill = Qwen4ExpQSAHiSparsePrefillMetadata(
 -                build_hisparse_prefill_staging_plan(
 -                    common_attn_metadata.block_table_tensor[num_decodes:],
