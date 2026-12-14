@@ -49,6 +49,7 @@ from vllm.v1.worker.utils import customize_layer_config
 from vllm.utils.math_utils import cdiv
 
 GIB = 1 << 30
+DEFAULT_BATCH_TOKENS = 8192
 
 
 def layer_configs(cfg, model_cls):
@@ -279,6 +280,7 @@ def trace_allocations(config, allocated, scheduler_block, hash_block):
 
 
 def plan(opts):
+    batch_tokens = getattr(opts, "max_num_batched_tokens", DEFAULT_BATCH_TOKENS)
     connector = None
     if opts.host:
         connector = {
@@ -303,12 +305,12 @@ def plan(opts):
         quantization="modelopt_mixed", tensor_parallel_size=opts.tp,
         decode_context_parallel_size=opts.tp,
         max_model_len=opts.max_model_len,
-        max_num_seqs=opts.sequences, max_num_batched_tokens=8192,
+        max_num_seqs=opts.sequences, max_num_batched_tokens=batch_tokens,
         kv_cache_dtype="nvfp4", enable_prefix_caching=True,
         attention_config={"indexer_kv_dtype": "fp8"}, kv_transfer_config=transfer,
         compilation_config={
             "cudagraph_mode": "FULL_AND_PIECEWISE",
-            "max_prefill_cudagraph_capture_tokens": 8192,
+            "max_prefill_cudagraph_capture_tokens": batch_tokens,
             "max_decode_cudagraph_capture_requests": opts.sequences,
         },
         speculative_config={
@@ -408,6 +410,8 @@ def plan(opts):
         "kv_connector": transfer.kv_connector if transfer is not None else None,
         "connector_preferred_layout": get_kv_connector_cache_layout(config),
         "max_model_len": opts.max_model_len,
+        "max_num_batched_tokens": config.scheduler_config.max_num_batched_tokens,
+        "max_in_flight_tokens": config.max_in_flight_tokens,
         "kv_heads_per_rank": config.model_config.get_num_kv_heads(config.parallel_config),
         "tp_total_gpu_pool_bytes": allocated_bytes * opts.tp,
         "tp_total_gpu_request_plus_prefill_staging_bytes": gpu_context_bytes * opts.tp,
@@ -456,6 +460,10 @@ def main():
         help="Plan one TP4/DCP4 Mooncake engine. Use --host to add HiSparse.",
     )
     parser.add_argument("--max-model-len", type=int, default=1048576)
+    parser.add_argument(
+        "--max-num-batched-tokens", type=int, default=DEFAULT_BATCH_TOKENS,
+        help="Match the engine's prefill batch limit for resident pages and writeback.",
+    )
     parser.add_argument("--host", action="store_true")
     parser.add_argument("--sequences", type=int, default=16)
     parser.add_argument("--pool-gib", type=float, default=41.29, help="GPU KV budget per rank.")
@@ -466,6 +474,8 @@ def main():
         parser.error("--pd-role requires --tp 4")
     if not 1 <= opts.max_model_len <= 1048576:
         parser.error("max model length must be in 1..1048576")
+    if opts.max_num_batched_tokens < opts.sequences:
+        parser.error("--max-num-batched-tokens must cover at least one token per sequence")
     if opts.trace_allocations and opts.max_model_len < 2:
         parser.error("allocation tracing needs room for at least one prompt and one output token")
     if opts.sequences < 1 or any(
