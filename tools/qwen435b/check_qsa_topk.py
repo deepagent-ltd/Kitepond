@@ -20,35 +20,48 @@ def reference(scores, lengths, k):
     return kept.sort(descending=True).values.to(torch.int32)
 
 
+class Gather:
+    def __init__(self, dcp):
+        self.world_size = dcp
+        self.chunks = {}
+        self.offset = 0
+
+    def all_gather(self, packed, dim):
+        # Match each chunk across ranks, including a short final chunk.
+        parts = self.chunks.setdefault(self.offset, [])
+        assert len(parts) == self.rank_in_group
+        parts.append(packed)
+        self.offset += packed.shape[0]
+        return torch.cat(parts + [packed] * (self.world_size - len(parts)), dim=dim)
+
+
 def check_shape(rows, width, prefill, dcp=1):
-    from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
-        _TOPK_WORKSPACE_BYTES,
-        _merge_candidates_kernel,
-        _pack_candidates_kernel,
-        _topk,
-    )
+    from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer as ops
 
     k = 512
     scores = torch.empty((rows, width), device="cuda", dtype=torch.float32)
     output = torch.empty((rows, k), device="cuda", dtype=torch.int32)
-    workspace = torch.empty(_TOPK_WORKSPACE_BYTES, device="cuda", dtype=torch.uint8)
+    workspace = torch.empty(ops._TOPK_WORKSPACE_BYTES, device="cuda", dtype=torch.uint8)
     lengths = torch.full((rows,), width, device="cuda", dtype=torch.int32)
-
-    if dcp > 1:
-        packed = torch.empty((dcp, rows, k), dtype=torch.int64, device="cuda")
 
     def select():
         if dcp == 1:
-            _topk(scores, lengths, k * 4, 4, output, workspace, "auto", prefill)
+            ops._topk(scores, lengths, k * 4, 4, output, workspace, "auto", prefill)
             return
-        for rank in range(dcp):
-            local = scores[:, rank::dcp].contiguous()
-            visible = (lengths + dcp - 1 - rank) // dcp
-            _topk(local, visible, k * 4, 4, output, workspace, "auto", prefill, sort_output=False)
-            _pack_candidates_kernel[(rows,)](
-                local, output, packed[rank], local.stride(0), rank, dcp, k,
-            )
-        _merge_candidates_kernel[(rows,)](packed, output, rows, dcp, k)
+        group = Gather(dcp)
+        with patch.object(ops, "get_dcp_group", return_value=group):
+            for rank in range(dcp):
+                group.rank_in_group = rank
+                group.offset = 0
+                local = scores[:, rank::dcp].contiguous()
+                visible = (lengths + dcp - 1 - rank) // dcp
+                ops._topk(
+                    local, visible, k * 4, 4, output, workspace, "auto", prefill,
+                    sort_output=False,
+                )
+                ops._merge_dcp_topk(local, output)
+        item_bytes = 6 if width // dcp < 131072 else 8
+        assert all(p.nbytes == rows * k * item_bytes for p in group.chunks[0])
 
     scores.zero_()
     select()
@@ -63,6 +76,8 @@ def check_shape(rows, width, prefill, dcp=1):
             scores.normal_()
             if dcp > 1:
                 scores.relu_()
+                # Exercise high local ID bits and the final wide candidate.
+                scores[:, -dcp:] = 16
             if i == 1:
                 scores.mul_(8).round_()
             limits = [-1, 0, 37, k - 1, k, k + 1, width - 1, width + 1]
@@ -104,28 +119,13 @@ def check_paged_selection(page, block_bytes, rows=4, width=1048576 // 4, *, pref
             )
         return out
 
-    class Gather:
-        world_size = dcp
-
-        def __init__(self):
-            self.chunks = {}
-            self.offset = 0
-
-        def all_gather(self, packed, dim):
-            # Match each chunk across ranks, including a short final chunk.
-            parts = self.chunks.setdefault(self.offset, [])
-            assert len(parts) == self.rank_in_group
-            parts.append(packed)
-            self.offset += packed.shape[0]
-            return torch.cat(parts + [packed] * (dcp - len(parts)), dim=dim)
-
     # The compressed keys occupy a slice of the hybrid slab. Check that
     # both kernels cross a physical page using the slab stride.
     slab = torch.empty((local_pages, block_bytes), device="cuda", dtype=keys.dtype)
     shard = slab[:, -page * 128:].view(local_pages, page, 1, 128)
     for prefill in ((True,) if prefill_only else (False, True)):
         expected = select(keys.view(-1, page, 1, 128), lengths, 1, prefill)
-        group = Gather()
+        group = Gather(dcp)
         with patch.object(ops, "get_dcp_group", return_value=group):
             for rank in range(dcp):
                 group.rank_in_group = rank
@@ -306,7 +306,10 @@ def main():
             (64, 3136, True), (64, 262144, True),
         ):
             check_shape(rows, width, prefill)
-        for rows, width, prefill in ((4, 262144, False), (64, 256, True), (64, 4096, True)):
+        for rows, width, prefill in (
+            (4, 262144, False), (64, 256, True), (64, 4096, True),
+            (4, 4 * 65600, False), (4, 4 * 131072, False),
+        ):
             check_shape(rows, width, prefill, dcp=4)
         # TP4/DCP4 with HiSparse, without HiSparse and the former layout.
         for page, block_bytes in ((400, 563328), (144, 3852288), (432, 663552)):

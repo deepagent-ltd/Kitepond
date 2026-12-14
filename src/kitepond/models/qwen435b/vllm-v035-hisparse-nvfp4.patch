@@ -670,7 +670,7 @@ index 3e11c99..95c55f8 100644
      def get_mamba_specs_from_config(
          cls, vllm_config: VllmConfig
 diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
-index 4ce1ced..db6e55a 100644
+index 4ce1ced..f76eb21 100644
 --- a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
 +++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
 @@ -5,16 +5,25 @@
@@ -689,7 +689,7 @@ index 4ce1ced..db6e55a 100644
  
  _TOPK_WORKSPACE_BYTES = 1024 * 1024
  _DECODE_BLOCK_N = 64
-+# Four ranks exchanging 512 int64 candidates use 20 MiB at this chunk size.
++# Four ranks exchanging 512 candidates use 15 MiB per chunk (20 MiB for wide IDs).
 +_DCP_MAX_CHUNK_ROWS = 1024
 +
 +
@@ -710,35 +710,59 @@ index 4ce1ced..db6e55a 100644
      BLOCK_N = 64
      K_TILES = 16
      grid = (
-@@ -569,6 +581,50 @@ def _gvr2_topk(
+@@ -569,6 +581,82 @@ def _gvr2_topk(
      )
  
  
 +@triton.jit
 +def _pack_candidates_kernel(
 +    logits, indices, packed, stride, rank, SIZE: tl.constexpr, K: tl.constexpr,
++    COMPACT: tl.constexpr = False,
 +):
 +    row = tl.program_id(0)
-+    offset = row * K + tl.arange(0, K)
-+    local = tl.load(indices + offset)
++    col = tl.arange(0, K)
++    local = tl.load(indices + row * K + col)
 +    valid = local >= 0
 +    score = tl.load(logits + row * stride + local, mask=valid, other=0.0)
-+    # QSA scores are sums of rectified dot products. Preserve every FP32
-+    # bit, treating either signed zero as zero. Smaller global IDs win ties.
++    # QSA scores are non-negative. Keep all magnitude bits, including
++    # subnormals, and treat the two signed zeros identically.
 +    bits = score.to(tl.int32, bitcast=True) & 0x7fffffff
-+    global_id = local * SIZE + rank
-+    key = (bits.to(tl.int64) << 32) | (0xFFFFFFFF - global_id.to(tl.int64))
-+    tl.store(packed + offset, tl.where(valid, key, -1))
++    if COMPACT:
++        # A 17-bit local ID occupies the sign bit and half a second word.
++        # The rank comes from the all-gather order. All ones means padding.
++        local = tl.where(valid, local, -1)
++        dest = packed + row * (K + K // 2)
++        tl.store(dest + col, bits | ((local & 0x10000) << 15))
++        even, odd = tl.split(tl.reshape(local, (K // 2, 2)))
++        tl.store(dest + K + tl.arange(0, K // 2), (even & 0xffff) | (odd << 16))
++    else:
++        global_id = local * SIZE + rank
++        key = (bits.to(tl.int64) << 32) | (0xFFFFFFFF - global_id.to(tl.int64))
++        tl.store(packed + row * K + col, tl.where(valid, key, -1))
 +
 +
 +@triton.jit
 +def _merge_candidates_kernel(
 +    candidates, indices, rows, SIZE: tl.constexpr, K: tl.constexpr,
++    COMPACT: tl.constexpr = False,
 +):
 +    row = tl.program_id(0)
 +    i = tl.arange(0, SIZE * K)
-+    offsets = (i // K * rows + row) * K + i % K
-+    keys = tl.topk(tl.load(candidates + offsets), K)
++    rank = i // K
++    col = i % K
++    if COMPACT:
++        base = candidates + (rank * rows + row) * (K + K // 2)
++        scores = tl.load(base + col)
++        low = tl.load(base + K + col // 2)
++        local = ((low >> ((col & 1) * 16)) & 0xffff) | ((scores >> 15) & 0x10000)
++        global_id = local * SIZE + rank
++        # Smaller global IDs win ties, exactly as in the wide exchange.
++        bits = (scores & 0x7fffffff).to(tl.int64)
++        key = (bits << 32) | (0xFFFFFFFF - global_id.to(tl.int64))
++        packed = tl.where(local == 0x1ffff, -1, key)
++    else:
++        packed = tl.load(candidates + (rank * rows + row) * K + col)
++    keys = tl.topk(packed, K)
 +    # Keep the same reduction order as the unsharded SM120 selector.
 +    ids = tl.where(keys >= 0, ~keys.to(tl.int32), -1)
 +    ordered = tl.sort(ids, descending=True)
@@ -750,18 +774,26 @@ index 4ce1ced..db6e55a 100644
 +    group = get_dcp_group()
 +    rows, k = indices.shape
 +    assert indices.is_contiguous() and k == 512 and group.world_size == 4
-+    packed = torch.empty_like(indices, dtype=torch.int64)
++    # All ranks share the padded logits width, even for an uneven tail.
++    compact = logits.shape[1] <= 0x1ffff
++    if compact:
++        packed = indices.new_empty((rows, k + k // 2), dtype=torch.int32)
++    else:
++        packed = torch.empty_like(indices, dtype=torch.int64)
 +    _pack_candidates_kernel[(rows,)](
-+        logits, indices, packed, logits.stride(0), group.rank_in_group, group.world_size, k,
++        logits, indices, packed, logits.stride(0), group.rank_in_group,
++        group.world_size, k, compact,
 +    )
 +    candidates = group.all_gather(packed, dim=0)
-+    _merge_candidates_kernel[(rows,)](candidates, indices, rows, group.world_size, k)
++    _merge_candidates_kernel[(rows,)](
++        candidates, indices, rows, group.world_size, k, compact,
++    )
 +
 +
  def _topk(
      logits: torch.Tensor,
      visible_blocks: torch.Tensor,
-@@ -578,12 +634,38 @@ def _topk(
+@@ -578,12 +666,38 @@ def _topk(
      topk_workspace: torch.Tensor,
      topk_backend: str,
      prefill: bool,
@@ -800,7 +832,7 @@ index 4ce1ced..db6e55a 100644
      cooperative_supported = (
          logits.shape[0] <= 64
          and logits.stride(0) % 4 == 0
-@@ -620,6 +702,7 @@ def qsa_select_paged_decode(
+@@ -620,6 +734,7 @@ def qsa_select_paged_decode(
      decode_query_len: int,
      block_indices: torch.Tensor,
      topk_backend: str = "auto",
@@ -808,7 +840,7 @@ index 4ce1ced..db6e55a 100644
  ) -> None:
      """Score and select compressed blocks for a request-major decode batch.
  
-@@ -687,7 +770,10 @@ def qsa_select_paged_decode(
+@@ -687,7 +802,10 @@ def qsa_select_paged_decode(
          torch.empty((_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device),
          topk_backend,
          prefill=False,
@@ -819,7 +851,7 @@ index 4ce1ced..db6e55a 100644
  
  
  def qsa_select_paged_prefill(
-@@ -702,6 +788,7 @@ def qsa_select_paged_prefill(
+@@ -702,6 +820,7 @@ def qsa_select_paged_prefill(
      block_indices: torch.Tensor,
      max_seq_len: int,
      topk_backend: str = "auto",
@@ -827,7 +859,7 @@ index 4ce1ced..db6e55a 100644
  ) -> None:
      """Score and select compressed prefill blocks in bounded chunks.
  
-@@ -726,15 +813,18 @@ def qsa_select_paged_prefill(
+@@ -726,15 +845,18 @@ def qsa_select_paged_prefill(
      assert q.dtype == k_cache.dtype, "Q and the compressed K cache must match"
      rows = q.shape[0]
      logits_width = qsa_prefill_logits_width(
@@ -850,7 +882,7 @@ index 4ce1ced..db6e55a 100644
      logits_workspace = q.new_empty(budget_bytes // 4, dtype=torch.float32)
  
      topk_workspace = torch.empty(
-@@ -765,7 +855,10 @@ def qsa_select_paged_prefill(
+@@ -765,7 +887,10 @@ def qsa_select_paged_prefill(
              topk_workspace,
              topk_backend,
              prefill=True,
