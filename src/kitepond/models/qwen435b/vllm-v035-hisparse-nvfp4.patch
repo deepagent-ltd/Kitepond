@@ -1487,10 +1487,10 @@ index f92fa9d..4050fbe 100644
                      logits_bytes += get_workspace_size(
                          cfg.scheduler_config.max_num_batched_tokens,
 diff --git a/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py b/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
-index a3a63a8..6991150 100644
+index a3a63a8..91343a2 100644
 --- a/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
 +++ b/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
-@@ -9,15 +9,20 @@ from typing import TYPE_CHECKING
+@@ -9,16 +9,22 @@ from typing import TYPE_CHECKING
  import torch
  
  from vllm.config import VllmConfig
@@ -1510,9 +1510,11 @@ index a3a63a8..6991150 100644
 +    split_decodes_and_prefills,
 +)
  from vllm.v1.hisparse.runtime import (
++    HiSparseCacheHandle,
      HiSparsePrefillStagingPlan,
      build_hisparse_prefill_staging_plan,
-@@ -48,30 +53,40 @@ def _expand_qsa_indices_kernel(
+     hisparse_staging_block_capacity,
+@@ -48,30 +54,40 @@ def _expand_qsa_indices_kernel(
      BLOCK_TOPK: tl.constexpr,
      COMPRESS_RATIO: tl.constexpr,
      COLUMN_BLOCK: tl.constexpr,
@@ -1556,7 +1558,7 @@ index a3a63a8..6991150 100644
          )
      if launch_pdl:
          tl.extra.cuda.gdc_launch_dependents()
-@@ -84,10 +99,12 @@ def expand_qsa_block_indices(
+@@ -84,10 +100,12 @@ def expand_qsa_block_indices(
      out: torch.Tensor,
      *,
      valid_counts_out: torch.Tensor | None = None,
@@ -1570,7 +1572,7 @@ index a3a63a8..6991150 100644
      assert block_indices.shape == (query_positions.numel(), block_topk)
      assert block_indices.stride(1) == 1 and out.stride(1) == 1
      assert out.shape == (block_indices.shape[0], output_width)
-@@ -106,6 +123,8 @@ def expand_qsa_block_indices(
+@@ -106,11 +124,107 @@ def expand_qsa_block_indices(
          BLOCK_TOPK=block_topk,
          COMPRESS_RATIO=compress_ratio,
          COLUMN_BLOCK=column_block,
@@ -1579,7 +1581,106 @@ index a3a63a8..6991150 100644
          launch_pdl=current_platform.is_arch_support_pdl(),
          num_warps=4,
      )
-@@ -124,9 +143,12 @@ def build_qsa_hisparse_index_group(
+ 
+ 
++@triton.jit(
++    do_not_specialize=[
++        "num_requests", "first_request", "num_pages", "num_rows", "num_slots", "padded_slots",
++    ]
++)
++def _compact_qsa_sources_kernel(
++    slots_ptr, requests_ptr, table_ptr, host_ptr, gpu_ptr, miss_ptr,
++    owners_ptr, selected_host_ptr, selected_gpu_ptr, selected_miss_ptr,
++    stride_table, num_requests, first_request, num_pages, num_rows,
++    num_slots, padded_slots,
++    WIDTH: tl.constexpr, PAGE: tl.constexpr, TILE: tl.constexpr,
++):
++    i = tl.program_id(0) * TILE + tl.arange(0, TILE)
++    keep = i < num_slots
++    request = tl.load(requests_ptr + i // WIDTH, mask=keep, other=-1) - first_request
++    token = tl.load(slots_ptr + i, mask=keep, other=-1)
++    page = tl.maximum(token, 0) // PAGE
++    valid = (request >= 0) & (request < num_requests) & (token >= 0)
++    mapped = tl.load(
++        table_ptr + request * stride_table + page,
++        mask=valid & (page < num_pages), other=0,
++    )
++    src = mapped * PAGE + tl.maximum(token, 0) % PAGE
++    valid = (mapped > 0) & (src < num_rows)
++    # The remap reserves page 0 for padding. One column copies each
++    # distinct source row, including when requests share a prefix page.
++    empty = tl.full((TILE,), -1, tl.int32)
++    prev = tl.atomic_cas(owners_ptr + tl.where(valid, src, 0), empty, i, sem="relaxed")
++    unique = valid & (prev == -1)
++    slot = tl.where(prev == -1, i, prev)
++    tl.store(slots_ptr + i, tl.where(valid, slot, -1), mask=keep)
++    host = tl.load(host_ptr + src, mask=unique, other=-1)
++    gpu = tl.load(gpu_ptr + src, mask=unique, other=-1)
++    miss = tl.load(miss_ptr + src, mask=unique, other=0)
++    tl.store(selected_host_ptr + i, host, mask=i < padded_slots)
++    tl.store(selected_gpu_ptr + i, gpu, mask=i < padded_slots)
++    tl.store(selected_miss_ptr + i, miss, mask=i < padded_slots)
++
++
++def _compact_qsa_sources(
++    plan: HiSparsePrefillStagingPlan, slots: torch.Tensor, requests: torch.Tensor
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Rewrite logical columns in place, without a data-dependent allocation."""
++    table = plan.block_table
++    page = plan.block_size
++    padded = cdiv(slots.numel(), page) * page
++    assert plan.gpu_row_ids is not None and padded <= plan.row_ids.numel()
++    assert slots.is_contiguous() and slots.shape[0] <= requests.numel()
++    assert requests.stride(0) == table.stride(1) == 1
++    owners = torch.full_like(plan.row_ids, -1)
++    host, gpu, miss = slots.new_empty((3, 1, padded)).unbind()
++    tile = 256
++    _compact_qsa_sources_kernel[(cdiv(padded, tile),)](
++        slots, requests, table, plan.row_ids, plan.gpu_row_ids, plan.miss_mask,
++        owners, host, gpu, miss,
++        table.stride(0), table.shape[0], plan.first_request, table.shape[1],
++        plan.row_ids.numel(), slots.numel(), padded,
++        WIDTH=slots.shape[1], PAGE=page, TILE=tile,
++    )
++    return host, gpu, miss
++
++
++def _stage_selected_nvfp4(
++    cache: HiSparseCacheHandle,
++    plan: HiSparsePrefillStagingPlan,
++    requests: torch.Tensor,
++    positions: torch.Tensor,
++    indices: torch.Tensor,
++    dcp_rank: int,
++    source: torch.Tensor,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Stage only the packed rows addressed by a short DCP4 suffix."""
++    assert cache.view is not None
++    cache.ensure_prefill_gpu_sources(plan)
++    # One local row per complete compression group, plus the causal tail.
++    slots = plan.row_ids.new_empty((indices.shape[0], indices.shape[1] + 1))
++    counts = slots.new_empty((slots.shape[0],))
++    expand_qsa_block_indices(
++        indices, positions, 4, slots,
++        valid_counts_out=counts, dcp_size=4, dcp_rank=dcp_rank,
++    )
++    host, gpu, miss = _compact_qsa_sources(plan, slots, requests)
++    n = host.numel()
++    width = source.shape[-1]
++    staged = slots.new_empty(
++        (n // plan.block_size, plan.block_size, width), dtype=source.dtype
++    )
++    cache.runtime.gather_resident_rows(cache.view.cache, staged.view(-1, width), gpu[0])
++    cache.runtime.cache_ops.hisparse_gather_plan(
++        source.view(-1, width), staged, host, plan.dst_rows[:, :n], miss,
++    )
++    return staged, slots, counts
++
++
+ def build_qsa_hisparse_index_group(
+     vllm_config: VllmConfig,
+     block_topk: int,
+@@ -124,9 +238,12 @@ def build_qsa_hisparse_index_group(
      if vllm_config.attention_config.hisparse_config is None:
          return None
      max_rows = get_sparse_mla_index_group_max_rows(vllm_config)
@@ -1593,7 +1694,7 @@ index a3a63a8..6991150 100644
          dtype=torch.int32,
          device=device,
      )
-@@ -172,7 +194,11 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
+@@ -172,7 +289,11 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
          device: torch.device,
      ) -> None:
          super().__init__(kv_cache_spec, layer_names, vllm_config, device)
@@ -1606,7 +1707,7 @@ index a3a63a8..6991150 100644
          self.token_to_req_buffer = torch.empty(
              vllm_config.scheduler_config.max_num_batched_tokens,
              dtype=torch.int32,
-@@ -194,15 +220,30 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
+@@ -194,15 +315,30 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
          if num_prefills:
              seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
              assert seq_lens_cpu is not None
@@ -1641,7 +1742,7 @@ index a3a63a8..6991150 100644
                  )
              )
          return Qwen4ExpQSAHiSparseMetadata(
-@@ -262,6 +303,8 @@ def run_hisparse_qsa_attention(
+@@ -262,6 +398,8 @@ def run_hisparse_qsa_attention(
              positions[:num_decode_tokens],
              layer.indexer.compress_ratio,
              logical,
@@ -1650,7 +1751,7 @@ index a3a63a8..6991150 100644
          )
          group.set_logical_topk_ready(0)
          physical, valid_counts = group.convert_logical_to_physical_topk(
-@@ -281,6 +324,7 @@ def run_hisparse_qsa_attention(
+@@ -281,24 +419,50 @@ def run_hisparse_qsa_attention(
              use_prefill_config,
              out[:num_decode_tokens],
              output_gate[:num_decode_tokens],
@@ -1658,6 +1759,54 @@ index a3a63a8..6991150 100644
              valid_counts=valid_counts,
          )
      if num_decode_tokens < num_tokens:
+         host_rows = cache.runtime.host_cache.view(
+             -1, metadata.block_size, cache.runtime.row_width
+         )
+-        staged_cache, block_table, req_ids = group.stage_prefill_rows(
+-            0, host_rows, metadata
+-        )
++        assert metadata.prefill is not None
++        plan = metadata.prefill.host_staging_plan
++        indices = block_indices[num_decode_tokens:]
++        prefill_positions = positions[num_decode_tokens:]
++        counts = None
++        dcp4 = impl.is_nvfp4 and impl.dcp_world_size == 4
++        max_rows = indices.shape[0] * (indices.shape[1] + 1)
++        max_pages = cdiv(max_rows, plan.block_size)
++        # Keep the shared full-page gather for bulk prefill. The row plan
++        # pays for itself when even disjoint selections halve the payload.
++        if (
++            dcp4
++            and layer.indexer.compress_ratio == 4
++            and cache.view is not None
++            and cache.block_table is not None
++            and cache.view.block_size == plan.block_size
++            and 2 * max_pages * plan.block_size <= plan.row_ids.numel()
++        ):
++            block_table = plan.block_table
++            req_ids = metadata.req_id_per_token[num_decode_tokens:]
++            staged_cache, indices, counts = _stage_selected_nvfp4(
++                cache, plan, req_ids, prefill_positions, indices, impl.dcp_rank, host_rows
++            )
++        else:
++            staged_cache, block_table, req_ids = group.stage_prefill_rows(
++                0, host_rows, metadata
++            )
+         impl.attend(
+             layer,
+             query[num_decode_tokens:],
+             kv_view(staged_cache),
+-            block_indices[num_decode_tokens:],
++            indices,
+             block_table,
+             req_ids,
+             use_prefill_config,
+             out[num_decode_tokens:],
+             output_gate[num_decode_tokens:],
+-            positions=positions[num_decode_tokens:],
++            positions=prefill_positions,
++            valid_counts=counts,
+         )
 diff --git a/vllm/models/qwen4_exp/nvidia/qsa_indexer.py b/vllm/models/qwen4_exp/nvidia/qsa_indexer.py
 index be74795..17dfe46 100644
 --- a/vllm/models/qwen4_exp/nvidia/qsa_indexer.py

@@ -213,6 +213,87 @@ def check_dcp_hot_slots(page, block_bytes):
     print(f"QSA compact DCP hot slots matched logical NVFP4 attention and LSE, page={page}")
 
 
+def check_short_prefill():
+    """Replay packed host/resident gathers with shared prefix pages and a decode offset."""
+    from types import SimpleNamespace
+
+    from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4_triton import gather_nvfp4_resident_rows
+    from vllm.models.qwen4_exp.nvidia.qsa_hisparse import _stage_selected_nvfp4
+    from vllm.v1.hisparse.runtime import (
+        HiSparseCacheHandle, HiSparseRuntime, PagedCacheView,
+        build_hisparse_prefill_staging_plan,
+    )
+
+    page, width, stride = 320, 576, 563328
+    host = torch.empty((45, page, width), dtype=torch.uint8, pin_memory=True).random_()
+    table = torch.arange(1, 49, dtype=torch.int32, device="cuda").view(2, 24)
+    table[1, :4] = table[0, :4]
+    table[1, 4:] -= 4
+    lengths = torch.full((2,), page * 24, dtype=torch.int32, device="cuda")
+    plan = build_hisparse_prefill_staging_plan(table, lengths, page, 48, first_request=2)
+    runtime = SimpleNamespace(
+        request_state_indices=torch.tensor([2, 3, 1, 0], device="cuda"),
+        cache_ops=torch.ops._C_cache_ops, gather_resident_rows=gather_nvfp4_resident_rows,
+        prefill_staging_context_tokens=None,
+    )
+    handle = HiSparseCacheHandle(runtime)
+    raw = torch.randint(256, (9 * stride,), dtype=torch.uint8, device="cuda")
+    handle.view = PagedCacheView.bind(
+        raw, dtype=torch.uint8, row_width=width, byte_offset=page * width,
+        block_stride=stride, num_blocks=9, block_size=page,
+    )
+    handle.block_table = torch.zeros_like(table)
+    handle.block_table[:, -4:] = torch.arange(1, 9, device="cuda").view(2, 4)
+    handle.ensure_prefill_gpu_sources(plan)
+    full = HiSparseRuntime.gather_prefill_cache(runtime, host, plan, handle.view.cache)
+    plan = build_hisparse_prefill_staging_plan(
+        table, lengths, page, 48, first_request=2, host_blocks=host.shape[0],
+    )
+    handle.ensure_prefill_gpu_sources(plan)
+    for tensor in (plan.row_ids, plan.dst_rows, plan.miss_mask, plan.gpu_row_ids):
+        assert tensor.numel() == host.shape[0] * page
+        assert tensor.untyped_storage().nbytes() == tensor.numel() * tensor.element_size()
+    bounded = HiSparseRuntime.gather_prefill_cache(runtime, host, plan, handle.view.cache)
+    # Compare the 44 distinct data pages against their independent sources.
+    gpu = plan.gpu_row_ids[0]
+    src = plan.row_ids[0]
+    valid = src >= page
+    assert valid.sum() == (host.shape[0] - 1) * page
+    data = bounded.view(-1, width)
+    assert torch.equal(data[valid], full.view(-1, width)[:valid.numel()][valid])
+    cpu = valid & (gpu < 0)
+    assert torch.equal(data[cpu], host.view(-1, width).cuda()[src[cpu]])
+    ids = gpu[gpu >= 0]
+    assert ids.numel() == 8 * page
+    assert torch.equal(data[gpu >= 0], handle.view.cache[ids // page, ids % page])
+    reqs = torch.arange(12, dtype=torch.int32, device="cuda") // 6
+    requests = reqs + plan.first_request
+    positions = page * 24 * 4 - 6 + torch.arange(12, device="cuda") % 6
+    selected = torch.randint(0, page * 24 - 2, (12, 512), dtype=torch.int32, device="cuda")
+    selected[:, :5] = torch.tensor([-1, 0, 319, 320, page * 24 - 3], device="cuda")
+    for rank in range(4):
+        def stage():
+            return _stage_selected_nvfp4(handle, plan, requests, positions, selected, rank, host)
+
+        stage()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=torch.cuda.current_stream()):
+            staged, slots, _ = stage()
+        for index in (0, page * 23):
+            selected[:, 6:36] = index
+            graph.replay()
+            expected = torch.nn.functional.pad(selected, (0, 1), value=-1)
+            seq = positions + 1
+            expected[:, -1] = torch.where(seq % 4 > rank, seq // 4, -1)
+            valid = expected >= 0
+            rows = plan.block_table[reqs[:, None], expected.clamp_min(0) // page] * page
+            source, dest = (rows + expected % page)[valid], slots[valid]
+            assert torch.equal(slots >= 0, valid)
+            assert dest.max() < slots.numel() and dest.unique().numel() == source.unique().numel()
+            assert torch.equal(staged.view(-1, width)[dest], full.view(-1, width)[source])
+    print("QSA short prefill replay matched packed NVFP4 host and resident rows")
+
+
 def main():
     verify_qwen4_runtime()
     if torch.cuda.get_device_capability() != (12, 0):
@@ -233,6 +314,7 @@ def main():
         check_paged_selection(400, 563328, rows=1057, width=4097, prefill_only=True)
         check_dcp_hot_slots(320, 563328)
         check_dcp_hot_slots(576, 663552)
+        check_short_prefill()
 
 
 if __name__ == "__main__":
