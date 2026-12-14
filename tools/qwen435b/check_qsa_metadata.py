@@ -300,7 +300,15 @@ class HiSparseDispatchTests(unittest.TestCase):
         )
         with patch("vllm.models.qwen4_exp.nvidia.qsa_hisparse.get_dcp_group",
                    return_value=SimpleNamespace(rank_in_group=0)):
-            before = builder.build(0, request).prefill.host_staging_plan
+            with patch(
+                "vllm.models.qwen4_exp.nvidia.qsa_hisparse.build_hisparse_prefill_staging_plan",
+                wraps=build_hisparse_prefill_staging_plan,
+            ) as build_plan:
+                prefill = builder.build(0, request).prefill
+                build_plan.assert_not_called()
+                before = prefill.host_staging_plan
+                self.assertIs(prefill.host_staging_plan, before)
+                build_plan.assert_called_once()
             runtime.host_cache = torch.empty(6 * 64, 576, dtype=torch.uint8)
             after = builder.build(0, request).prefill.host_staging_plan
         self.assertEqual(before.row_ids.numel(), 9 * 64)

@@ -1559,10 +1559,16 @@ index f92fa9d..4050fbe 100644
                      logits_bytes += get_workspace_size(
                          cfg.scheduler_config.max_num_batched_tokens,
 diff --git a/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py b/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
-index a3a63a8..91343a2 100644
+index a3a63a8..f81c22d 100644
 --- a/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
 +++ b/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
-@@ -9,16 +9,22 @@ from typing import TYPE_CHECKING
+@@ -4,21 +4,28 @@
+ 
+ from collections.abc import Callable
+ from dataclasses import dataclass
++from functools import cached_property
+ from typing import TYPE_CHECKING
+ 
  import torch
  
  from vllm.config import VllmConfig
@@ -1586,7 +1592,7 @@ index a3a63a8..91343a2 100644
      HiSparsePrefillStagingPlan,
      build_hisparse_prefill_staging_plan,
      hisparse_staging_block_capacity,
-@@ -48,30 +54,40 @@ def _expand_qsa_indices_kernel(
+@@ -48,30 +55,40 @@ def _expand_qsa_indices_kernel(
      BLOCK_TOPK: tl.constexpr,
      COMPRESS_RATIO: tl.constexpr,
      COLUMN_BLOCK: tl.constexpr,
@@ -1630,7 +1636,7 @@ index a3a63a8..91343a2 100644
          )
      if launch_pdl:
          tl.extra.cuda.gdc_launch_dependents()
-@@ -84,10 +100,12 @@ def expand_qsa_block_indices(
+@@ -84,10 +101,12 @@ def expand_qsa_block_indices(
      out: torch.Tensor,
      *,
      valid_counts_out: torch.Tensor | None = None,
@@ -1644,7 +1650,7 @@ index a3a63a8..91343a2 100644
      assert block_indices.shape == (query_positions.numel(), block_topk)
      assert block_indices.stride(1) == 1 and out.stride(1) == 1
      assert out.shape == (block_indices.shape[0], output_width)
-@@ -106,11 +124,107 @@ def expand_qsa_block_indices(
+@@ -106,11 +125,107 @@ def expand_qsa_block_indices(
          BLOCK_TOPK=block_topk,
          COMPRESS_RATIO=compress_ratio,
          COLUMN_BLOCK=column_block,
@@ -1752,7 +1758,7 @@ index a3a63a8..91343a2 100644
  def build_qsa_hisparse_index_group(
      vllm_config: VllmConfig,
      block_topk: int,
-@@ -124,9 +238,12 @@ def build_qsa_hisparse_index_group(
+@@ -124,9 +239,12 @@ def build_qsa_hisparse_index_group(
      if vllm_config.attention_config.hisparse_config is None:
          return None
      max_rows = get_sparse_mla_index_group_max_rows(vllm_config)
@@ -1766,7 +1772,34 @@ index a3a63a8..91343a2 100644
          dtype=torch.int32,
          device=device,
      )
-@@ -172,7 +289,11 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
+@@ -145,7 +263,25 @@ def build_qsa_hisparse_index_group(
+ 
+ @dataclass
+ class Qwen4ExpQSAHiSparsePrefillMetadata:
+-    host_staging_plan: HiSparsePrefillStagingPlan
++    block_table: torch.Tensor
++    local_lens: torch.Tensor
++    block_size: int
++    block_capacity: int
++    first_request: int
++    host_blocks: int | None
++
++    @cached_property
++    def host_staging_plan(self) -> HiSparsePrefillStagingPlan:
++        # The connector publishes residency after metadata construction.
++        # Resident batches read the block table directly and need no remap.
++        return build_hisparse_prefill_staging_plan(
++            self.block_table,
++            self.local_lens,
++            self.block_size,
++            self.block_capacity,
++            self.first_request,
++            host_blocks=self.host_blocks,
++        )
+ 
+ 
+ @dataclass(kw_only=True)
+@@ -172,7 +308,11 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
          device: torch.device,
      ) -> None:
          super().__init__(kv_cache_spec, layer_names, vllm_config, device)
@@ -1779,7 +1812,7 @@ index a3a63a8..91343a2 100644
          self.token_to_req_buffer = torch.empty(
              vllm_config.scheduler_config.max_num_batched_tokens,
              dtype=torch.int32,
-@@ -194,15 +315,30 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
+@@ -194,16 +334,29 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
          if num_prefills:
              seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
              assert seq_lens_cpu is not None
@@ -1800,21 +1833,25 @@ index a3a63a8..91343a2 100644
 +                    if host is not None:
 +                        host_blocks = host.shape[0] // block_size
              prefill = Qwen4ExpQSAHiSparsePrefillMetadata(
-                 build_hisparse_prefill_staging_plan(
-                     common_attn_metadata.block_table_tensor[num_decodes:],
+-                build_hisparse_prefill_staging_plan(
+-                    common_attn_metadata.block_table_tensor[num_decodes:],
 -                    common_attn_metadata.seq_lens[num_decodes:],
-+                    local_lens,
-                     block_size,
+-                    block_size,
 -                    hisparse_staging_block_capacity(
 -                        seq_lens_cpu[num_decodes:], block_size
 -                    ),
-+                    hisparse_staging_block_capacity(local_upper, block_size),
-                     first_request=num_decodes,
-+                    host_blocks=host_blocks,
-                 )
+-                    first_request=num_decodes,
+-                )
++                common_attn_metadata.block_table_tensor[num_decodes:],
++                local_lens,
++                block_size,
++                hisparse_staging_block_capacity(local_upper, block_size),
++                first_request=num_decodes,
++                host_blocks=host_blocks,
              )
          return Qwen4ExpQSAHiSparseMetadata(
-@@ -262,6 +398,8 @@ def run_hisparse_qsa_attention(
+             **vars(metadata),
+@@ -262,6 +415,8 @@ def run_hisparse_qsa_attention(
              positions[:num_decode_tokens],
              layer.indexer.compress_ratio,
              logical,
@@ -1823,7 +1860,7 @@ index a3a63a8..91343a2 100644
          )
          group.set_logical_topk_ready(0)
          physical, valid_counts = group.convert_logical_to_physical_topk(
-@@ -281,24 +419,50 @@ def run_hisparse_qsa_attention(
+@@ -281,24 +436,50 @@ def run_hisparse_qsa_attention(
              use_prefill_config,
              out[:num_decode_tokens],
              output_gate[:num_decode_tokens],
