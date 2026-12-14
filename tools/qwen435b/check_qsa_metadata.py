@@ -24,6 +24,7 @@ from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.hisparse.binding import fit_mamba_blocks_to_attention
 from vllm.v1.hisparse.layout import _DCPResidentManager
+from vllm.v1.hisparse.runtime import build_hisparse_prefill_staging_plan
 from vllm.v1.hisparse.types import ACTIVE_TAIL_PAGES
 from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
@@ -309,6 +310,28 @@ class HiSparseDispatchTests(unittest.TestCase):
             rows = getattr(after, attr)
             torch.testing.assert_close(rows, getattr(before, attr)[:, :6 * 64])
             self.assertEqual(rows.untyped_storage().nbytes(), 6 * 64 * rows.element_size())
+
+    def test_staging_uses_resident_subpages_in_request_order(self):
+        table = torch.tensor([[1, 2], [1, 3]], dtype=torch.int32)
+        plan = build_hisparse_prefill_staging_plan(
+            table, torch.tensor([8, 8]), 4, 4, 0,
+        )
+        # Two subpages per host page, with the last column outside the
+        # resident window. Requests use state rows in the opposite order.
+        resident = torch.tensor([[7, 0, 3, 5], [7, 0, 4, 6]], dtype=torch.int32)
+        state_rows = torch.tensor([1, 0], dtype=torch.int32)
+        plan.ensure_gpu_sources(resident[:, :3], state_rows, 2)
+        # The null page misses, the shared page appears once and the
+        # unused slot at the end has no DMA or device source.
+        self.assertEqual(plan.gpu_row_ids.tolist(), [[
+            -1, -1, -1, -1, 14, 15, -1, -1, 8, 9, -1, -1,
+            6, 7, -1, -1, -1, -1, -1, -1,
+        ]])
+        self.assertEqual(plan.miss_mask.tolist(), [[1] * 4 + [0, 0, 1, 1] * 3 + [0] * 4])
+        plan.ensure_gpu_sources(resident[:, :2], state_rows, 4)
+        self.assertEqual(plan.gpu_row_ids.tolist(), [
+            [-1] * 4 + [28, 29, 30, 31] + [-1] * 12,
+        ])
 
     def test_verification_uses_hot_rows(self):
         verify_qwen4_runtime()

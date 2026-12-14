@@ -81,7 +81,7 @@ SOURCES = {
     ),
     "vllm/v1/hisparse/runtime.py": (
         "f76faf95413f49894d255e7aad7168c59fca1967818b3e7e218486d25ae70239",
-        "09f5167a1c50acd23fd1184ab738272d2e93cd0df9250ba03ee65e2fb18bbe9c",
+        "8f10882a85c69b522597912b89370b25c61a61bd0dbce8d8edeb0156af2425b5",
     ),
 }
 

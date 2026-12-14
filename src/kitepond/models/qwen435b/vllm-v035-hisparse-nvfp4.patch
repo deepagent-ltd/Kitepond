@@ -2217,7 +2217,7 @@ index 3f6edfd..bd5d201 100644
          "per replica, shared by its TP ranks" if shared_host_pool else "per rank",
      )
 diff --git a/vllm/v1/hisparse/runtime.py b/vllm/v1/hisparse/runtime.py
-index 6dc2d74..efee47a 100644
+index 6dc2d74..253e82e 100644
 --- a/vllm/v1/hisparse/runtime.py
 +++ b/vllm/v1/hisparse/runtime.py
 @@ -415,7 +415,7 @@ def release_pinned_state(
@@ -2243,7 +2243,68 @@ index 6dc2d74..efee47a 100644
          <= compact_sorted[-1]
      )
      unique_ids = torch.where(valid, unique_ids, -1)
-@@ -546,6 +550,8 @@ def build_hisparse_prefill_staging_plan(
+@@ -494,9 +498,6 @@ class HiSparsePrefillStagingPlan:
+         num_rows, num_cols = new_bt.shape
+         if num_rows == 0 or state_indices.shape[0] < num_rows:
+             return
+-        resident_block_table = resident_state_rows.index_select(
+-            0, state_indices[:num_rows].clamp(min=0)
+-        )
+         # One representative (row, col) per unique host block: any request
+         # referencing the block holds an equivalent (refcounted) resident view.
+         flat_pos = torch.arange(num_rows * num_cols, device=device)
+@@ -506,33 +507,28 @@ class HiSparsePrefillStagingPlan:
+         rep.scatter_reduce_(
+             0, new_bt.reshape(-1), flat_pos, reduce="amin", include_self=True
+         )
+-        rep_row = (rep // num_cols).clamp(max=resident_block_table.shape[0] - 1)
++        rep_row = state_indices[:num_rows].clamp(min=0)[
++            (rep // num_cols).clamp(max=num_rows - 1)
++        ]
+         rep_col = rep % num_cols
+         pages_per_block = block_size // resident_block_size
++        res_cols = resident_state_rows.shape[1]
+         res_pos = rep_col[:, None] * pages_per_block + torch.arange(
+             pages_per_block, device=device
+         )
+-        res_cols = resident_block_table.shape[1]
+-        res_blocks = torch.where(
+-            res_pos < res_cols,
+-            torch.gather(
+-                resident_block_table.to(torch.int64)[rep_row],
+-                1,
+-                res_pos.clamp(max=max(res_cols - 1, 0)),
+-            ),
+-            torch.zeros_like(res_pos),
+-        )
+-        offsets = torch.arange(block_size, device=device)
+-        per_off_block = res_blocks[:, offsets // resident_block_size]
+-        gpu_rows = (
+-            per_off_block * resident_block_size
+-            + (offsets % resident_block_size)[None, :]
+-        )
+-        # Block id 0 is the null block in both id spaces.
+-        valid_rows = self.row_ids.view(num_unique, block_size) >= 0
+-        hit = (per_off_block > 0) & (host_ids[:, None] > 0) & valid_rows
+-        self.gpu_row_ids = torch.where(hit, gpu_rows, -1).reshape(1, -1).to(torch.int32)
+-        self.miss_mask = ((self.gpu_row_ids < 0) & valid_rows.view(1, -1)).int()
++        # Select each resident page once. Expanding the full table or the
++        # page numbers to one 64-bit entry per KV row can dominate staging.
++        res_blocks = resident_state_rows[
++            rep_row[:, None], res_pos.clamp(max=res_cols - 1)
++        ]
++        hit = (res_pos < res_cols) & (res_blocks > 0) & (host_ids[:, None] > 0)
++        offsets = torch.arange(resident_block_size, device=device, dtype=torch.int32)
++        gpu_rows = res_blocks.to(torch.int32)[:, :, None] * resident_block_size + offsets
++        valid = self.row_ids.view_as(gpu_rows) >= 0
++        self.gpu_row_ids = torch.where(
++            hit[:, :, None] & valid, gpu_rows, -1
++        ).view(1, -1)
++        self.miss_mask = ((self.gpu_row_ids < 0) & valid.view(1, -1)).int()
+         self.gpu_source_key = source_key
+ 
+ 
+@@ -546,6 +542,8 @@ def build_hisparse_prefill_staging_plan(
      block_size: int,
      staging_block_capacity: int,
      first_request: int,
@@ -2252,7 +2313,7 @@ index 6dc2d74..efee47a 100644
  ) -> HiSparsePrefillStagingPlan:
      """Build an asynchronous layer-independent host-cache staging remap."""
      device = block_table.device
-@@ -562,7 +568,9 @@ def build_hisparse_prefill_staging_plan(
+@@ -562,7 +560,9 @@ def build_hisparse_prefill_staging_plan(
          max=block_table.shape[1] - 1
      )
      referenced = torch.where(valid, block_table.flatten()[flat_positions], 0)
@@ -2263,7 +2324,7 @@ index 6dc2d74..efee47a 100644
      scratch_index = block_table.numel()
      scatter_positions = torch.where(valid, flat_positions, scratch_index)
      remapped = torch.where(valid, referenced_bt.flatten(), 0)
-@@ -680,6 +688,8 @@ class HiSparseRuntime:
+@@ -680,6 +680,8 @@ class HiSparseRuntime:
      ) -> None:
          self.backend = get_hisparse_backend()
          self.backend.check_available()
@@ -2272,7 +2333,7 @@ index 6dc2d74..efee47a 100644
          self.max_num_reqs = max_num_reqs
          self.row_width = row_width
          self.kv_dtype = kv_dtype
-@@ -825,13 +835,24 @@ class HiSparseRuntime:
+@@ -825,13 +827,24 @@ class HiSparseRuntime:
  
          num_blocks = plan.row_ids.shape[1] // plan.block_size
          min_blocks = cdiv(_MIN_STAGED_PREFILL_KV_ROWS, plan.block_size)
