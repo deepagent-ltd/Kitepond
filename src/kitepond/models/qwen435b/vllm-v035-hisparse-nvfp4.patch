@@ -1976,24 +1976,26 @@ index 09d6a19..4484acb 100644
                  )
          # Fine-grained hash hits require compatible cache managers in every
 diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
-index 9f3b816..dbbfa86 100644
+index 9f3b816..20fad27 100644
 --- a/vllm/v1/core/sched/scheduler.py
 +++ b/vllm/v1/core/sched/scheduler.py
-@@ -624,10 +624,23 @@ class Scheduler(SchedulerInterface):
+@@ -624,10 +624,25 @@ class Scheduler(SchedulerInterface):
          ckpt_block_size = (
              self.hash_block_size if self.mamba_partial_cache_hit else self.block_size
          )
-+        # Qwen4 DCP states span a logical page. Stopping at a later local
-+        # page can skip the last reusable hash boundary when the final chunk
-+        # cannot export its Mamba checkpoint. Keep ordinary chunks unchanged.
++        # Qwen4 DCP workers fit their state pages after engine startup.
++        # The scheduler's mamba_block_size can still be the initial hint.
++        # Use the resolved hash span to stop at the last reusable stripe.
 +        cache_alignment = block_size
 +        if (
 +            self.mamba_partial_cache_hit
-+            and block_size < self.hash_block_size == self.cache_config.mamba_block_size
++            and block_size < self.hash_block_size
 +            and self.cache_config.cache_dtype == "nvfp4"
 +            and self.vllm_config.model_config.qwen4_replicates_dcp_kv(
 +                self.vllm_config.parallel_config
 +            )
++            and self.hash_block_size
++            == block_size * self.vllm_config.parallel_config.decode_context_parallel_size
 +        ):
 +            cache_alignment = self.hash_block_size
          last_cache_position = get_reusable_prefix_length(

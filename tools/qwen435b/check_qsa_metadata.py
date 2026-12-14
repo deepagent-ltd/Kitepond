@@ -120,8 +120,14 @@ class QSAGroupingTests(unittest.TestCase):
 
         # Preserve full intermediate chunks. The final unaligned query
         # needs an explicit stop so the next turn can reuse its state.
-        self.assertEqual(chunks(114688, 0), [8000] * 14 + [1920, 768])
-        self.assertEqual(chunks(278528, 272000), [5760, 768])
+        # EngineCore can retain the startup hint even though all workers
+        # have already agreed on a larger Mamba state page.
+        for hint in (64, 320, 1280, None):
+            with self.subTest(mamba_block_size=hint):
+                scheduler.cache_config.mamba_block_size = hint
+                self.assertEqual(chunks(114688, 0), [8000] * 14 + [1920, 768])
+                self.assertEqual(chunks(278528, 272000), [5760, 768])
+        scheduler.cache_config.mamba_block_size = 1280
         self.assertEqual(chunks(8192, 0), [8192])
         self.assertEqual(chunks(8192, 7680), [512])
         model.qwen4_replicates_dcp_kv = lambda p: False
