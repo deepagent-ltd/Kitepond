@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import tomllib
 import unittest
 import warnings
 from contextlib import redirect_stderr, redirect_stdout
@@ -723,8 +724,9 @@ class QwenReleaseBuildTests(unittest.TestCase):
             )
             project_path = repository / "pyproject.toml"
             project = project_path.read_text(encoding="utf-8")
+            version = tomllib.loads(project)["project"]["version"]
             project_path.write_text(
-                project.replace('version = "0.2.1"', 'version = "0.2.0"')
+                project.replace(f'version = "{version}"', 'version = "0.2.0"', 1)
                 .replace(', "qwen-runtime.zip", "qwen-runtime.json"', ''),
                 encoding="utf-8",
             )
