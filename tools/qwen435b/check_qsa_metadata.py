@@ -20,6 +20,8 @@ from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.core.kv_cache_planning import can_share_block_table
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.hisparse.layout import _DCPResidentManager
+from vllm.v1.hisparse.types import ACTIVE_TAIL_PAGES
 from vllm.v1.kv_cache_interface import AttentionSpec
 
 
@@ -53,6 +55,22 @@ def batch(first, second):
 
 
 class QSAGroupingTests(unittest.TestCase):
+    def test_dcp_resident_window_covers_unaligned_inflight_batches(self):
+        manager = _DCPResidentManager
+        cfg = manager.config(dcp_size=4)
+        block = 576
+        span = block * 4
+        for tokens in (1, span, span + 1, 8192, 16384):
+            with self.subTest(tokens=tokens):
+                # Slide a full scheduling window over all offsets in one page.
+                pages = max((start + tokens - 1) // span + 1 for start in range(span))
+                self.assertEqual(
+                    manager.max_admission_blocks(cfg, block, tokens, 1048576),
+                    ACTIVE_TAIL_PAGES + pages,
+                )
+        self.assertEqual(manager.max_admission_blocks(cfg, block, 16384, 2048), 1)
+        self.assertEqual(manager.max_admission_blocks(cfg, block, 16384, span + 1), 2)
+
     def test_dcp_prefill_workspace_covers_one_local_chunk(self):
         limit = 512 << 20
         self.assertEqual(dcp_logits_bytes(188, 128, limit), 128 << 10)

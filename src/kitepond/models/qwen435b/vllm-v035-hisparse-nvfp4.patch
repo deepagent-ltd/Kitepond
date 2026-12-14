@@ -1650,7 +1650,7 @@ index 3220792..12fb92e 100644
                  )
                  token_position += num_rows
 diff --git a/vllm/v1/hisparse/layout.py b/vllm/v1/hisparse/layout.py
-index 3f6edfd..c78772b 100644
+index 3f6edfd..ae0e3af 100644
 --- a/vllm/v1/hisparse/layout.py
 +++ b/vllm/v1/hisparse/layout.py
 @@ -120,7 +120,22 @@ def _lay_out_hisparse_groups(
@@ -1740,7 +1740,51 @@ index 3f6edfd..c78772b 100644
  
  
  def get_hisparse_host_pool_bytes(vllm_config: VllmConfig) -> int:
-@@ -209,7 +259,14 @@ def get_hisparse_page_layer_configs(
+@@ -177,6 +227,29 @@ def _partition_hisparse_specs(
+     return source_specs, indexer_specs
+ 
+ 
++class _DCPResidentManager(HiSparseResidentManager):
++    """Charge the same logical token span as the DCP resident block table."""
++
++    @dataclass(frozen=True, slots=True)
++    class Params(HiSparseResidentManager.Params):
++        dcp_size: int
++
++    @classmethod
++    def max_admission_blocks(
++        cls,
++        config: ManagerConfig,
++        block_size: int,
++        max_in_flight_tokens: int,
++        max_model_len: int,
++    ) -> int:
++        assert isinstance(config.params, cls.Params)
++        span = block_size * config.params.dcp_size
++        # Keep the active tail while asynchronous batches finish. A window
++        # starting on the last token of a stripe can touch an extra page.
++        window = cdiv(max_in_flight_tokens + span - 1, span)
++        return min(cdiv(max_model_len, span), ACTIVE_TAIL_PAGES + window)
++
++
+ def get_hisparse_page_layer_configs(
+     vllm_config: VllmConfig, sparse_layers: dict[str, KVCacheLayerConfig]
+ ) -> dict[str, KVCacheLayerConfig]:
+@@ -202,6 +275,13 @@ def get_hisparse_page_layer_configs(
+     )
+     assert config is not None
+     resident_manager = HiSparseResidentManager.config()
++    dcp_size = vllm_config.parallel_config.decode_context_parallel_size
++    if (
++        dcp_size > 1
++        and vllm_config.model_config.qwen4_replicates_dcp_kv(vllm_config.parallel_config)
++        and all(spec.dcp_sharded for spec in source_specs.values())
++    ):
++        resident_manager = _DCPResidentManager.config(dcp_size=dcp_size)
+     hot_manager = HiSparseHotManager.config(
+         blocks_per_request=cdiv(config.device_buffer_size, gpu_block_size)
+     )
+@@ -209,7 +289,14 @@ def get_hisparse_page_layer_configs(
      for name, spec in source_specs.items():
          layer_configs[f"{name}{HISPARSE_RESIDENT_SUFFIX}"] = KVCacheLayerConfig(
              resident_manager,
@@ -1756,7 +1800,7 @@ index 3f6edfd..c78772b 100644
          )
          layer_configs[f"{name}{HISPARSE_HOT_SUFFIX}"] = KVCacheLayerConfig(
              hot_manager,
-@@ -360,17 +417,21 @@ def create_hisparse_layout(
+@@ -360,17 +447,21 @@ def create_hisparse_layout(
              spec.num_states * total_num_kv_heads * spec.state_content_size_bytes
              for spec in gqa_source_specs
          )
@@ -1781,7 +1825,7 @@ index 3f6edfd..c78772b 100644
              f"increase host_pool_gib to at least "
              f"{cdiv(min_host_blocks * logical_block_bytes * 100, GiB_bytes) / 100:.2f}."
          )
-@@ -378,7 +439,7 @@ def create_hisparse_layout(
+@@ -378,7 +469,7 @@ def create_hisparse_layout(
          "HiSparse host pool: %.2f GiB per replica holds %d tokens; pinning "
          "%.2f GiB %s.",
          host_budget / GiB_bytes,

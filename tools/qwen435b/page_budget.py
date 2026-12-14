@@ -153,6 +153,12 @@ def trace_allocations(config, allocated, scheduler_block, hash_block):
             manager, num_reprefillable_tokens=config.num_reprefillable_tokens,
             import_step_tokens=1 + config.num_speculative_tokens + config.num_lookahead_tokens,
         )
+    if hisparse is not None:
+        for resident in hisparse.resident_managers:
+            group = allocated.kv_cache_groups[resident.kv_cache_group_id]
+            assert resident.max_admission_blocks_per_request == (
+                group.max_allocated_blocks_per_request(config)
+            )
     groups = [g.layer_names[0] for g in allocated.kv_cache_groups]
 
     def drive(req_id, prompt_tokens, salt):
