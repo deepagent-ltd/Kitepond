@@ -536,6 +536,15 @@ def _prepare_qwen4_serve(args: argparse.Namespace, model) -> None:
         or attention.indexer_kv_dtype not in (None, "auto", "fp8")
     ):
         raise ValueError("Qwen4 requires native QSA and FP8 indexer KV")
+    # vLLM bypasses packed hybrid sizing for an explicit block size. Asking
+    # for the default page would then round 320 rows up to 640.
+    if (
+        tp == 4
+        and args.block_size == DCP4_PAGE_ROWS
+        and args.mamba_block_size in (None, DCP4_PAGE_ROWS * tp)
+        and args.prefix_match_unit is None
+    ):
+        args.block_size = None
     sparse = attention.hisparse_config or HiSparseConfig()
     if (
         tp == 4

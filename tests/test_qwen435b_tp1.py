@@ -119,6 +119,8 @@ class Qwen435BTP1Tests(TestCase):
             "hf_overrides": {},
             "kv_cache_dtype_skip_layers": [],
             "block_size": None,
+            "mamba_block_size": None,
+            "prefix_match_unit": None,
             "max_model_len": None,
             "max_num_batched_tokens": None,
             "max_num_seqs": None,
@@ -224,7 +226,7 @@ class Qwen435BTP1Tests(TestCase):
                     self.assertEqual(args.speculative_config["num_speculative_tokens"], 3)
                     self.assertEqual(args.attention_config.hisparse_config.device_buffer_size, 2560)
             for page, rows, expected in (
-                (320, None, 2560), (None, 2565, 2565), (None, 2048, 2048), (576, None, None),
+                (None, None, 2560), (None, 2565, 2565), (None, 2048, 2048), (576, None, None),
             ):
                 with self.subTest(page=page, rows=rows):
                     args = self.serve_args(
@@ -236,3 +238,18 @@ class Qwen435BTP1Tests(TestCase):
                     sparse = args.attention_config.hisparse_config
                     self.assertEqual(sparse.device_buffer_size, expected)
                     self.assertFalse(sparse.eager_host_mirror)
+                    self.assertEqual(args.block_size, page)
+
+            for state, unit, expected in (
+                (None, None, None), (1280, None, None), (640, None, 320), (None, 1280, 320),
+            ):
+                with self.subTest(state=state, unit=unit):
+                    args = self.serve_args(
+                        tensor_parallel_size=4, decode_context_parallel_size=4,
+                        block_size=320, mamba_block_size=state, prefix_match_unit=unit,
+                    )
+                    _prepare_qwen4_serve(args, SimpleNamespace(context_limit=1048576))
+                    self.assertEqual(args.block_size, expected)
+                    self.assertEqual(args.attention_config.hisparse_config.device_buffer_size, 2560)
+                    self.assertEqual(args.mamba_block_size, state)
+                    self.assertEqual(args.prefix_match_unit, unit)
