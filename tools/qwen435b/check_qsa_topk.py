@@ -79,11 +79,11 @@ def check_shape(rows, width, prefill, dcp=1):
     print(f"QSA top-k passed for {rows} rows, {width} columns, prefill={prefill}, DCP={dcp}")
 
 
-def check_paged_selection(rows=4, width=1048576 // 4, *, prefill_only=False):
+def check_paged_selection(page, block_bytes, rows=4, width=1048576 // 4, *, prefill_only=False):
     """Compare sharded FP8 scoring against the original full-prefix kernels."""
     from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer as ops
 
-    page, dcp = 432, 4
+    dcp = 4
     local_pages = (width + page * dcp - 1) // (page * dcp)
     query = torch.randn(rows, 4, 128, device="cuda").to(torch.float8_e4m3fn)
     keys = torch.randn(local_pages * page * dcp, 1, 128, device="cuda").to(query.dtype)
@@ -119,6 +119,10 @@ def check_paged_selection(rows=4, width=1048576 // 4, *, prefill_only=False):
             self.offset += packed.shape[0]
             return torch.cat(parts + [packed] * (dcp - len(parts)), dim=dim)
 
+    # The compressed keys occupy a slice of the hybrid slab. Check that
+    # both kernels cross a physical page using the slab stride.
+    slab = torch.empty((local_pages, block_bytes), device="cuda", dtype=keys.dtype)
+    shard = slab[:, -page * 128:].view(local_pages, page, 1, 128)
     for prefill in ((True,) if prefill_only else (False, True)):
         expected = select(keys.view(-1, page, 1, 128), lengths, 1, prefill)
         group = Gather()
@@ -126,24 +130,26 @@ def check_paged_selection(rows=4, width=1048576 // 4, *, prefill_only=False):
             for rank in range(dcp):
                 group.rank_in_group = rank
                 group.offset = 0
-                shard = keys[rank::dcp].contiguous().view(-1, page, 1, 128)
+                shard.copy_(keys[rank::dcp].view(-1, page, 1, 128))
                 actual = select(shard, (lengths + dcp - 1 - rank) // dcp, dcp, prefill)
                 assert group.offset == rows
         if rows > ops._DCP_MAX_CHUNK_ROWS:
             assert len(group.chunks) > 1
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-        print(f"QSA paged FP8 selection matched at {width * 4:,} tokens, prefill={prefill}")
+        print(f"QSA paged FP8 selection matched at {width * 4:,} tokens, prefill={prefill}, page={page}")
 
 
-def check_dcp_hot_slots():
+def check_dcp_hot_slots(page, block_bytes):
     """Compare compact local slots with logical NVFP4 attention on every rank."""
     from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4_triton import qsa_nvfp4_triton
     from vllm.models.qwen4_exp.nvidia.qsa_hisparse import expand_qsa_block_indices
+    from vllm.v1.hisparse.runtime import PagedCacheView
 
-    k, page, size = 512, 576, 4
+    k, size = 512, 4
     lengths = torch.tensor(
-        [0, 1, 2, 3, 4, 5, 63, 64, 2047, 2048, 2049, 2050, 2051, 2052,
-         2303, 2304, 2305, 1048573, 1048574, 1048575, 1048576],
+        [0, 1, 2, 3, 4, 5, 63, 64, 1279, 1280, 1281, 2047, 2048, 2049, 2050,
+         2051, 2052, 2303, 2304, 2305, 6399, 6400, 6401, 1048573, 1048574,
+         1048575, 1048576],
         device="cuda", dtype=torch.int64,
     )
     positions = lengths - 1
@@ -153,8 +159,14 @@ def check_dcp_hot_slots():
     # Full rows can pick nonadjacent blocks anywhere in a long prefix.
     stride = torch.where(visible > 65536, 113, 1)
     ids = (visible[:, None] - 1 - selected * stride[:, None]).clamp_min(-1).int()
-    table = torch.randperm(456, device="cuda", dtype=torch.int32)[None, :] + 1
-    cache = torch.randint(256, (457, page, 2, 288), device="cuda", dtype=torch.uint8)
+    pages = (1048576 + size * page - 1) // (size * page)
+    table = torch.randperm(pages, device="cuda", dtype=torch.int32)[None, :] + 1
+    raw = torch.randint(256, ((pages + 1) * block_bytes,), device="cuda", dtype=torch.uint8)
+    view = PagedCacheView.bind(
+        raw, dtype=torch.uint8, row_width=576, byte_offset=page * 576,
+        block_stride=block_bytes, num_blocks=pages + 1, block_size=page,
+    )
+    cache = view.cache.view(pages + 1, page, 2, 288)
     key, value = cache.split(144, dim=-1)
     key[..., 128:] = value[..., 128:] = 0x38
     q = torch.randn((rows, 16, 256), device="cuda", dtype=torch.bfloat16)
@@ -175,14 +187,15 @@ def check_dcp_hot_slots():
         expected = torch.where(tail, visible.int()[:, None], expected)
         torch.testing.assert_close(local, expected, rtol=0, atol=0)
         torch.testing.assert_close(counts, (expected >= 0).sum(1).int(), rtol=0, atol=0)
-        slots = table[0, local.clamp_min(0) // page] * page + local % page
+        slots = table[0, local.clamp_min(0) // page] * view.attention_block_stride + local % page
         slots.masked_fill_(local < 0, -1)
 
         def attend(indices, physical):
             out = torch.empty_like(q, dtype=torch.float32)
             lse = torch.empty(q.shape[:2], device=q.device, dtype=torch.float32)
+            kv = view.attention_cache.view(-1, page, 2, 288) if physical else cache
             qsa_nvfp4_triton(
-                q, key, value, indices, table, reqs, positions, size, out, out,
+                q, *kv.split(144, dim=-1), indices, table, reqs, positions, size, out, out,
                 physical_slots=physical, dcp_size=size, dcp_rank=rank, output_lse=lse,
             )
             return out, lse
@@ -190,7 +203,7 @@ def check_dcp_hot_slots():
         actual = attend(slots, True)
         reference = attend(ids, False)
         torch.testing.assert_close(actual, reference, atol=0, rtol=0)
-    print("QSA compact DCP hot slots matched logical NVFP4 attention and LSE")
+    print(f"QSA compact DCP hot slots matched logical NVFP4 attention and LSE, page={page}")
 
 
 def main():
@@ -207,9 +220,12 @@ def main():
             check_shape(rows, width, prefill)
         for rows, width, prefill in ((4, 262144, False), (64, 256, True), (64, 4096, True)):
             check_shape(rows, width, prefill, dcp=4)
-        check_paged_selection()
-        check_paged_selection(rows=1057, width=4097, prefill_only=True)
-        check_dcp_hot_slots()
+        # TP4/DCP4 with HiSparse, without HiSparse and the former layout.
+        for page, block_bytes in ((400, 563328), (144, 3852288), (432, 663552)):
+            check_paged_selection(page, block_bytes)
+        check_paged_selection(400, 563328, rows=1057, width=4097, prefill_only=True)
+        check_dcp_hot_slots(320, 563328)
+        check_dcp_hot_slots(576, 663552)
 
 
 if __name__ == "__main__":
