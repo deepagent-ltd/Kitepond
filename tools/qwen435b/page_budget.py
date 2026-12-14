@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import torch
 
 from kitepond.checkpoints import CheckpointKind, inspect_checkpoint
+from kitepond.models.qwen435b import DCP4_HOT_ROWS
 from vllm.config.kv_transfer import KVTransferConfig
 from vllm.config.vllm import set_current_vllm_config
 from vllm.distributed.kv_transfer.kv_connector.utils import get_kv_connector_cache_layout
@@ -282,8 +283,11 @@ def trace_allocations(config, allocated, scheduler_block, hash_block):
 
 def plan(opts):
     batch_tokens = getattr(opts, "max_num_batched_tokens", DEFAULT_BATCH_TOKENS)
+    attention = {"indexer_kv_dtype": "fp8"}
     connector = None
     if opts.host:
+        if opts.tp == 4:
+            attention["hisparse_config"] = {"device_buffer_size": DCP4_HOT_ROWS}
         connector = {
             "kv_connector": "HiSparseConnector", "kv_role": "kv_both",
             "kv_connector_extra_config": {"host_pool_gib": opts.host_pool_gib},
@@ -308,7 +312,7 @@ def plan(opts):
         max_model_len=opts.max_model_len,
         max_num_seqs=opts.sequences, max_num_batched_tokens=batch_tokens,
         kv_cache_dtype="nvfp4", enable_prefix_caching=True,
-        attention_config={"indexer_kv_dtype": "fp8"}, kv_transfer_config=transfer,
+        attention_config=attention, kv_transfer_config=transfer,
         compilation_config={
             "cudagraph_mode": "FULL_AND_PIECEWISE",
             "max_prefill_cudagraph_capture_tokens": batch_tokens,

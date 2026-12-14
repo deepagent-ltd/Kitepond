@@ -456,6 +456,7 @@ def _prepare_qwen4_serve(args: argparse.Namespace, model) -> None:
     from vllm.config.compilation import CUDAGraphMode
     from vllm.config.kv_transfer import KVTransferConfig
 
+    from kitepond.models.qwen435b import DCP4_HOT_ROWS, DCP4_PAGE_ROWS
     from kitepond.models.qwen435b.runtime import verify_qwen4_runtime
 
     tp = args.tensor_parallel_size
@@ -535,10 +536,15 @@ def _prepare_qwen4_serve(args: argparse.Namespace, model) -> None:
         or attention.indexer_kv_dtype not in (None, "auto", "fp8")
     ):
         raise ValueError("Qwen4 requires native QSA and FP8 indexer KV")
+    sparse = attention.hisparse_config or HiSparseConfig()
+    if (
+        tp == 4
+        and args.block_size in (None, DCP4_PAGE_ROWS)
+        and sparse.device_buffer_size is None
+    ):
+        sparse = replace(sparse, device_buffer_size=DCP4_HOT_ROWS)
     args.attention_config = replace(
-        attention,
-        indexer_kv_dtype="fp8",
-        hisparse_config=attention.hisparse_config or HiSparseConfig(),
+        attention, indexer_kv_dtype="fp8", hisparse_config=sparse,
     )
     transfer = args.kv_transfer_config or KVTransferConfig(
         kv_connector="HiSparseConnector", kv_role="kv_both",

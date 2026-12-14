@@ -67,6 +67,12 @@ def _checkpoint(root):
 
 
 @dataclass
+class Sparse:
+    device_buffer_size: int | None = None
+    eager_host_mirror: bool = True
+
+
+@dataclass
 class Attention:
     backend: object = None
     backend_per_kind: dict = field(default_factory=dict)
@@ -112,6 +118,7 @@ class Qwen435BTP1Tests(TestCase):
             "quantization": None,
             "hf_overrides": {},
             "kv_cache_dtype_skip_layers": [],
+            "block_size": None,
             "max_model_len": None,
             "max_num_batched_tokens": None,
             "max_num_seqs": None,
@@ -124,7 +131,7 @@ class Qwen435BTP1Tests(TestCase):
 
     def test_native_hisparse_defaults_without_v034_runtime_or_allocator(self):
         attention = ModuleType("vllm.config.attention")
-        attention.HiSparseConfig = object
+        attention.HiSparseConfig = Sparse
         transfer = ModuleType("vllm.config.kv_transfer")
         transfer.KVTransferConfig = lambda **kwargs: SimpleNamespace(
             kv_connector_module_path=None, **kwargs
@@ -147,6 +154,10 @@ class Qwen435BTP1Tests(TestCase):
                     args = self.serve_args(tensor_parallel_size=tp, decode_context_parallel_size=tp)
                     _prepare_qwen4_serve(args, model)
                     gpus.assert_called_with(args, count=tp)
+                    self.assertEqual(
+                        args.attention_config.hisparse_config.device_buffer_size,
+                        2560 if tp == 4 else None,
+                    )
         self.assertEqual(verify.call_count, 2)
         self.assertEqual(args.kv_cache_dtype, "nvfp4")
         self.assertEqual(args.attention_config.indexer_kv_dtype, "fp8")
@@ -162,7 +173,7 @@ class Qwen435BTP1Tests(TestCase):
 
     def test_serve_rejects_fp8_and_unsupported_tp_before_runtime(self):
         attention = ModuleType("vllm.config.attention")
-        attention.HiSparseConfig = object
+        attention.HiSparseConfig = Sparse
         transfer = ModuleType("vllm.config.kv_transfer")
         transfer.KVTransferConfig = object
         compilation = ModuleType("vllm.config.compilation")
@@ -177,9 +188,9 @@ class Qwen435BTP1Tests(TestCase):
                 with self.subTest(opts=opts), self.assertRaisesRegex(ValueError, flag):
                     _prepare_qwen4_serve(self.serve_args(**opts), SimpleNamespace(context_limit=1048576))
 
-    def test_qwen4_pd_preserves_mooncake_roles_and_local_hisparse(self):
+    def test_qwen4_tp4_hot_rows_and_mooncake_roles(self):
         attention = ModuleType("vllm.config.attention")
-        attention.HiSparseConfig = object
+        attention.HiSparseConfig = Sparse
         compilation = ModuleType("vllm.config.compilation")
         compilation.CUDAGraphMode = GraphMode
         transfer = ModuleType("vllm.config.kv_transfer")
@@ -211,3 +222,17 @@ class Qwen435BTP1Tests(TestCase):
                     self.assertIs(args.kv_transfer_config, connector)
                     self.assertEqual(args.dcp_comm_backend, "ag_rs")
                     self.assertEqual(args.speculative_config["num_speculative_tokens"], 3)
+                    self.assertEqual(args.attention_config.hisparse_config.device_buffer_size, 2560)
+            for page, rows, expected in (
+                (320, None, 2560), (None, 2565, 2565), (None, 2048, 2048), (576, None, None),
+            ):
+                with self.subTest(page=page, rows=rows):
+                    args = self.serve_args(
+                        tensor_parallel_size=4, decode_context_parallel_size=4,
+                        block_size=page,
+                        attention_config=Attention(hisparse_config=Sparse(rows, False)),
+                    )
+                    _prepare_qwen4_serve(args, SimpleNamespace(context_limit=1048576))
+                    sparse = args.attention_config.hisparse_config
+                    self.assertEqual(sparse.device_buffer_size, expected)
+                    self.assertFalse(sparse.eager_host_mirror)
