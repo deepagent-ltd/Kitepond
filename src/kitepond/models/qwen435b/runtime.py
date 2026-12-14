@@ -77,7 +77,7 @@ SOURCES = {
     ),
     "vllm/v1/hisparse/layout.py": (
         "a3cf287fc58b13ccfd53121d690785dac174ecd5b1d2cdc77ccb4dc7fa2a60a7",
-        "88af267f21009e81f0ae19e7333cd5a195c7eecf9b193ec8b5802ec86dbb1ffb",
+        "2e41d8f8b227d6ad8b6d5e97ec2767d2387756e8f5157e4ed8b4185edfe31805",
     ),
     "vllm/v1/hisparse/runtime.py": (
         "f76faf95413f49894d255e7aad7168c59fca1967818b3e7e218486d25ae70239",
