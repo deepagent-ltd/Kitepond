@@ -307,6 +307,7 @@ def plan(opts):
             "role": str(group.role), "manager": group.manager_cls.__name__,
             "layers": len(group.layer_names), "first": group.layer_names[0],
             "host": group.host_resident, "page_tokens": group.block_size,
+            "dcp_sharded": group.dcp_sharded,
             "pages_per_request": pages, "page_bytes": group.page_size_bytes,
             "payload_bytes": sum(
                 spec.page_size_bytes

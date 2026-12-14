@@ -59,6 +59,7 @@ class MooncakePullTests(unittest.IsolatedAsyncioTestCase):
         # engine. No requests in these tests have any ready blocks to send.
         worker = object.__new__(mc.MooncakeConnectorWorker)
         worker.qsa_handoff_group_size = 4
+        worker.qsa_index_shards = 4
         worker.tp_size, worker.tp_rank, worker.pp_size = 4, 0, 1
         worker.opaque_packed_storages = []
         worker._prepare_transfer_regions = lambda meta: ([], [], None)
@@ -74,10 +75,11 @@ class MooncakePullTests(unittest.IsolatedAsyncioTestCase):
         self.socket = AsyncMock()
         self.pending = worker.reqs_need_send
 
-    def pull(self, key):
+    def pull(self, key, index_shards=4):
         meta = mc.MooncakeXferMetadata(
             remote_hostname="localhost", remote_port=1234, remote_tp_size=4,
             remote_tp_rank=0, remote_dcp_size=4, qsa_handoff_group_size=4,
+            qsa_index_shards=index_shards,
             req_blocks={key: (key, [])}, kv_caches_base_addr=[], block_lens=[],
             kv_block_lens=[],
         )
@@ -87,6 +89,14 @@ class MooncakePullTests(unittest.IsolatedAsyncioTestCase):
         metadata = mc.MooncakeConnectorMetadata()
         metadata.reqs_to_send["producer"] = ("transfer", blocks)
         await self.worker.record_send_reqs(metadata)
+
+    async def test_replicated_index_peer_is_rejected_before_transfer(self):
+        await self.pull("legacy", index_shards=1)
+        self.assertFalse(self.pending)
+        _, data = self.socket.send_multipart.await_args.args[0]
+        response = msgspec.msgpack.decode(data, type=mc.MooncakeXferResponse)
+        self.assertEqual(response.status, mc.MooncakeXferResponseStatus.ERROR)
+        self.assertIn("index sharding", response.err_msg)
 
     async def test_unmatched_pulls_expire(self):
         with patch.object(mc.envs, "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", 0):

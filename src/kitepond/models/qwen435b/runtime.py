@@ -21,11 +21,11 @@ SOURCES = {
     ),
     "vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py": (
         "c2dde762cc540570258f8504a33c7c75426d6e74e3f772263b2a6b2b4aaae5e5",
-        "b9fb060e9707a5741e2364b4f6ba02e4bbe2c5720afa9d509a5aa2546b2225d1",
+        "de96984c77648ff6ed47f8cf0502c578b162978b4ad6b02d51338c081073bc52",
     ),
     "vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_utils.py": (
         "7685719620910675e1fbacc565c01ff50a5030bb9b217022e86bdc5d23c5c983",
-        "30d5abde45433c79af2da167b297c9d2e378f1bb40548716a20bfa6a74993e30",
+        "517b827238516c45c1b523e2a9cc6991937a426cd4826fbd5c7b85099a4b5e28",
     ),
     "vllm/model_executor/layers/linear.py": (
         "086d7846cbe362d96f90276641462bde294f5c4af19c3f20fc3a79a8503cace0",
@@ -33,11 +33,11 @@ SOURCES = {
     ),
     "vllm/models/qwen4_exp/common/qsa_indexer.py": (
         "24bbe175c54f74f71f11017d7cc945c000c5631888f8d1b07f9ff6cc34dabf66",
-        "b404ce495d3104111a610c377c592e4f837d4dd47b096ac84e465c7d82a2790c",
+        "c7fd946f63a1766de15fa9b4269cd98ed8e900d2ee23d14dced64e9d7ff47aa2",
     ),
     "vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py": (
         "797514a28795df414cf9d7266c6156d6e36485a149445abf1462ac0f115a69d6",
-        "a7da38e93851e1b943c7cbbfe8ee1486221ed956a170d300ccfed150e7a92e22",
+        "a34b300ec49027e545bc89f4f7b05e767c4cb02839dfe518d86007c08d55e6ac",
     ),
     "vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py": (
         "6c05aaafb23107c62b4ba10bc5599d6737d19691fd9a4f42474177da6a84ad5e",
@@ -50,6 +50,10 @@ SOURCES = {
     "vllm/models/qwen4_exp/nvidia/qsa_hisparse.py": (
         "ee06f50b7b044d08b0fac2ab36c65e9e4fde1f1b125683f9c63fe88be361517b",
         "29a71d83718dfecd223c9b9abf569109ea3f47a4936a2a46271e8c3e03217d2f",
+    ),
+    "vllm/models/qwen4_exp/nvidia/qsa_indexer.py": (
+        "36099fd07515359669518fbbbefc0bd59de7afe3ac382e76d020f699d4516202",
+        "6515f66eb81c408f1787b91cedbc65fb079acc0661de4e7315db56fcb975b52e",
     ),
     "vllm/v1/core/kv_cache_coordinator.py": (
         "6e82b81fda262db8ecb6dad86cd7beec2410349ffaaec296020e211145c902f1",

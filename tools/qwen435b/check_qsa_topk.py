@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 """Check Qwen4 QSA block selection and graph replay in the SM120 overlay."""
 
+from unittest.mock import patch
+
 import torch
 
 from kitepond.models.qwen435b.runtime import verify_qwen4_runtime
@@ -18,8 +20,13 @@ def reference(scores, lengths, k):
     return kept.sort(descending=True).values.to(torch.int32)
 
 
-def check_shape(rows, width, prefill):
-    from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import _TOPK_WORKSPACE_BYTES, _topk
+def check_shape(rows, width, prefill, dcp=1):
+    from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import (
+        _TOPK_WORKSPACE_BYTES,
+        _merge_candidates_kernel,
+        _pack_candidates_kernel,
+        _topk,
+    )
 
     k = 512
     scores = torch.empty((rows, width), device="cuda", dtype=torch.float32)
@@ -27,8 +34,21 @@ def check_shape(rows, width, prefill):
     workspace = torch.empty(_TOPK_WORKSPACE_BYTES, device="cuda", dtype=torch.uint8)
     lengths = torch.full((rows,), width, device="cuda", dtype=torch.int32)
 
+    if dcp > 1:
+        packed = torch.empty((dcp, rows, k), dtype=torch.int64, device="cuda")
+
     def select():
-        _topk(scores, lengths, k * 4, 4, output, workspace, "auto", prefill)
+        if dcp == 1:
+            _topk(scores, lengths, k * 4, 4, output, workspace, "auto", prefill)
+            return
+        for rank in range(dcp):
+            local = scores[:, rank::dcp].contiguous()
+            visible = (lengths + dcp - 1 - rank) // dcp
+            _topk(local, visible, k * 4, 4, output, workspace, "auto", prefill, sort_output=False)
+            _pack_candidates_kernel[(rows,)](
+                local, output, packed[rank], local.stride(0), rank, dcp, k,
+            )
+        _merge_candidates_kernel[(rows,)](packed, output, rows, dcp, k)
 
     scores.zero_()
     select()
@@ -41,6 +61,8 @@ def check_shape(rows, width, prefill):
         # masked columns so any selection outside the causal window is visible.
         if i:
             scores.normal_()
+            if dcp > 1:
+                scores.relu_()
             if i == 1:
                 scores.mul_(8).round_()
             limits = [-1, 0, 37, k - 1, k, k + 1, width - 1, width + 1]
@@ -54,7 +76,56 @@ def check_shape(rows, width, prefill):
             output.fill_(-2)
             graph.replay()
             torch.testing.assert_close(output, expected, rtol=0, atol=0)
-    print(f"QSA top-k passed for {rows} rows, {width} columns, prefill={prefill}")
+    print(f"QSA top-k passed for {rows} rows, {width} columns, prefill={prefill}, DCP={dcp}")
+
+
+def check_paged_selection():
+    """Compare sharded FP8 scoring against the original full-prefix kernels."""
+    from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer as ops
+
+    rows, page, dcp = 4, 432, 4
+    width = 1048576 // 4
+    local_pages = (width + page * dcp - 1) // (page * dcp)
+    query = torch.randn(rows, 4, 128, device="cuda").to(torch.float8_e4m3fn)
+    keys = torch.randn(local_pages * page * dcp, 1, 128, device="cuda").to(query.dtype)
+    lengths = torch.arange(width - rows + 1, width + 1, device="cuda", dtype=torch.int32)
+    starts = torch.tensor([0, rows], device="cuda", dtype=torch.int32)
+
+    def select(cache, visible, size, prefill):
+        table = torch.arange(cache.shape[0], device="cuda", dtype=torch.int32)[None, :]
+        out = torch.empty((rows, 512), device="cuda", dtype=torch.int32)
+        if prefill:
+            ops.qsa_select_paged_prefill(
+                query, cache, table, starts, visible, 2048, 4, rows, out, width * 4,
+                dcp_size=size,
+            )
+        else:
+            ops.qsa_select_paged_decode(
+                query, cache, table, visible, 2048, 4, rows, out, dcp_size=size,
+            )
+        return out
+
+    class Gather:
+        world_size = dcp
+
+        def __init__(self):
+            self.parts = []
+
+        def all_gather(self, packed, dim):
+            # Only the final call has every rank's scores and IDs.
+            self.parts.append(packed)
+            return torch.cat(self.parts + [packed] * (dcp - len(self.parts)), dim=dim)
+
+    for prefill in (False, True):
+        expected = select(keys.view(-1, page, 1, 128), lengths, 1, prefill)
+        group = Gather()
+        with patch.object(ops, "get_dcp_group", return_value=group):
+            for rank in range(dcp):
+                group.rank_in_group = rank
+                shard = keys[rank::dcp].contiguous().view(-1, page, 1, 128)
+                actual = select(shard, (lengths + dcp - 1 - rank) // dcp, dcp, prefill)
+        torch.testing.assert_close(actual, expected, atol=0, rtol=0)
+        print(f"QSA paged FP8 selection matched at 1,048,576 tokens, prefill={prefill}")
 
 
 def main():
@@ -69,6 +140,9 @@ def main():
             (64, 3136, True), (64, 262144, True),
         ):
             check_shape(rows, width, prefill)
+        for rows, width, prefill in ((4, 262144, False), (64, 256, True), (64, 4096, True)):
+            check_shape(rows, width, prefill, dcp=4)
+        check_paged_selection()
 
 
 if __name__ == "__main__":

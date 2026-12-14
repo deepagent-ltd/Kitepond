@@ -8,7 +8,12 @@ import unittest
 import torch
 
 from kitepond.models.qwen435b.runtime import verify_qwen4_runtime
-from vllm.models.qwen4_exp.common.qsa_indexer import QSACompressedKeyCache, QSARawKeyCache
+from vllm.models.qwen4_exp.common.qsa_indexer import (
+    QSACompressedKeyCache,
+    QSARawKeyCache,
+    _build_qsa_metadata_torch,
+    build_qsa_metadata_triton,
+)
 from vllm.models.qwen4_exp.nvidia.qsa_hisparse import Qwen4ExpQSAHiSparseMetadataBuilder
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
@@ -47,7 +52,7 @@ def batch(first, second):
 
 
 class QSAGroupingTests(unittest.TestCase):
-    def test_compressed_keys_share_the_main_block_table_only_without_dcp(self):
+    def test_compressed_keys_share_the_main_block_table(self):
         verify_qwen4_runtime()
         cache = SimpleNamespace(block_size=2176)
         main = FullAttentionManager.layer_config(AttentionSpec(
@@ -69,8 +74,49 @@ class QSAGroupingTests(unittest.TestCase):
                     prefix="index", dtype=torch.float8_e4m3fn, **kwargs,
                 )
                 layers = {"main": main, "index": index.get_kv_cache_config(config)}
-                self.assertEqual(can_share_block_table(layers), dcp == 1)
+                self.assertTrue(can_share_block_table(layers))
                 self.assertEqual(raw.get_kv_cache_config(config).spec.dcp_sharded, dcp == 1)
+
+    def test_compressed_keys_follow_group_ownership(self):
+        # Both requests begin mid-group. Complete a page on every rank,
+        # cross a page boundary, and end on a null page in the second request.
+        for rank in range(4):
+            with self.subTest(rank=rank):
+                common = batch(35, 19)
+                common.seq_lens = torch.tensor([82, 68], dtype=torch.int32)
+                pages = [[7, 3], [5, 0]]
+                common.block_table_tensor = torch.tensor(pages, dtype=torch.int32)
+                common.slot_mapping.fill_(-1)
+                n = common.num_actual_tokens
+                positions = [*range(47, 82), *range(49, 68)]
+                for i, pos in enumerate(positions):
+                    if pos % 4 == rank:
+                        common.slot_mapping[i] = i
+                _, logical, visible, slots = _build_qsa_metadata_torch(
+                    common, torch.empty(n, dtype=torch.int32), torch.empty(n, dtype=torch.long),
+                    torch.empty(n, dtype=torch.int32), torch.empty(n, dtype=torch.long),
+                    storage_block_size=4, compress_ratio=4, dcp_size=4, dcp_rank=rank,
+                )
+                if torch.cuda.is_available():
+                    for name in ("query_start_loc", "seq_lens", "block_table_tensor", "slot_mapping"):
+                        setattr(common, name, getattr(common, name).cuda())
+                    _, pos_gpu, visible_gpu, slots_gpu = build_qsa_metadata_triton(
+                        common, torch.empty_like(visible, device="cuda"),
+                        torch.empty_like(logical, device="cuda"),
+                        torch.empty_like(visible, device="cuda"),
+                        torch.empty_like(slots, device="cuda"), storage_block_size=4,
+                        compress_ratio=4, dcp_size=4, dcp_rank=rank,
+                    )
+                    for gpu, cpu in ((pos_gpu, logical), (visible_gpu, visible), (slots_gpu, slots)):
+                        torch.testing.assert_close(gpu.cpu(), cpu)
+                self.assertEqual(logical.tolist(), positions)
+                for i, pos in enumerate(positions):
+                    complete = (pos + 1) // 4
+                    self.assertEqual(visible[i], len(range(rank, complete, 4)))
+                    group = pos // 4
+                    page = pages[int(i >= 35)][pos // 64]
+                    owns = pos % 4 == 3 and group % 4 == rank and page > 0
+                    self.assertEqual(slots[i], page * 4 + (group // 4) % 4 if owns else -1)
 
 
 class HiSparseDispatchTests(unittest.TestCase):

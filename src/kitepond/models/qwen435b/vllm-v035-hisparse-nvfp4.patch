@@ -62,7 +62,7 @@ index 0a64759..7b9569e 100644
                      "HiSparse does not support decode context parallelism."
                  )
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
-index ebc7db3..e2da254 100644
+index ebc7db3..06e68ec 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
 @@ -648,6 +648,18 @@ def _get_tensor_dense_flag(tensor: torch.Tensor) -> bool | None:
@@ -84,16 +84,17 @@ index ebc7db3..e2da254 100644
  class MooncakeXferMetadata(
      msgspec.Struct,
      omit_defaults=True,  # type: ignore[call-arg]
-@@ -670,6 +682,8 @@ class MooncakeXferMetadata(
+@@ -670,6 +682,9 @@ class MooncakeXferMetadata(
      # peer did not send the field, so the run must not be promoted.
      registered_row_offsets: list[int] = msgspec.field(default_factory=list)
      remote_pp_size: int = 1
 +    remote_dcp_size: int = 1
 +    qsa_handoff_group_size: int = 0
++    qsa_index_shards: int = 1
      # Random per register_kv_caches, so ids never repeat across restarts.
      # 0 means the peer sends the layout on every pull.
      layout_id: int = 0
-@@ -759,6 +773,7 @@ class SendBlockMeta:
+@@ -759,6 +774,7 @@ class SendBlockMeta:
      need_send: int = 0
      sent: int = 0
      sending: int = 0
@@ -101,7 +102,7 @@ index ebc7db3..e2da254 100644
  
  
  class MooncakeConnectorMetadata(KVConnectorMetadata):
-@@ -865,6 +880,15 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
+@@ -865,6 +881,15 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
              return None
          if vllm_config.model_config.use_mla:
              return None
@@ -117,7 +118,7 @@ index ebc7db3..e2da254 100644
          logger.info_once(
              "MooncakeConnector setting KV cache layout to LBHNC for "
              "heterogeneous TP-safe KV transfer."
-@@ -1046,6 +1070,7 @@ class MooncakeConnectorScheduler:
+@@ -1046,6 +1071,7 @@ class MooncakeConnectorScheduler:
          self.vllm_config = vllm_config
          self.block_size = vllm_config.cache_config.block_size
          self.kv_cache_config = kv_cache_config
@@ -125,7 +126,7 @@ index ebc7db3..e2da254 100644
  
          assert vllm_config.kv_transfer_config
          self.is_kv_producer: bool = (
-@@ -1135,11 +1160,18 @@ class MooncakeConnectorScheduler:
+@@ -1135,11 +1161,18 @@ class MooncakeConnectorScheduler:
      def _prefill_backoff(self) -> int:
          """Trailing prompt tokens the prefiller must not compute; the decoder
          recomputes them locally."""
@@ -145,7 +146,7 @@ index ebc7db3..e2da254 100644
      def _num_prefill_backoff_tokens(self, num_prompt_tokens: int) -> int:
          """Trailing prompt tokens the prefiller skips and the decoder
          recomputes: `_prefill_backoff()`. With `mamba_checkpoint_backoff`, it
-@@ -1149,6 +1181,11 @@ class MooncakeConnectorScheduler:
+@@ -1149,6 +1182,11 @@ class MooncakeConnectorScheduler:
          backoff = self._prefill_backoff()
          if backoff and num_prompt_tokens <= backoff:
              return 0
@@ -157,7 +158,7 @@ index ebc7db3..e2da254 100644
          if not self._mamba_checkpoint_backoff:
              return backoff
          if self._kv_cache_manager is not None:
-@@ -1167,6 +1204,21 @@ class MooncakeConnectorScheduler:
+@@ -1167,6 +1205,21 @@ class MooncakeConnectorScheduler:
          disagrees with the mirrored cut, follow it unless a recurrent state
          sits past what this decoder must recompute."""
          num_prompt_tokens = len(request.prompt_token_ids or [])
@@ -179,7 +180,7 @@ index ebc7db3..e2da254 100644
          backoff = self._prefill_backoff()
          max_tokens = (
              num_prompt_tokens - backoff
-@@ -1178,8 +1230,6 @@ class MooncakeConnectorScheduler:
+@@ -1178,8 +1231,6 @@ class MooncakeConnectorScheduler:
          expected = num_prompt_tokens - self._num_prefill_backoff_tokens(
              num_prompt_tokens
          )
@@ -188,7 +189,7 @@ index ebc7db3..e2da254 100644
          if not remote_num_tokens or remote_num_tokens == expected:
              return expected
          if remote_num_tokens <= max_tokens or not self._has_mamba:
-@@ -1455,10 +1505,17 @@ class MooncakeConnectorScheduler:
+@@ -1455,10 +1506,17 @@ class MooncakeConnectorScheduler:
          delay_free_blocks = any(len(group) > 0 for group in block_ids)
  
          if delay_free_blocks:
@@ -210,23 +211,30 @@ index ebc7db3..e2da254 100644
  
          return delay_free_blocks, None
  
-@@ -1658,6 +1715,7 @@ class MooncakeConnectorWorker:
+@@ -1658,6 +1716,13 @@ class MooncakeConnectorWorker:
          self.cache_config = vllm_config.cache_config
          self.kv_cache_config = kv_cache_config
          self.use_mla = self.model_config.use_mla
 +        self.qsa_handoff_group_size = _qwen4_qsa_handoff_group_size(vllm_config)
++        # Old DCP peers replicated the entire index with identical page strides.
++        # Reject that layout before interpreting any transferred block IDs.
++        self.qsa_index_shards = (
++            vllm_config.parallel_config.decode_context_parallel_size
++            if self.qsa_handoff_group_size else 1
++        )
          self._physical_blocks_per_logical_kv_block = 1
          self._sync_block_size_with_kernel()
  
-@@ -1755,6 +1813,7 @@ class MooncakeConnectorWorker:
+@@ -1755,6 +1820,8 @@ class MooncakeConnectorWorker:
              tp_rank=self.tp_rank,
              pp_rank=self.pp_rank,
              addr=worker_addr,
 +            qsa_handoff_group_size=getattr(self, "qsa_handoff_group_size", 0),
++            qsa_index_shards=getattr(self, "qsa_index_shards", 1),
          )
          timeout = envs.VLLM_MOONCAKE_CONNECTOR_TIMEOUT
          max_attempts = _BOOTSTRAP_MAX_ATTEMPTS
-@@ -1891,6 +1950,21 @@ class MooncakeConnectorWorker:
+@@ -1891,6 +1958,22 @@ class MooncakeConnectorWorker:
          self, identity: bytes, sock: zmq.asyncio.Socket, meta: MooncakeXferMetadata
      ):
          pending_reqs: dict[ReqId, SendBlockMeta] = {}
@@ -234,13 +242,14 @@ index ebc7db3..e2da254 100644
 +        if (
 +            meta.remote_dcp_size != dcp
 +            or meta.qsa_handoff_group_size != self.qsa_handoff_group_size
++            or meta.qsa_index_shards != self.qsa_index_shards
 +            or (dcp > 1 and meta.remote_tp_size != self.tp_size)
 +        ):
 +            response = MooncakeXferResponse(
 +                status=MooncakeXferResponseStatus.ERROR,
 +                err_msg=(
 +                    "Qwen4 NVFP4 DCP KV handoff requires the same TP, DCP, "
-+                    "and QSA group size on both engines."
++                    "QSA group size and index sharding on both engines."
 +                ),
 +            )
 +            await sock.send_multipart((identity, self._encoder.encode(response)))
@@ -248,7 +257,7 @@ index ebc7db3..e2da254 100644
          remote_tp_ranks = self.transfer_topo.handshake_target_ranks(meta.remote_tp_size)
          if meta.remote_tp_rank not in remote_tp_ranks:
              # This D worker does not pair with the P worker.
-@@ -2003,8 +2077,21 @@ class MooncakeConnectorWorker:
+@@ -2003,8 +2086,21 @@ class MooncakeConnectorWorker:
          async def wait_and_ret(
              d_req_id: ReqId, send_meta: SendBlockMeta
          ) -> tuple[ReqId, SendBlockMeta]:
@@ -272,13 +281,14 @@ index ebc7db3..e2da254 100644
  
          wait_tasks = [
              asyncio.create_task(wait_and_ret(d_req_id, send_meta))
-@@ -3104,6 +3191,17 @@ class MooncakeConnectorWorker:
+@@ -3104,6 +3200,18 @@ class MooncakeConnectorWorker:
                  data: dict = response.json()
                  for _, dp_entry in data.items():
                      remote_engine_id = dp_entry["engine_id"]
 +                    if (
 +                        dp_entry.get("qsa_handoff_group_size", 0)
 +                        != self.qsa_handoff_group_size
++                        or dp_entry.get("qsa_index_shards", 1) != self.qsa_index_shards
 +                    ):
 +                        logger.warning_once(
 +                            "Mooncake peer %s at %s has an incompatible QSA "
@@ -290,7 +300,7 @@ index ebc7db3..e2da254 100644
                      self._remote_agents[remote_engine_id] = {
                          int(tp_rank): {
                              int(pp_rank): worker_addr
-@@ -3289,6 +3387,10 @@ class MooncakeConnectorWorker:
+@@ -3289,6 +3397,10 @@ class MooncakeConnectorWorker:
                          local_block_ids=[],
                          ready=asyncio.Event(),
                      )
@@ -301,59 +311,67 @@ index ebc7db3..e2da254 100644
          for transfer_id in metadata.reqs_not_processed:
              aborted_meta = self.reqs_need_send.pop(transfer_id, None)
              if aborted_meta is not None:
-@@ -3519,6 +3621,8 @@ class MooncakeConnectorWorker:
+@@ -3519,6 +3631,9 @@ class MooncakeConnectorWorker:
                  remote_tp_size=self.tp_size,
                  remote_tp_rank=self.tp_rank,
                  remote_pp_size=self.pp_size,
 +                remote_dcp_size=4 if self.qsa_handoff_group_size else 1,
 +                qsa_handoff_group_size=self.qsa_handoff_group_size,
++                qsa_index_shards=self.qsa_index_shards,
                  layout_id=self._kv_layout_id,
                  req_blocks=req_blocks,
                  kv_caches_base_addr=[],
-@@ -3531,6 +3635,8 @@ class MooncakeConnectorWorker:
+@@ -3531,6 +3646,9 @@ class MooncakeConnectorWorker:
              remote_tp_size=self.tp_size,
              remote_tp_rank=self.tp_rank,
              remote_pp_size=self.pp_size,
 +            remote_dcp_size=4 if self.qsa_handoff_group_size else 1,
 +            qsa_handoff_group_size=self.qsa_handoff_group_size,
++            qsa_index_shards=self.qsa_index_shards,
              layout_id=self._kv_layout_id,
              req_blocks=req_blocks,
              kv_caches_base_addr=self.kv_caches_base_addr,
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_utils.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_utils.py
-index 0db8715..abd7848 100644
+index 0db8715..a48b4c0 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_utils.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_utils.py
-@@ -23,6 +23,7 @@ class RegisterWorkerPayload(BaseModel):
+@@ -23,6 +23,8 @@ class RegisterWorkerPayload(BaseModel):
      tp_rank: int
      pp_rank: int
      addr: WorkerAddr
 +    qsa_handoff_group_size: int = 0
++    qsa_index_shards: int = 1
  
  
  @dataclass(slots=True)
-@@ -30,6 +31,7 @@ class EngineEntry:
+@@ -30,6 +32,8 @@ class EngineEntry:
      engine_id: EngineId
      # {tp_rank: {pp_rank: worker_addr}}
      worker_addr: dict[int, dict[int, WorkerAddr]]
 +    qsa_handoff_group_size: int = 0
++    qsa_index_shards: int = 1
  
  
  class MooncakeBootstrapServer:
-@@ -130,6 +132,7 @@ class MooncakeBootstrapServer:
+@@ -130,6 +134,8 @@ class MooncakeBootstrapServer:
              self.workers[payload.dp_rank] = EngineEntry(
                  engine_id=payload.engine_id,
                  worker_addr={},
 +                qsa_handoff_group_size=payload.qsa_handoff_group_size,
++                qsa_index_shards=payload.qsa_index_shards,
              )
  
          dp_entry = self.workers[payload.dp_rank]
-@@ -141,6 +144,10 @@ class MooncakeBootstrapServer:
+@@ -141,6 +147,13 @@ class MooncakeBootstrapServer:
                      f"expected {dp_entry.engine_id}, got {payload.engine_id}"
                  ),
              )
-+        if dp_entry.qsa_handoff_group_size != payload.qsa_handoff_group_size:
++        if (
++            dp_entry.qsa_handoff_group_size != payload.qsa_handoff_group_size
++            or dp_entry.qsa_index_shards != payload.qsa_index_shards
++        ):
 +            raise HTTPException(
-+                status_code=400, detail="QSA handoff group size mismatch between ranks"
++                status_code=400, detail="QSA handoff layout mismatch between ranks"
 +            )
          if payload.tp_rank not in dp_entry.worker_addr:
              dp_entry.worker_addr[payload.tp_rank] = {}
@@ -383,21 +401,197 @@ index cef74de..db567f2 100644
              self.num_kv_head_replicas = divide(tp_size, self.total_num_kv_heads)
          else:
 diff --git a/vllm/models/qwen4_exp/common/qsa_indexer.py b/vllm/models/qwen4_exp/common/qsa_indexer.py
-index 41fc28f..cce70ab 100644
+index 41fc28f..52be9d0 100644
 --- a/vllm/models/qwen4_exp/common/qsa_indexer.py
 +++ b/vllm/models/qwen4_exp/common/qsa_indexer.py
-@@ -850,7 +850,9 @@ class QSAIndexerBackend(AttentionBackend):
+@@ -26,6 +26,7 @@ from vllm.config import (
+     get_layers_from_vllm_config,
+ )
+ from vllm.config.cache import CacheDType
++from vllm.distributed import get_dcp_group
+ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import HAS_TRITON, tl, triton
+@@ -176,6 +177,9 @@ def compressed_qsa_slot_mapping(
+     storage_block_size: int,
+     compress_ratio: int,
+     out: torch.Tensor | None = None,
++    *,
++    dcp_size: int = 1,
++    dcp_rank: int = 0,
+ ) -> torch.Tensor:
+     """Build boundary-only slots for an `MLAAttentionSpec` QSA cache."""
+     if storage_block_size <= 0 or compress_ratio <= 0:
+@@ -186,12 +190,14 @@ def compressed_qsa_slot_mapping(
+     slots = _logical_to_physical_qsa_slots(
+         block_table,
+         token_to_req,
+-        compressed_positions,
++        compressed_positions // dcp_size,
+         storage_block_size,
+     )
+     valid = (logical_positions >= 0) & (
+         (logical_positions + 1).remainder(compress_ratio) == 0
+     )
++    if dcp_size > 1:
++        valid &= (compressed_positions % dcp_size == dcp_rank) & (slots >= storage_block_size)
+     slots = torch.where(valid, slots, PAD_SLOT_ID).to(torch.int64)
+     if out is not None:
+         out.fill_(PAD_SLOT_ID)
+@@ -235,6 +241,8 @@ def _build_qsa_metadata_kernel(
+     compress_ratio: tl.constexpr,
+     circular_buffer_size: tl.constexpr,
+     num_block_table_columns: tl.constexpr,
++    dcp_size: tl.constexpr,
++    dcp_rank: tl.constexpr,
+     launch_pdl: tl.constexpr,
+     TOKEN_BLOCK_SIZE: tl.constexpr,
+     REQUEST_SCAN_SIZE: tl.constexpr,
+@@ -286,6 +294,8 @@ def _build_qsa_metadata_kernel(
+             seq_len // compress_ratio,
+         ),
+     ).to(tl.int32)
++    if dcp_size > 1:
++        visible_blocks = (visible_blocks + dcp_size - 1 - dcp_rank) // dcp_size
+     tl.store(visible_blocks_ptr + token_idx, visible_blocks, mask=store_mask)
+ 
+     # circular_buffer_size is constexpr, so each builder instance compiles out
+@@ -309,6 +319,10 @@ def _build_qsa_metadata_kernel(
+         )
+     elif compress_ratio != 1:
+         compressed_position = tl.maximum(logical_position, 0) // compress_ratio
++        # A compressed key belongs to one rank as a whole. The token at
++        # its right boundary may belong to a different main-KV shard.
++        owner = compressed_position % dcp_size
++        compressed_position = compressed_position // dcp_size
+         logical_block = compressed_position // storage_block_size
+         valid = (
+             mapped
+@@ -323,10 +337,15 @@ def _build_qsa_metadata_kernel(
+             mask=valid,
+             other=-1,
+         )
+-        valid &= physical_block >= 0
+-        valid &= (
+-            tl.load(common_slot_mapping_ptr + token_idx, mask=mapped, other=-1) >= 0
+-        )
++        if dcp_size > 1:
++            # Padded requests have the null block. Common slots encode
++            # token ownership and cannot gate compressed-key writes.
++            valid &= (owner == dcp_rank) & (physical_block > 0)
++        else:
++            valid &= physical_block >= 0
++            valid &= (
++                tl.load(common_slot_mapping_ptr + token_idx, mask=mapped, other=-1) >= 0
++            )
+         slot = physical_block * storage_block_size + (
+             compressed_position % storage_block_size
+         )
+@@ -410,6 +429,8 @@ def build_qsa_metadata_triton(
+     circular_buffer_size: int = 0,
+     k_work_metadata_buffer: torch.Tensor | None = None,
+     request_capacity: int | None = None,
++    dcp_size: int = 1,
++    dcp_rank: int = 0,
+ ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+     """Build QSA indexer cache and optional pre-indexer work metadata."""
+     num_tokens = common_attn_metadata.num_actual_tokens
+@@ -433,6 +454,8 @@ def build_qsa_metadata_triton(
+         compress_ratio=compress_ratio,
+         circular_buffer_size=circular_buffer_size,
+         request_capacity=request_capacity,
++        dcp_size=dcp_size,
++        dcp_rank=dcp_rank,
+     )
+     if circular_buffer_size == 0 and compress_ratio == 1:
+         slot_mapping = common_attn_metadata.slot_mapping[:num_tokens]
+@@ -454,6 +477,8 @@ def _launch_qsa_metadata_kernel(
+     compress_ratio: int,
+     circular_buffer_size: int,
+     request_capacity: int | None,
++    dcp_size: int = 1,
++    dcp_rank: int = 0,
+ ) -> None:
+     """Fill QSA metadata in place; capture-safe given fixed shapes and scalars."""
+     num_tokens = token_to_req.shape[0]
+@@ -499,6 +524,8 @@ def _launch_qsa_metadata_kernel(
+         compress_ratio,
+         circular_buffer_size,
+         block_table.shape[1],
++        dcp_size,
++        dcp_rank,
+         launch_pdl=_metadata_launch_pdl(),
+         TOKEN_BLOCK_SIZE=128,
+         REQUEST_SCAN_SIZE=request_scan_size,
+@@ -519,6 +546,8 @@ def _build_qsa_metadata_torch(
+     circular_buffer_size: int = 0,
+     k_work_metadata_buffer: torch.Tensor | None = None,
+     request_capacity: int | None = None,
++    dcp_size: int = 1,
++    dcp_rank: int = 0,
+ ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+     del request_capacity
+     num_tokens = common_attn_metadata.num_actual_tokens
+@@ -567,10 +596,15 @@ def _build_qsa_metadata_torch(
+             storage_block_size,
+             compress_ratio,
+             slot_mapping_buffer,
++            dcp_size=dcp_size,
++            dcp_rank=dcp_rank,
+         )
+-        slot_mapping.masked_fill_(
+-            common_attn_metadata.slot_mapping[:num_tokens] < 0, -1
+-        )
++        if dcp_size > 1:
++            visible_blocks.add_(dcp_size - 1 - dcp_rank).floor_divide_(dcp_size)
++        else:
++            slot_mapping.masked_fill_(
++                common_attn_metadata.slot_mapping[:num_tokens] < 0, -1
++            )
+     if k_work_metadata_buffer is not None:
+         query_lens = (
+             common_attn_metadata.query_start_loc[1:]
+@@ -672,6 +706,11 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
+             self.compress_ratio = compress_ratio
+         else:
+             self.compress_ratio = 1
++        self.dcp_size = (
++            vllm_config.parallel_config.decode_context_parallel_size
++            if kv_cache_spec.dcp_sharded and not self.is_circular_buffer else 1
++        )
++        self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_size > 1 else 0
+         self.storage_block_size = kv_cache_spec.num_states
+         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+         self.token_to_req_buffer = torch.empty(
+@@ -752,6 +791,8 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
+                 ),
+                 k_work_metadata_buffer=k_work_metadata if build_k_work else None,
+                 request_capacity=request_capacity,
++                dcp_size=self.dcp_size,
++                dcp_rank=self.dcp_rank,
+             )
+         )
+         return QSAIndexerMetadata(
+@@ -796,6 +837,8 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
+                 self.kv_cache_spec.block_size if self.is_circular_buffer else 0
+             ),
+             request_capacity=self.request_capacity if build_k_work else None,
++            dcp_size=self.dcp_size,
++            dcp_rank=self.dcp_rank,
+         )
+ 
+ 
+@@ -850,7 +893,8 @@ class QSAIndexerBackend(AttentionBackend):
  
  
  class _QSAIndexerCache(nn.Module, AttentionLayerBase):
 -    supports_dcp = False
-+    # DCP ranks each keep the full prefix. At DCP1 the indexer must keep
-+    # the main KV's sharding flag so compressed keys can share its block table.
++    # Replicate the open-group ring, shard the completed keys like main KV.
 +    supports_dcp = True
  
      def __init__(
          self,
-@@ -953,6 +955,7 @@ class QSARawKeyCache(_QSAIndexerCache):
+@@ -953,6 +997,7 @@ class QSARawKeyCache(_QSAIndexerCache):
          )
          spec = AttentionSpec(
              block_size=capacity,
@@ -405,22 +599,78 @@ index 41fc28f..cce70ab 100644
              num_kv_heads=1,
              head_size=self.head_size,
              head_size_v=0,
-@@ -965,9 +968,9 @@ class QSACompressedKeyCache(_QSAIndexerCache):
-     """Normed, group-first-RoPE key at one row per complete group."""
- 
-     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
--        del vllm_config
-         spec = MLAAttentionSpec(
-             block_size=self.cache_config.block_size,
-+            dcp_sharded=vllm_config.parallel_config.decode_context_parallel_size == 1,
-             num_kv_heads=1,
-             head_size=self.head_size,
-             dtype=self.dtype,
 diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
-index 4ce1ced..c86de5a 100644
+index 4ce1ced..d52908c 100644
 --- a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
 +++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
-@@ -584,6 +584,28 @@
+@@ -5,6 +5,7 @@
+ import torch
+ 
+ import vllm.envs as envs
++from vllm.distributed import get_dcp_group
+ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+     TritonWarmupTensor,
+ )
+@@ -569,6 +570,50 @@ def _gvr2_topk(
+     )
+ 
+ 
++@triton.jit
++def _pack_candidates_kernel(
++    logits, indices, packed, stride, rank, SIZE: tl.constexpr, K: tl.constexpr,
++):
++    row = tl.program_id(0)
++    offset = row * K + tl.arange(0, K)
++    local = tl.load(indices + offset)
++    valid = local >= 0
++    score = tl.load(logits + row * stride + local, mask=valid, other=0.0)
++    # QSA scores are sums of rectified dot products. Preserve every FP32
++    # bit, treating either signed zero as zero. Smaller global IDs win ties.
++    bits = score.to(tl.int32, bitcast=True) & 0x7fffffff
++    global_id = local * SIZE + rank
++    key = (bits.to(tl.int64) << 32) | (0xFFFFFFFF - global_id.to(tl.int64))
++    tl.store(packed + offset, tl.where(valid, key, -1))
++
++
++@triton.jit
++def _merge_candidates_kernel(
++    candidates, indices, rows, SIZE: tl.constexpr, K: tl.constexpr,
++):
++    row = tl.program_id(0)
++    i = tl.arange(0, SIZE * K)
++    offsets = (i // K * rows + row) * K + i % K
++    keys = tl.topk(tl.load(candidates + offsets), K)
++    # Keep the same reduction order as the unsharded SM120 selector.
++    ids = tl.where(keys >= 0, ~keys.to(tl.int32), -1)
++    ordered = tl.sort(ids, descending=True)
++    tl.store(indices + row * K + tl.arange(0, K), ordered)
++
++
++def _merge_dcp_topk(logits: torch.Tensor, indices: torch.Tensor) -> None:
++    """Exchange at most k scored blocks per rank, independent of context length."""
++    group = get_dcp_group()
++    rows, k = indices.shape
++    assert indices.is_contiguous() and k == 512 and group.world_size == 4
++    packed = torch.empty_like(indices, dtype=torch.int64)
++    _pack_candidates_kernel[(rows,)](
++        logits, indices, packed, logits.stride(0), group.rank_in_group, group.world_size, k,
++    )
++    candidates = group.all_gather(packed, dim=0)
++    _merge_candidates_kernel[(rows,)](candidates, indices, rows, group.world_size, k)
++
++
+ def _topk(
+     logits: torch.Tensor,
+     visible_blocks: torch.Tensor,
+@@ -578,12 +623,38 @@ def _topk(
+     topk_workspace: torch.Tensor,
+     topk_backend: str,
+     prefill: bool,
++    *,
++    sort_output: bool = True,
+ ) -> None:
+     # gvr_2 where it can run, else the cooperative/persistent chain.
+     block_topk = token_topk // compress_ratio
      if use_gvr2_topk(topk_backend, block_topk, logits.shape[1]):
          _gvr2_topk(logits, visible_blocks, block_topk, block_indices, prefill)
          return
@@ -443,12 +693,70 @@ index 4ce1ced..c86de5a 100644
 +            tie_break=TopKTieBreak.SMALL,
 +            dsa_graph_safe=True,
 +        )
-+        # The -1 padding must follow every selected block.
-+        block_indices.copy_(selected.sort(dim=-1, descending=True).values)
++        # The DCP merge orders global IDs once, after all-gather.
++        if sort_output:
++            selected = selected.sort(dim=-1, descending=True).values
++        block_indices.copy_(selected)
 +        return
      cooperative_supported = (
          logits.shape[0] <= 64
          and logits.stride(0) % 4 == 0
+@@ -620,6 +691,7 @@ def qsa_select_paged_decode(
+     decode_query_len: int,
+     block_indices: torch.Tensor,
+     topk_backend: str = "auto",
++    dcp_size: int = 1,
+ ) -> None:
+     """Score and select compressed blocks for a request-major decode batch.
+ 
+@@ -687,7 +759,10 @@ def qsa_select_paged_decode(
+         torch.empty((_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device),
+         topk_backend,
+         prefill=False,
++        sort_output=dcp_size == 1,
+     )
++    if dcp_size > 1:
++        _merge_dcp_topk(logits, block_indices)
+ 
+ 
+ def qsa_select_paged_prefill(
+@@ -702,6 +777,7 @@ def qsa_select_paged_prefill(
+     block_indices: torch.Tensor,
+     max_seq_len: int,
+     topk_backend: str = "auto",
++    dcp_size: int = 1,
+ ) -> None:
+     """Score and select compressed prefill blocks in bounded chunks.
+ 
+@@ -726,13 +802,16 @@ def qsa_select_paged_prefill(
+     assert q.dtype == k_cache.dtype, "Q and the compressed K cache must match"
+     rows = q.shape[0]
+     logits_width = qsa_prefill_logits_width(
+-        max_seq_len, compress_ratio, page_table.shape[1] * k_cache.shape[1]
++        max_seq_len, compress_ratio * dcp_size, page_table.shape[1] * k_cache.shape[1]
+     )
+ 
+     # chunk the inputs to keep temp logits below VLLM_SPARSE_INDEXER_MAX_LOGITS_MB
+     # always allocate the worst case to avoid memory fragmentation.
+     max_logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
+     rows_per_chunk = max(1, max_logits_bytes // (logits_width * 4))
++    if dcp_size > 1:
++        # Limit candidate scratch to 20 MiB, including the local send buffer.
++        rows_per_chunk = min(rows_per_chunk, 1024)
+ 
+     budget_bytes = max(max_logits_bytes, page_table.shape[1] * k_cache.shape[1] * 4)
+     logits_workspace = q.new_empty(budget_bytes // 4, dtype=torch.float32)
+@@ -765,7 +844,10 @@ def qsa_select_paged_prefill(
+             topk_workspace,
+             topk_backend,
+             prefill=True,
++            sort_output=dcp_size == 1,
+         )
++        if dcp_size > 1:
++            _merge_dcp_topk(logits, block_indices[query_slice])
+ 
+ 
+ __all__ = [
 diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py
 index 778fdd1..286b38c 100644
 --- a/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py
@@ -1095,6 +1403,34 @@ index a3a63a8..6b4e10f 100644
              valid_counts=valid_counts,
          )
      if num_decode_tokens < num_tokens:
+diff --git a/vllm/models/qwen4_exp/nvidia/qsa_indexer.py b/vllm/models/qwen4_exp/nvidia/qsa_indexer.py
+index be74795..17dfe46 100644
+--- a/vllm/models/qwen4_exp/nvidia/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa_indexer.py
+@@ -124,6 +124,7 @@ class QSAIndexer(nn.Module):
+             use_gvr2_topk,
+         )
+ 
++        self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+         self.topk_backend = vllm_config.kernel_config.sparse_indexer_topk_backend
+         if self.topk_backend not in QSA_TOPK_BACKENDS:
+             raise ValueError(
+@@ -426,6 +427,7 @@ class QSAIndexer(nn.Module):
+                 decode_query_len,
+                 block_indices[decode_slice],
+                 self.topk_backend,
++                dcp_size=self.dcp_size,
+             )
+ 
+         # Prefill requests follow the leading decode rows in the reordered batch.
+@@ -444,6 +446,7 @@ class QSAIndexer(nn.Module):
+                 block_indices[prefill_slice],
+                 compressed_metadata.max_seq_len,
+                 self.topk_backend,
++                dcp_size=self.dcp_size,
+             )
+         return out, main_outputs
+ 
 diff --git a/vllm/v1/core/kv_cache_coordinator.py b/vllm/v1/core/kv_cache_coordinator.py
 index 09d6a19..4484acb 100644
 --- a/vllm/v1/core/kv_cache_coordinator.py
