@@ -65,7 +65,7 @@ SOURCES = {
     ),
     "vllm/v1/core/sched/scheduler.py": (
         "42d650a5fabbade7d9792209ab705201fbdb3a782ec10f891c63a2fbcdeefaed",
-        "7951435af8b20dea67b80c1a0aa7b45b0b33e3c5795190bad3fdf057af622df3",
+        "dd4d62eb683b26d940caa6eb1bc7f2131e080e120bfb567c511f15f2cbe33c72",
     ),
     "vllm/v1/hisparse/binding.py": (
         "8ea5ae4fa1390d8c3f0b7a656feb7b475fa76beb6a3301654fdd63c68997fe90",

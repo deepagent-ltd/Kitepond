@@ -126,6 +126,13 @@ class QSAGroupingTests(unittest.TestCase):
         model.qwen4_replicates_dcp_kv = lambda p: False
         self.assertEqual(chunks(114688, 112000), [2560, 128])
 
+        # Conventional finer hash grids have no dependency on Qwen settings.
+        scheduler.cache_config = SimpleNamespace(block_size=1600)
+        scheduler.block_size = 1600
+        scheduler.hash_block_size = 16
+        scheduler.mamba_has_prefill_checkpoint_blocks = False
+        self.assertEqual(chunks(3602, 1984), [1216, 400, 2])
+
     def test_dcp_checkpoints_follow_the_logical_host_page(self):
         def state(config):
             spec = MambaSpec(
