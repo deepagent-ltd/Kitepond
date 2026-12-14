@@ -782,7 +782,7 @@ index 4ce1ced..7cf0a6d 100644
  
  __all__ = [
 diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py
-index 778fdd1..286b38c 100644
+index 778fdd1..f8d1c30 100644
 --- a/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py
 +++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py
 @@ -20,6 +20,66 @@ from vllm.triton_utils import tl, triton
@@ -889,7 +889,7 @@ index 778fdd1..286b38c 100644
  
      head_offsets = tl.arange(0, BLOCK_M)
      pair_offsets = tl.arange(0, HALF)
-@@ -151,34 +220,57 @@ def _qsa_nvfp4_splitk_kernel(
+@@ -151,34 +220,59 @@ def _qsa_nvfp4_splitk_kernel(
  
      k_head_ptr = k_cache_ptr + kv_head * stride_kv_head
      v_head_ptr = v_cache_ptr + kv_head * stride_kv_head
@@ -920,9 +920,11 @@ index 778fdd1..286b38c 100644
 +    for tile in range(split_id, tl.cdiv(selection_extent, BLOCK_N), NUM_SPLITS):
 +        columns = tile * BLOCK_N + column_offsets
 +        if PHYSICAL_SLOTS:
++            # The resolver stores rank-local slots. Reuse the logical path's
++            # global tile positions to keep the NVFP4 reduction order identical.
 +            slot = tl.load(
-+                block_ids_ptr + row * stride_block_ids_row + columns,
-+                mask=columns < selection_extent,
++                block_ids_ptr + row * stride_block_ids_row + columns // DCP_SIZE,
++                mask=(columns < selection_extent) & (columns % DCP_SIZE == DCP_RANK),
 +                other=-1,
 +            )
 +            safe_slot = tl.maximum(slot, 0)
@@ -972,7 +974,7 @@ index 778fdd1..286b38c 100644
          )
          key_even, key_odd = _load_qat_rows(k_head_ptr + token_offset, valid, HEAD_DIM)
          value_even, value_odd = _load_qat_rows(
-@@ -202,7 +294,26 @@ def _qsa_nvfp4_splitk_kernel(
+@@ -202,7 +296,26 @@ def _qsa_nvfp4_splitk_kernel(
      output_even = tl.where(has_values[:, None], acc_even * inv_normalizer[:, None], 0.0)
      output_odd = tl.where(has_values[:, None], acc_odd * inv_normalizer[:, None], 0.0)
      dim_offsets = tl.arange(0, HEAD_DIM)
@@ -1000,7 +1002,23 @@ index 778fdd1..286b38c 100644
          # BF16 attention-output rounding before the FP32 gate, as the merge.
          normalized_output = tl.reshape(
              tl.join(
-@@ -286,6 +397,10 @@ def _launch(
+@@ -273,6 +386,15 @@ def _launch_config(
+     )
+ 
+ 
++def _physical_selection_width(width: int, compress_ratio: int, dcp_size: int) -> int:
++    if dcp_size > 1:
++        # All ranks reserve a slot for the open group, whose final column
++        # is never visible until it becomes a complete compression group.
++        width = width * dcp_size - 1
++    assert width % compress_ratio == compress_ratio - 1
++    return width
++
++
+ def _launch(
+     q,
+     k,
+@@ -286,6 +408,10 @@ def _launch(
      gate,
      config: tuple[int, int],
      warmup: bool = False,
@@ -1011,15 +1029,19 @@ index 778fdd1..286b38c 100644
  ) -> None:
      """Run (or, with TritonWarmupTensor inputs and `warmup`, only compile) the
      split-K kernel and its merge."""
-@@ -309,6 +424,7 @@ def _launch(
+@@ -309,6 +435,11 @@ def _launch(
          return functools.partial(kernel.warmup, grid=grid) if warmup else kernel[grid]
  
      use_pdl = NUM_SPLITS > 1 and current_platform.is_arch_support_pdl()
-+    block_topk = block_ids.shape[1] // compress_ratio if physical_slots else block_ids.shape[1]
++    block_topk = block_ids.shape[1]
++    if physical_slots:
++        block_topk = _physical_selection_width(
++            block_ids.shape[1], compress_ratio, dcp_size
++        ) // compress_ratio
      launcher(_qsa_nvfp4_splitk_kernel, (num_rows, num_kv_heads, NUM_SPLITS))(
          q,
          k,
-@@ -321,6 +437,7 @@ def _launch(
+@@ -321,6 +452,7 @@ def _launch(
          partial_lse,
          out,
          gate,
@@ -1027,7 +1049,7 @@ index 778fdd1..286b38c 100644
          HEAD_DIM**-0.5,
          q.stride(0),
          q.stride(1),
-@@ -334,8 +451,13 @@ def _launch(
+@@ -334,8 +466,13 @@ def _launch(
          num_rows,
          k.shape[0],
          table.shape[0],
@@ -1042,7 +1064,7 @@ index 778fdd1..286b38c 100644
          PAGE_SIZE=k.shape[1],
          PAGE_TABLE_WIDTH=table.shape[1],
          GROUP_SIZE=GROUP_SIZE,
-@@ -381,14 +503,28 @@ def qsa_nvfp4_triton(
+@@ -381,14 +518,29 @@ def qsa_nvfp4_triton(
      compress_ratio: int,
      out: torch.Tensor,
      gate: torch.Tensor,
@@ -1059,8 +1081,9 @@ index 778fdd1..286b38c 100644
 +    assert positions.dtype == torch.int64 and positions.stride(0) == 1
 +    if physical_slots:
 +        assert k.stride(0) % k.stride(1) == 0
-+        selection_width = block_ids.shape[1]
-+        assert selection_width % compress_ratio == compress_ratio - 1
++        selection_width = _physical_selection_width(
++            block_ids.shape[1], compress_ratio, dcp_size
++        )
 +    else:
 +        selection_width = qsa_selection_width(block_ids.shape[1], compress_ratio)
      if not q.shape[0]:
@@ -1074,7 +1097,7 @@ index 778fdd1..286b38c 100644
      gate = gate.view_as(q)
      _launch(
          q,
-@@ -402,6 +538,10 @@ def qsa_nvfp4_triton(
+@@ -402,6 +554,10 @@ def qsa_nvfp4_triton(
          out,
          gate,
          config,
@@ -1086,7 +1109,7 @@ index 778fdd1..286b38c 100644
  
  
 diff --git a/vllm/models/qwen4_exp/nvidia/qsa.py b/vllm/models/qwen4_exp/nvidia/qsa.py
-index f92fa9d..b055174 100644
+index f92fa9d..4050fbe 100644
 --- a/vllm/models/qwen4_exp/nvidia/qsa.py
 +++ b/vllm/models/qwen4_exp/nvidia/qsa.py
 @@ -17,7 +17,7 @@ from vllm import _custom_ops as ops
@@ -1323,7 +1346,19 @@ index f92fa9d..b055174 100644
          self.attn_backend = (
              Qwen4ExpQSAHiSparseBackend if index_group else Qwen4ExpQSABackend
          )
-@@ -1030,7 +1110,22 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@@ -986,7 +1066,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+             dtype=self.kv_cache_torch_dtype,
+             kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
+             cache_role=SparseCacheRole.SPARSE,
+-            topk_buffer_width=self.indexer.output_width,
++            topk_buffer_width=cdiv(
++                self.indexer.output_width,
++                vllm_config.parallel_config.decode_context_parallel_size,
++            ),
+             is_index_group_leader=True,
+             state_content_bytes=(
+                 2 * self.impl.cache_head_size if self.impl.is_nvfp4 else None
+@@ -1030,7 +1113,22 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                  columns = cdiv(cfg.model_config.max_model_len, block_size) * cdiv(
                      block_size, self.indexer.compress_ratio
                  )
@@ -1348,18 +1383,20 @@ index f92fa9d..b055174 100644
                      logits_bytes += get_workspace_size(
                          cfg.scheduler_config.max_num_batched_tokens,
 diff --git a/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py b/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
-index a3a63a8..6b4e10f 100644
+index a3a63a8..81276ea 100644
 --- a/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
 +++ b/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
-@@ -9,6 +9,7 @@ from typing import TYPE_CHECKING
+@@ -9,15 +9,20 @@ from typing import TYPE_CHECKING
  import torch
  
  from vllm.config import VllmConfig
 +from vllm.distributed import get_dcp_group
  from vllm.platforms import current_platform
  from vllm.triton_utils import tl, triton
++from vllm.utils.math_utils import cdiv
  from vllm.v1.attention.backend import CommonAttentionMetadata
-@@ -17,7 +18,10 @@ from vllm.v1.attention.backends.mla.index_group import (
+ from vllm.v1.attention.backends.mla.index_group import (
+     HiSparseMLAIndexGroup,
      SparseMLAIndexGroupBuilder,
      get_sparse_mla_index_group_max_rows,
  )
@@ -1371,7 +1408,7 @@ index a3a63a8..6b4e10f 100644
  from vllm.v1.hisparse.runtime import (
      HiSparsePrefillStagingPlan,
      build_hisparse_prefill_staging_plan,
-@@ -48,6 +52,8 @@ def _expand_qsa_indices_kernel(
+@@ -48,30 +53,40 @@ def _expand_qsa_indices_kernel(
      BLOCK_TOPK: tl.constexpr,
      COMPRESS_RATIO: tl.constexpr,
      COLUMN_BLOCK: tl.constexpr,
@@ -1379,21 +1416,43 @@ index a3a63a8..6b4e10f 100644
 +    DCP_RANK: tl.constexpr,
      launch_pdl: tl.constexpr = False,
  ) -> None:
-     OUTPUT_WIDTH: tl.constexpr = BLOCK_TOPK * COMPRESS_RATIO + COMPRESS_RATIO - 1
-@@ -63,6 +69,12 @@ def _expand_qsa_indices_kernel(
+-    OUTPUT_WIDTH: tl.constexpr = BLOCK_TOPK * COMPRESS_RATIO + COMPRESS_RATIO - 1
++    tl.static_assert(COMPRESS_RATIO % DCP_SIZE == 0)
++    OUTPUT_WIDTH: tl.constexpr = tl.cdiv(
++        BLOCK_TOPK * COMPRESS_RATIO + COMPRESS_RATIO - 1, DCP_SIZE
++    )
+     row = tl.program_id(0)
+     columns = tl.program_id(1) * COLUMN_BLOCK + tl.arange(0, COLUMN_BLOCK)
+     if launch_pdl:
+         tl.extra.cuda.gdc_wait()
+     query_position = tl.load(query_positions_ptr + row)
++    # Complete compression groups start on a DCP boundary. Read only this
++    # rank's columns, including its share of an incomplete causal tail.
+     token = qsa_selected_tokens(
+         block_indices_ptr + row * stride_blocks_row,
+         query_position,
+-        columns,
++        columns * DCP_SIZE + DCP_RANK,
          BLOCK_TOPK,
          COMPRESS_RATIO,
      )
 +    if DCP_SIZE > 1:
-+        token = tl.where(
-+            (token >= 0) & (token % DCP_SIZE == DCP_RANK),
-+            token // DCP_SIZE,
-+            -1,
-+        )
++        token = tl.where(token >= 0, token // DCP_SIZE, -1)
      tl.store(
          output_ptr + row * stride_output_row + columns,
          token,
-@@ -84,6 +96,8 @@ def expand_qsa_block_indices(
+         mask=columns < OUTPUT_WIDTH,
+     )
+     if valid_counts_ptr is not None and tl.program_id(1) == 0:
++        count = qsa_selection_count(query_position, BLOCK_TOPK, COMPRESS_RATIO)
+         tl.store(
+             valid_counts_ptr + row * stride_counts_row,
+-            qsa_selection_count(query_position, BLOCK_TOPK, COMPRESS_RATIO),
++            (count + DCP_SIZE - 1 - DCP_RANK) // DCP_SIZE,
+         )
+     if launch_pdl:
+         tl.extra.cuda.gdc_launch_dependents()
+@@ -84,10 +99,12 @@ def expand_qsa_block_indices(
      out: torch.Tensor,
      *,
      valid_counts_out: torch.Tensor | None = None,
@@ -1402,7 +1461,12 @@ index a3a63a8..6b4e10f 100644
  ) -> None:
      """Expand compressed blocks and open-group causal tail for HiSparse / FlashInfer."""
      block_topk = block_indices.shape[1]
-@@ -106,6 +120,8 @@ def expand_qsa_block_indices(
+-    output_width = qsa_selection_width(block_topk, compress_ratio)
++    output_width = cdiv(qsa_selection_width(block_topk, compress_ratio), dcp_size)
+     assert block_indices.shape == (query_positions.numel(), block_topk)
+     assert block_indices.stride(1) == 1 and out.stride(1) == 1
+     assert out.shape == (block_indices.shape[0], output_width)
+@@ -106,6 +123,8 @@ def expand_qsa_block_indices(
          BLOCK_TOPK=block_topk,
          COMPRESS_RATIO=compress_ratio,
          COLUMN_BLOCK=column_block,
@@ -1411,7 +1475,21 @@ index a3a63a8..6b4e10f 100644
          launch_pdl=current_platform.is_arch_support_pdl(),
          num_warps=4,
      )
-@@ -172,7 +188,11 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
+@@ -124,9 +143,12 @@ def build_qsa_hisparse_index_group(
+     if vllm_config.attention_config.hisparse_config is None:
+         return None
+     max_rows = get_sparse_mla_index_group_max_rows(vllm_config)
++    dcp_size = vllm_config.parallel_config.decode_context_parallel_size
++    if compress_ratio % dcp_size:
++        raise ValueError("QSA compression groups must span whole DCP stripes")
+     logical_topk_indices = torch.empty(
+         max_rows,
+-        qsa_selection_width(block_topk, compress_ratio),
++        cdiv(qsa_selection_width(block_topk, compress_ratio), dcp_size),
+         dtype=torch.int32,
+         device=device,
+     )
+@@ -172,7 +194,11 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
          device: torch.device,
      ) -> None:
          super().__init__(kv_cache_spec, layer_names, vllm_config, device)
@@ -1424,7 +1502,7 @@ index a3a63a8..6b4e10f 100644
          self.token_to_req_buffer = torch.empty(
              vllm_config.scheduler_config.max_num_batched_tokens,
              dtype=torch.int32,
-@@ -194,14 +214,19 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
+@@ -194,14 +220,19 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
          if num_prefills:
              seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
              assert seq_lens_cpu is not None
@@ -1448,7 +1526,7 @@ index a3a63a8..6b4e10f 100644
                      first_request=num_decodes,
                  )
              )
-@@ -262,6 +287,8 @@ def run_hisparse_qsa_attention(
+@@ -262,6 +293,8 @@ def run_hisparse_qsa_attention(
              positions[:num_decode_tokens],
              layer.indexer.compress_ratio,
              logical,
@@ -1457,7 +1535,7 @@ index a3a63a8..6b4e10f 100644
          )
          group.set_logical_topk_ready(0)
          physical, valid_counts = group.convert_logical_to_physical_topk(
-@@ -281,6 +308,7 @@ def run_hisparse_qsa_attention(
+@@ -281,6 +314,7 @@ def run_hisparse_qsa_attention(
              use_prefill_config,
              out[:num_decode_tokens],
              output_gate[:num_decode_tokens],

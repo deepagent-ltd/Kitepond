@@ -135,6 +135,64 @@ def check_paged_selection(rows=4, width=1048576 // 4, *, prefill_only=False):
         print(f"QSA paged FP8 selection matched at {width * 4:,} tokens, prefill={prefill}")
 
 
+def check_dcp_hot_slots():
+    """Compare compact local slots with logical NVFP4 attention on every rank."""
+    from vllm.models.qwen4_exp.nvidia.ops.qsa_nvfp4_triton import qsa_nvfp4_triton
+    from vllm.models.qwen4_exp.nvidia.qsa_hisparse import expand_qsa_block_indices
+
+    k, page, size = 512, 576, 4
+    lengths = torch.tensor(
+        [0, 1, 2, 3, 4, 5, 63, 64, 2047, 2048, 2049, 2050, 2051, 2052,
+         2303, 2304, 2305, 1048573, 1048574, 1048575, 1048576],
+        device="cuda", dtype=torch.int64,
+    )
+    positions = lengths - 1
+    rows = positions.numel()
+    visible = lengths // size
+    selected = torch.arange(k, device="cuda")[None, :]
+    # Full rows can pick nonadjacent blocks anywhere in a long prefix.
+    stride = torch.where(visible > 65536, 113, 1)
+    ids = (visible[:, None] - 1 - selected * stride[:, None]).clamp_min(-1).int()
+    table = torch.randperm(456, device="cuda", dtype=torch.int32)[None, :] + 1
+    cache = torch.randint(256, (457, page, 2, 288), device="cuda", dtype=torch.uint8)
+    key, value = cache.split(144, dim=-1)
+    key[..., 128:] = value[..., 128:] = 0x38
+    q = torch.randn((rows, 16, 256), device="cuda", dtype=torch.bfloat16)
+    reqs = torch.zeros(rows, device="cuda", dtype=torch.int32)
+    local = torch.empty((rows, k + 1), dtype=torch.int32, device="cuda")
+    counts = torch.empty_like(lengths, dtype=torch.int32)
+    columns = torch.arange(k + 1, device="cuda")
+    for rank in range(size):
+        expand_qsa_block_indices(
+            ids, positions, size, local, valid_counts_out=counts, dcp_size=size, dcp_rank=rank,
+        )
+        # Every full block contributes one row. Only the owner of a
+        # completed tail token may add that row.
+        expected = torch.nn.functional.pad(ids, (0, 1), value=-1)
+        tail = (lengths % size > rank)[:, None] & (
+            columns == visible.clamp_max(k)[:, None]
+        )
+        expected = torch.where(tail, visible.int()[:, None], expected)
+        torch.testing.assert_close(local, expected, rtol=0, atol=0)
+        torch.testing.assert_close(counts, (expected >= 0).sum(1).int(), rtol=0, atol=0)
+        slots = table[0, local.clamp_min(0) // page] * page + local % page
+        slots.masked_fill_(local < 0, -1)
+
+        def attend(indices, physical):
+            out = torch.empty_like(q, dtype=torch.float32)
+            lse = torch.empty(q.shape[:2], device=q.device, dtype=torch.float32)
+            qsa_nvfp4_triton(
+                q, key, value, indices, table, reqs, positions, size, out, out,
+                physical_slots=physical, dcp_size=size, dcp_rank=rank, output_lse=lse,
+            )
+            return out, lse
+
+        actual = attend(slots, True)
+        reference = attend(ids, False)
+        torch.testing.assert_close(actual, reference, atol=0, rtol=0)
+    print("QSA compact DCP hot slots matched logical NVFP4 attention and LSE")
+
+
 def main():
     verify_qwen4_runtime()
     if torch.cuda.get_device_capability() != (12, 0):
@@ -151,6 +209,7 @@ def main():
             check_shape(rows, width, prefill, dcp=4)
         check_paged_selection()
         check_paged_selection(rows=1057, width=4097, prefill_only=True)
+        check_dcp_hot_slots()
 
 
 if __name__ == "__main__":
