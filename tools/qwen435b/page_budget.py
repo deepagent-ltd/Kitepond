@@ -168,6 +168,7 @@ def trace_allocations(config, allocated, scheduler_block, hash_block):
     # reusable prefix and common block boundary can all be different.
     partial_hits = hash_block < scheduler_block and manager.coordinator.enable_partial_hash_hits
     split_config = SimpleNamespace(
+        vllm_config=config,
         cache_config=config.cache_config,
         scheduler_config=config.scheduler_config,
         block_size=scheduler_block,

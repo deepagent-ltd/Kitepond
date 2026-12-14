@@ -20,6 +20,7 @@ from vllm.models.qwen4_exp.nvidia.qsa_hisparse import Qwen4ExpQSAHiSparseMetadat
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.core.kv_cache_planning import can_share_block_table
+from vllm.v1.core.sched.scheduler import Scheduler
 from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
 from vllm.v1.hisparse.binding import fit_mamba_blocks_to_attention
 from vllm.v1.hisparse.layout import _DCPResidentManager
@@ -87,6 +88,43 @@ class QSAGroupingTests(unittest.TestCase):
             setattr(obj, field, value)
             self.assertIsNone(resolve(config, 1024, 548864, 64))
             setattr(obj, field, original)
+
+    def test_dcp_prefill_stops_at_the_reusable_state(self):
+        parallel = SimpleNamespace(decode_context_parallel_size=4)
+        model = SimpleNamespace(qwen4_replicates_dcp_kv=lambda p: p is parallel)
+        config = SimpleNamespace(model_config=model, parallel_config=parallel)
+        scheduler = SimpleNamespace(
+            vllm_config=config,
+            cache_config=SimpleNamespace(block_size=320, mamba_block_size=1280, cache_dtype="nvfp4"),
+            scheduler_config=SimpleNamespace(long_prefill_token_threshold=0),
+            block_size=6400, hash_block_size=1280, num_hash_lookahead_tokens=0,
+            max_num_scheduled_tokens=8192, mamba_partial_cache_hit=True,
+            mamba_shared_prefix_checkpoint=True, mamba_has_prefill_checkpoint_blocks=True,
+            mamba_prefill_checkpoint_alignment=1280,
+        )
+
+        def chunks(length, start):
+            request = SimpleNamespace(
+                num_tokens=length, num_prompt_tokens=length, shared_prefix_boundary=0,
+                num_computed_tokens=start,
+            )
+            steps = []
+            while request.num_computed_tokens < length:
+                budget = min(8192, length - request.num_computed_tokens)
+                step = Scheduler._mamba_block_aligned_split(scheduler, request, budget)
+                self.assertTrue(0 < step <= budget)
+                steps.append(step)
+                request.num_computed_tokens += step
+            return steps
+
+        # Preserve full intermediate chunks. The final unaligned query
+        # needs an explicit stop so the next turn can reuse its state.
+        self.assertEqual(chunks(114688, 0), [8000] * 14 + [1920, 768])
+        self.assertEqual(chunks(278528, 272000), [5760, 768])
+        self.assertEqual(chunks(8192, 0), [8192])
+        self.assertEqual(chunks(8192, 7680), [512])
+        model.qwen4_replicates_dcp_kv = lambda p: False
+        self.assertEqual(chunks(114688, 112000), [2560, 128])
 
     def test_dcp_checkpoints_follow_the_logical_host_page(self):
         def state(config):

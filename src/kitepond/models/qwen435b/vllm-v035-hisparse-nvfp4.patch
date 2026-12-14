@@ -1706,6 +1706,35 @@ index 09d6a19..4484acb 100644
                      f"{g.manager_cls.__name__}."
                  )
          # Fine-grained hash hits require compatible cache managers in every
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 9f3b816..bee38bf 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -624,10 +624,23 @@ class Scheduler(SchedulerInterface):
+         ckpt_block_size = (
+             self.hash_block_size if self.mamba_partial_cache_hit else self.block_size
+         )
++        # Qwen4 DCP states span a logical page. Stopping at a later local
++        # page can skip the last reusable hash boundary when the final chunk
++        # cannot export its Mamba checkpoint. Keep ordinary chunks unchanged.
++        cache_alignment = block_size
++        if (
++            self.mamba_partial_cache_hit
++            and self.cache_config.cache_dtype == "nvfp4"
++            and block_size < self.hash_block_size == self.cache_config.mamba_block_size
++            and self.vllm_config.model_config.qwen4_replicates_dcp_kv(
++                self.vllm_config.parallel_config
++            )
++        ):
++            cache_alignment = self.hash_block_size
+         last_cache_position = get_reusable_prefix_length(
+             request.num_tokens,
+             num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
+-            alignment_tokens=block_size,
++            alignment_tokens=cache_alignment,
+         )
+ 
+         end = start + num_new_tokens
 diff --git a/vllm/v1/hisparse/binding.py b/vllm/v1/hisparse/binding.py
 index bc92b33..bf5ec78 100644
 --- a/vllm/v1/hisparse/binding.py
