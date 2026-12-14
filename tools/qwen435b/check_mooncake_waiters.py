@@ -51,12 +51,65 @@ class MooncakePageTests(unittest.TestCase):
         scheduler.request_finished(request, blocks)
         self.assertEqual(scheduler._reqs_need_send["producer"][1], list(blocks))
 
+    def test_stopped_prefill_hands_off_only_a_completed_qwen4_prefix(self):
+        from vllm.v1.core.sched.utils import check_stop
+
+        scheduler = object.__new__(mc.MooncakeConnectorScheduler)
+        scheduler._lease_reqs = {}
+        scheduler._reqs_need_send = {}
+        scheduler._reqs_not_processed = set()
+        scheduler.is_kv_consumer = False
+        scheduler._is_hma_required = False
+        scheduler.vllm_config = SimpleNamespace(
+            parallel_config=SimpleNamespace(decode_context_parallel_size=4),
+        )
+        host = SimpleNamespace(host_resident=True, block_size=320, dcp_sharded=True)
+        scheduler.kv_cache_config = SimpleNamespace(
+            transfer_group_ids=[0], transfer_groups=[host],
+        )
+        for token, group, computed, limit, output, send in (
+            (7, 4, 1280, 1, 1, True),    # EOS
+            (9, 4, 1280, 1, 1, True),    # explicit stop token
+            (7, 0, 1280, 1, 1, False),   # other layouts
+            (7, 4, 1279, 1, 1, False),   # partial prompt
+            (7, 4, 1280, 2, 1, False),   # multi-token producer
+            (7, 4, 1280, 1, 0, False),   # stopped without producing a token
+            (None, 4, 1280, 1, 1, False),  # aborted
+        ):
+            with self.subTest(
+                token=token, group=group, computed=computed, limit=limit, output=output,
+            ):
+                scheduler._reqs_need_send.clear()
+                scheduler._reqs_not_processed.clear()
+                scheduler.qsa_handoff_group_size = group
+                request = SimpleNamespace(
+                    request_id="producer", status=mc.RequestStatus.FINISHED_ABORTED,
+                    kv_transfer_params={"do_remote_decode": True, "transfer_id": "x"},
+                    num_prompt_tokens=1280, num_computed_tokens=computed,
+                    num_output_tokens=output, max_tokens=limit,
+                    pooling_params=None, output_token_ids=[token],
+                    sampling_params=SimpleNamespace(
+                        eos_token_id=7, stop_token_ids_set={9},
+                    ),
+                )
+                if token is not None:
+                    self.assertTrue(check_stop(request, 4096))
+                    self.assertEqual(request.status, mc.RequestStatus.FINISHED_STOPPED)
+                result = scheduler.request_finished(request, ([11, 22],))
+                self.assertEqual(result, (send, None))
+                if send:
+                    self.assertEqual(scheduler._reqs_need_send["producer"][1], [[11]])
+                    self.assertFalse(scheduler._reqs_not_processed)
+                else:
+                    self.assertFalse(scheduler._reqs_need_send)
+                    self.assertEqual(scheduler._reqs_not_processed, {"x"})
+
 
 class MooncakePullTests(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         verify_qwen4_runtime()
         # Exercise the real worker state machine without allocating a transfer
-        # engine. No requests in these tests have any ready blocks to send.
+        # engine. Pulls in these tests request no data blocks.
         worker = object.__new__(mc.MooncakeConnectorWorker)
         worker.qsa_handoff_group_size = 4
         worker.qsa_index_shards = 4
@@ -97,6 +150,42 @@ class MooncakePullTests(unittest.IsolatedAsyncioTestCase):
         response = msgspec.msgpack.decode(data, type=mc.MooncakeXferResponse)
         self.assertEqual(response.status, mc.MooncakeXferResponseStatus.ERROR)
         self.assertIn("index sharding", response.err_msg)
+
+    async def abort_pending(self):
+        while not self.pending.get("transfer") or not self.pending["transfer"].waiters:
+            await asyncio.sleep(0)
+        metadata = mc.MooncakeConnectorMetadata()
+        metadata.reqs_not_processed.add("transfer")
+        await self.worker.record_send_reqs(metadata)
+
+    async def test_aborted_producer_releases_early_and_late_pulls(self):
+        async with asyncio.timeout(5):
+            await self.register([])
+            first = asyncio.create_task(self.pull("transfer"))
+            await self.abort_pending()
+            await first
+            await self.pull("transfer")
+        self.assertFalse(self.pending)
+        self.assertEqual(self.socket.send_multipart.await_count, 2)
+        for call in self.socket.send_multipart.await_args_list:
+            response = msgspec.msgpack.decode(call.args[0][1], type=mc.MooncakeXferResponse)
+            self.assertEqual(response.status, mc.MooncakeXferResponseStatus.FINISH)
+            self.assertEqual(response.err_reqs, ["transfer"])
+            self.assertFalse(response.ok_reqs)
+
+    async def test_aborted_pull_cannot_consume_a_replacement(self):
+        async with asyncio.timeout(5):
+            first = asyncio.create_task(self.pull("transfer"))
+            await self.abort_pending()
+            await self.register([])
+            await self.register([[1, 2]])
+            await first
+        self.assertEqual(self.pending["transfer"].sent, 0)
+        self.assertTrue(self.pending["transfer"].ready.is_set())
+        _, data = self.socket.send_multipart.await_args.args[0]
+        response = msgspec.msgpack.decode(data, type=mc.MooncakeXferResponse)
+        self.assertEqual(response.err_reqs, ["transfer"])
+        self.assertFalse(response.ok_reqs)
 
     async def test_unmatched_pulls_expire(self):
         with patch.object(mc.envs, "VLLM_MOONCAKE_ABORT_REQUEST_TIMEOUT", 0):
