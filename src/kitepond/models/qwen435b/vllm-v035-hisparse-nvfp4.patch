@@ -862,7 +862,7 @@ index 4ce1ced..db6e55a 100644
  
  __all__ = [
 diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py
-index 778fdd1..05d76fa 100644
+index 778fdd1..d8c1987 100644
 --- a/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py
 +++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py
 @@ -20,6 +20,66 @@ from vllm.triton_utils import tl, triton
@@ -1152,7 +1152,7 @@ index 778fdd1..05d76fa 100644
  ) -> None:
      """Run (or, with TritonWarmupTensor inputs and `warmup`, only compile) the
      split-K kernel and its merge."""
-@@ -309,6 +460,11 @@ def _launch(
+@@ -309,6 +460,23 @@ def _launch(
          return functools.partial(kernel.warmup, grid=grid) if warmup else kernel[grid]
  
      use_pdl = NUM_SPLITS > 1 and current_platform.is_arch_support_pdl()
@@ -1161,10 +1161,22 @@ index 778fdd1..05d76fa 100644
 +        block_topk = _physical_selection_width(
 +            block_ids.shape[1], compress_ratio, dcp_size
 +        ) // compress_ratio
++    # Pipeline more loads for a small SM120 DCP batch. Larger batches
++    # benefit from the lower shared memory footprint of two stages.
++    small_dcp = (
++        output_lse is not None
++        and dcp_size == compress_ratio == 4
++        and BLOCK_N == 32
++        and block_topk == 512
++        and num_kv_heads == 2
++        and GROUP_SIZE == 8
++        and HEAD_DIM == 256
++        and num_rows <= 64
++    )
      launcher(_qsa_nvfp4_splitk_kernel, (num_rows, num_kv_heads, NUM_SPLITS))(
          q,
          k,
-@@ -321,6 +477,7 @@ def _launch(
+@@ -321,6 +489,7 @@ def _launch(
          partial_lse,
          out,
          gate,
@@ -1172,7 +1184,7 @@ index 778fdd1..05d76fa 100644
          HEAD_DIM**-0.5,
          q.stride(0),
          q.stride(1),
-@@ -334,8 +491,13 @@ def _launch(
+@@ -334,8 +503,13 @@ def _launch(
          num_rows,
          k.shape[0],
          table.shape[0],
@@ -1187,7 +1199,16 @@ index 778fdd1..05d76fa 100644
          PAGE_SIZE=k.shape[1],
          PAGE_TABLE_WIDTH=table.shape[1],
          GROUP_SIZE=GROUP_SIZE,
-@@ -381,14 +543,29 @@ def qsa_nvfp4_triton(
+@@ -345,7 +519,7 @@ def _launch(
+         BLOCK_M=triton.next_power_of_2(GROUP_SIZE),
+         BLOCK_N=BLOCK_N,
+         num_warps=_NUM_WARPS,
+-        num_stages=2,
++        num_stages=5 if small_dcp else 2,
+         maxnreg=_SPLIT_MAX_REGISTERS if NUM_SPLITS > 1 else None,
+         launch_pdl=use_pdl,
+     )
+@@ -381,14 +555,29 @@ def qsa_nvfp4_triton(
      compress_ratio: int,
      out: torch.Tensor,
      gate: torch.Tensor,
@@ -1220,7 +1241,7 @@ index 778fdd1..05d76fa 100644
      gate = gate.view_as(q)
      _launch(
          q,
-@@ -402,6 +579,10 @@ def qsa_nvfp4_triton(
+@@ -402,6 +591,10 @@ def qsa_nvfp4_triton(
          out,
          gate,
          config,
