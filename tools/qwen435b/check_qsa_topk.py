@@ -79,12 +79,11 @@ def check_shape(rows, width, prefill, dcp=1):
     print(f"QSA top-k passed for {rows} rows, {width} columns, prefill={prefill}, DCP={dcp}")
 
 
-def check_paged_selection():
+def check_paged_selection(rows=4, width=1048576 // 4, *, prefill_only=False):
     """Compare sharded FP8 scoring against the original full-prefix kernels."""
     from vllm.models.qwen4_exp.nvidia.ops import qsa_indexer as ops
 
-    rows, page, dcp = 4, 432, 4
-    width = 1048576 // 4
+    page, dcp = 432, 4
     local_pages = (width + page * dcp - 1) // (page * dcp)
     query = torch.randn(rows, 4, 128, device="cuda").to(torch.float8_e4m3fn)
     keys = torch.randn(local_pages * page * dcp, 1, 128, device="cuda").to(query.dtype)
@@ -109,23 +108,31 @@ def check_paged_selection():
         world_size = dcp
 
         def __init__(self):
-            self.parts = []
+            self.chunks = {}
+            self.offset = 0
 
         def all_gather(self, packed, dim):
-            # Only the final call has every rank's scores and IDs.
-            self.parts.append(packed)
-            return torch.cat(self.parts + [packed] * (dcp - len(self.parts)), dim=dim)
+            # Match each chunk across ranks, including a short final chunk.
+            parts = self.chunks.setdefault(self.offset, [])
+            assert len(parts) == self.rank_in_group
+            parts.append(packed)
+            self.offset += packed.shape[0]
+            return torch.cat(parts + [packed] * (dcp - len(parts)), dim=dim)
 
-    for prefill in (False, True):
+    for prefill in ((True,) if prefill_only else (False, True)):
         expected = select(keys.view(-1, page, 1, 128), lengths, 1, prefill)
         group = Gather()
         with patch.object(ops, "get_dcp_group", return_value=group):
             for rank in range(dcp):
                 group.rank_in_group = rank
+                group.offset = 0
                 shard = keys[rank::dcp].contiguous().view(-1, page, 1, 128)
                 actual = select(shard, (lengths + dcp - 1 - rank) // dcp, dcp, prefill)
+                assert group.offset == rows
+        if rows > ops._DCP_MAX_CHUNK_ROWS:
+            assert len(group.chunks) > 1
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
-        print(f"QSA paged FP8 selection matched at 1,048,576 tokens, prefill={prefill}")
+        print(f"QSA paged FP8 selection matched at {width * 4:,} tokens, prefill={prefill}")
 
 
 def main():
@@ -143,6 +150,7 @@ def main():
         for rows, width, prefill in ((4, 262144, False), (64, 256, True), (64, 4096, True)):
             check_shape(rows, width, prefill, dcp=4)
         check_paged_selection()
+        check_paged_selection(rows=1057, width=4097, prefill_only=True)
 
 
 if __name__ == "__main__":

@@ -14,6 +14,7 @@ from vllm.models.qwen4_exp.common.qsa_indexer import (
     _build_qsa_metadata_torch,
     build_qsa_metadata_triton,
 )
+from vllm.models.qwen4_exp.nvidia.ops.qsa_indexer import dcp_logits_bytes
 from vllm.models.qwen4_exp.nvidia.qsa_hisparse import Qwen4ExpQSAHiSparseMetadataBuilder
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
@@ -52,6 +53,13 @@ def batch(first, second):
 
 
 class QSAGroupingTests(unittest.TestCase):
+    def test_dcp_prefill_workspace_covers_one_local_chunk(self):
+        limit = 512 << 20
+        self.assertEqual(dcp_logits_bytes(188, 128, limit), 128 << 10)
+        self.assertEqual(dcp_logits_bytes(8192, 65536, limit), 256 << 20)
+        self.assertEqual(dcp_logits_bytes(8192, 65536, 0), 65536 * 4)
+        self.assertEqual(dcp_logits_bytes(8192, 65536, 3 << 20), 3 << 20)
+
     def test_compressed_keys_share_the_main_block_table(self):
         verify_qwen4_runtime()
         cache = SimpleNamespace(block_size=2176)

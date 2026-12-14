@@ -600,10 +600,10 @@ index 41fc28f..52be9d0 100644
              head_size=self.head_size,
              head_size_v=0,
 diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
-index 4ce1ced..d52908c 100644
+index 4ce1ced..7cf0a6d 100644
 --- a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
 +++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
-@@ -5,6 +5,7 @@
+@@ -5,16 +5,25 @@
  import torch
  
  import vllm.envs as envs
@@ -611,7 +611,26 @@ index 4ce1ced..d52908c 100644
  from vllm.model_executor.warmup.jit_warmup_triton_helper import (
      TritonWarmupTensor,
  )
-@@ -569,6 +570,50 @@ def _gvr2_topk(
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
+ from vllm.utils.flashinfer import has_flashinfer_topk_varlen_gvr2
+-from vllm.utils.math_utils import round_up
++from vllm.utils.math_utils import next_power_of_2, round_up
+ 
+ _TOPK_WORKSPACE_BYTES = 1024 * 1024
+ _DECODE_BLOCK_N = 64
++# Four ranks exchanging 512 int64 candidates use 20 MiB at this chunk size.
++_DCP_MAX_CHUNK_ROWS = 1024
++
++
++def dcp_logits_bytes(rows: int, width: int, limit: int) -> int:
++    """Bound the prefill allocation by the largest live chunk, in reusable bins."""
++    needed = min(rows, _DCP_MAX_CHUNK_ROWS) * width * 4
++    return min(next_power_of_2(max(needed, 1)), max(limit, width * 4))
+ 
+ 
+ @triton.jit
+@@ -569,6 +578,50 @@ def _gvr2_topk(
      )
  
  
@@ -662,7 +681,7 @@ index 4ce1ced..d52908c 100644
  def _topk(
      logits: torch.Tensor,
      visible_blocks: torch.Tensor,
-@@ -578,12 +623,38 @@ def _topk(
+@@ -578,12 +631,38 @@ def _topk(
      topk_workspace: torch.Tensor,
      topk_backend: str,
      prefill: bool,
@@ -701,7 +720,7 @@ index 4ce1ced..d52908c 100644
      cooperative_supported = (
          logits.shape[0] <= 64
          and logits.stride(0) % 4 == 0
-@@ -620,6 +691,7 @@ def qsa_select_paged_decode(
+@@ -620,6 +699,7 @@ def qsa_select_paged_decode(
      decode_query_len: int,
      block_indices: torch.Tensor,
      topk_backend: str = "auto",
@@ -709,7 +728,7 @@ index 4ce1ced..d52908c 100644
  ) -> None:
      """Score and select compressed blocks for a request-major decode batch.
  
-@@ -687,7 +759,10 @@ def qsa_select_paged_decode(
+@@ -687,7 +767,10 @@ def qsa_select_paged_decode(
          torch.empty((_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device),
          topk_backend,
          prefill=False,
@@ -720,7 +739,7 @@ index 4ce1ced..d52908c 100644
  
  
  def qsa_select_paged_prefill(
-@@ -702,6 +777,7 @@ def qsa_select_paged_prefill(
+@@ -702,6 +785,7 @@ def qsa_select_paged_prefill(
      block_indices: torch.Tensor,
      max_seq_len: int,
      topk_backend: str = "auto",
@@ -728,7 +747,7 @@ index 4ce1ced..d52908c 100644
  ) -> None:
      """Score and select compressed prefill blocks in bounded chunks.
  
-@@ -726,13 +802,16 @@ def qsa_select_paged_prefill(
+@@ -726,15 +810,18 @@ def qsa_select_paged_prefill(
      assert q.dtype == k_cache.dtype, "Q and the compressed K cache must match"
      rows = q.shape[0]
      logits_width = qsa_prefill_logits_width(
@@ -737,16 +756,21 @@ index 4ce1ced..d52908c 100644
      )
  
      # chunk the inputs to keep temp logits below VLLM_SPARSE_INDEXER_MAX_LOGITS_MB
-     # always allocate the worst case to avoid memory fragmentation.
+-    # always allocate the worst case to avoid memory fragmentation.
++    # Use reusable size classes for DCP and keep the original DCP1 budget.
      max_logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
      rows_per_chunk = max(1, max_logits_bytes // (logits_width * 4))
+-
+-    budget_bytes = max(max_logits_bytes, page_table.shape[1] * k_cache.shape[1] * 4)
 +    if dcp_size > 1:
-+        # Limit candidate scratch to 20 MiB, including the local send buffer.
-+        rows_per_chunk = min(rows_per_chunk, 1024)
- 
-     budget_bytes = max(max_logits_bytes, page_table.shape[1] * k_cache.shape[1] * 4)
++        rows_per_chunk = min(rows_per_chunk, _DCP_MAX_CHUNK_ROWS)
++        budget_bytes = dcp_logits_bytes(rows, logits_width, max_logits_bytes)
++    else:
++        budget_bytes = max(max_logits_bytes, page_table.shape[1] * k_cache.shape[1] * 4)
      logits_workspace = q.new_empty(budget_bytes // 4, dtype=torch.float32)
-@@ -765,7 +844,10 @@ def qsa_select_paged_prefill(
+ 
+     topk_workspace = torch.empty(
+@@ -765,7 +852,10 @@ def qsa_select_paged_prefill(
              topk_workspace,
              topk_backend,
              prefill=True,
@@ -1062,7 +1086,7 @@ index 778fdd1..286b38c 100644
  
  
 diff --git a/vllm/models/qwen4_exp/nvidia/qsa.py b/vllm/models/qwen4_exp/nvidia/qsa.py
-index f92fa9d..af1a5a6 100644
+index f92fa9d..b055174 100644
 --- a/vllm/models/qwen4_exp/nvidia/qsa.py
 +++ b/vllm/models/qwen4_exp/nvidia/qsa.py
 @@ -17,7 +17,7 @@ from vllm import _custom_ops as ops
@@ -1082,7 +1106,21 @@ index f92fa9d..af1a5a6 100644
  from vllm.triton_utils import triton
  from vllm.utils.math_utils import cdiv
  from vllm.utils.torch_utils import (
-@@ -83,7 +84,7 @@ from .ops.qsa_nvfp4 import (
+@@ -74,7 +75,12 @@ from .ops.qsa_flashinfer import (
+     is_flashinfer_qsa_supported,
+     qsa_sparse_paged_prefill,
+ )
+-from .ops.qsa_indexer import _TOPK_WORKSPACE_BYTES
++from .ops.qsa_indexer import (
++    _DCP_MAX_CHUNK_ROWS,
++    _TOPK_WORKSPACE_BYTES,
++    dcp_logits_bytes,
++    qsa_prefill_logits_width,
++)
+ from .ops.qsa_nvfp4 import (
+     QSAPrimTSMetadata,
+     build_qsa_nvfp4_primts_metadata,
+@@ -83,7 +89,7 @@ from .ops.qsa_nvfp4 import (
      qsa_nvfp4_primts_attention,
      qsa_store_nvfp4_cache,
  )
@@ -1091,7 +1129,7 @@ index f92fa9d..af1a5a6 100644
  from .qsa_hisparse import (
      Qwen4ExpQSAHiSparseMetadata,
      Qwen4ExpQSAHiSparseMetadataBuilder,
-@@ -204,7 +205,9 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
+@@ -204,7 +210,9 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
          device: torch.device,
      ) -> None:
          super().__init__(kv_cache_spec, layer_names, vllm_config, device)
@@ -1102,7 +1140,7 @@ index f92fa9d..af1a5a6 100644
          text_config = vllm_config.model_config.hf_text_config
          self.block_size = text_config.indexer_compress_ratio
          block_topk = text_config.indexer_budget // self.block_size
-@@ -422,6 +425,8 @@ class Qwen4ExpQSAImpl(
+@@ -422,6 +430,8 @@ class Qwen4ExpQSAImpl(
      """Run paged sparse GQA with the QSA Triton kernel, or FlashInfer for
      prefill rows on Blackwell."""
  
@@ -1111,7 +1149,7 @@ index f92fa9d..af1a5a6 100644
      def __init__(
          self,
          num_heads: int,
-@@ -431,10 +436,13 @@ class Qwen4ExpQSAImpl(
+@@ -431,10 +441,13 @@ class Qwen4ExpQSAImpl(
          kv_cache_dtype: str,
          index_group: HiSparseMLAIndexGroup | None = None,
      ) -> None:
@@ -1127,7 +1165,7 @@ index f92fa9d..af1a5a6 100644
          if kv_cache_dtype not in ("auto", "bfloat16", "fp8", "fp8_e4m3", "nvfp4"):
              raise NotImplementedError(
                  "Qwen4Exp QSA requires a BF16, FP8-e4m3 or NVFP4 main KV cache"
-@@ -455,14 +463,20 @@ class Qwen4ExpQSAImpl(
+@@ -455,14 +468,20 @@ class Qwen4ExpQSAImpl(
              nvfp4_kv_cache_full_dim(head_size) if self.is_nvfp4 else head_size
          )
          self.index_group = index_group
@@ -1152,7 +1190,7 @@ index f92fa9d..af1a5a6 100644
  
      def do_kv_cache_update(
          self,
-@@ -518,7 +532,13 @@ class Qwen4ExpQSAImpl(
+@@ -518,7 +537,13 @@ class Qwen4ExpQSAImpl(
          token_to_req = token_to_req[:num_tokens]
          out = output[:num_tokens]
          output_gate = output_gate[:num_tokens]
@@ -1167,7 +1205,7 @@ index f92fa9d..af1a5a6 100644
              nvidia_metadata = cast(Qwen4ExpQSANvidiaMetadata, attn_metadata)
              key_cache, value_cache = kv_cache.transpose(1, 2).split(
                  self.cache_head_size, dim=-1
-@@ -677,7 +697,43 @@ class Qwen4ExpQSAImpl(
+@@ -677,7 +702,43 @@ class Qwen4ExpQSAImpl(
      ) -> None:
          if query.shape[0] == 0:
              return
@@ -1212,7 +1250,7 @@ index f92fa9d..af1a5a6 100644
          k_scale = v_scale = None
          if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
              # The cache is allocated as uint8; on sm_89+ reinterpret the e4m3
-@@ -722,7 +778,7 @@ class Qwen4ExpQSAImpl(
+@@ -722,7 +783,7 @@ class Qwen4ExpQSAImpl(
  class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
      """Merged Qwen full-attention owner with a QSA indexer branch."""
  
@@ -1221,7 +1259,7 @@ index f92fa9d..af1a5a6 100644
  
      def __init__(
          self,
-@@ -768,9 +824,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@@ -768,9 +829,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
          if getattr(quant_config, "kv_cache_scheme", None) is not None:
              raise NotImplementedError("Qwen4Exp QSA does not support KV quantization")
          parallel_config = vllm_config.parallel_config
@@ -1236,7 +1274,7 @@ index f92fa9d..af1a5a6 100644
          ):
              raise NotImplementedError(
                  "Qwen4Exp QSA does not support context parallelism"
-@@ -796,7 +856,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@@ -796,7 +861,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
                  raise ValueError("QSA KV heads must be divisible by TP size")
          elif tp_size % self.total_num_kv_heads:
              raise ValueError("TP size must be divisible by replicated QSA KV heads")
@@ -1249,7 +1287,7 @@ index f92fa9d..af1a5a6 100644
          self.head_dim = int(config.head_dim or self.hidden_size // self.total_num_heads)
          self.q_size = self.num_heads * self.head_dim
          self.kv_size = self.num_kv_heads * self.head_dim
-@@ -813,6 +877,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@@ -813,6 +882,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
              bias=False,
              quant_config=model.without_modelopt_fp4(quant_config),
              prefix=f"{prefix}.qkv_proj",
@@ -1257,7 +1295,7 @@ index f92fa9d..af1a5a6 100644
          )
          self.o_proj = RowParallelLinear(
              self.total_num_heads * self.head_dim,
-@@ -869,16 +934,26 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+@@ -869,16 +939,26 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
          self.kv_cache = torch.tensor([])
          set_default_quant_scales(self, register_buffer=True)
  
@@ -1285,6 +1323,30 @@ index f92fa9d..af1a5a6 100644
          self.attn_backend = (
              Qwen4ExpQSAHiSparseBackend if index_group else Qwen4ExpQSABackend
          )
+@@ -1030,7 +1110,22 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+                 columns = cdiv(cfg.model_config.max_model_len, block_size) * cdiv(
+                     block_size, self.indexer.compress_ratio
+                 )
+-                logits_bytes = max(logits_bytes, decode_tokens * columns * 4)
++                merge_bytes = 0
++                if self.indexer.dcp_size > 1:
++                    rows = cfg.scheduler_config.max_num_batched_tokens
++                    width = qsa_prefill_logits_width(
++                        cfg.model_config.max_model_len,
++                        self.indexer.compress_ratio * self.indexer.dcp_size,
++                        columns,
++                    )
++                    logits_bytes = dcp_logits_bytes(rows, width, logits_bytes)
++                    # Include local and gathered candidates in the profiler's
++                    # peak. Keep the global column bound for padded decode pages.
++                    merge_rows = max(decode_tokens, min(rows, _DCP_MAX_CHUNK_ROWS))
++                    merge_bytes = (
++                        merge_rows * self.block_topk * 8 * (1 + self.indexer.dcp_size)
++                    )
++                logits_bytes = max(logits_bytes, decode_tokens * columns * 4) + merge_bytes
+                 if self.flashinfer_qsa_supported:
+                     logits_bytes += get_workspace_size(
+                         cfg.scheduler_config.max_num_batched_tokens,
 diff --git a/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py b/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
 index a3a63a8..6b4e10f 100644
 --- a/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py

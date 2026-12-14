@@ -37,7 +37,7 @@ SOURCES = {
     ),
     "vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py": (
         "797514a28795df414cf9d7266c6156d6e36485a149445abf1462ac0f115a69d6",
-        "a34b300ec49027e545bc89f4f7b05e767c4cb02839dfe518d86007c08d55e6ac",
+        "83697053c1c4c03229e56acc5edb1a1e3b36f313ec76b2ac3bc91385e2193391",
     ),
     "vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py": (
         "6c05aaafb23107c62b4ba10bc5599d6737d19691fd9a4f42474177da6a84ad5e",
@@ -45,7 +45,7 @@ SOURCES = {
     ),
     "vllm/models/qwen4_exp/nvidia/qsa.py": (
         "bba8ebb4f038ef6f2db7b2e88475587c898135726c242265b9f2bde86d195d69",
-        "3eeb5de330b18329680435765077669fd5c9c74729167abd16f7e1b594f3b505",
+        "aeada3c1bf43df757f282ab0eed95903e268f8924027fd3198219177c91de39c",
     ),
     "vllm/models/qwen4_exp/nvidia/qsa_hisparse.py": (
         "ee06f50b7b044d08b0fac2ab36c65e9e4fde1f1b125683f9c63fe88be361517b",
