@@ -35,6 +35,10 @@ SOURCES = {
         "24bbe175c54f74f71f11017d7cc945c000c5631888f8d1b07f9ff6cc34dabf66",
         "c7fd946f63a1766de15fa9b4269cd98ed8e900d2ee23d14dced64e9d7ff47aa2",
     ),
+    "vllm/models/qwen4_exp/nvidia/model.py": (
+        "e8519db0ead8818c05136b90f19a5e16ffae884a4752250c3cc2880629ed1541",
+        "53b26878f86a56a072cd55393303a48b3db37bb81ec1dc50335c05bc83d321b7",
+    ),
     "vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py": (
         "797514a28795df414cf9d7266c6156d6e36485a149445abf1462ac0f115a69d6",
         "83697053c1c4c03229e56acc5edb1a1e3b36f313ec76b2ac3bc91385e2193391",

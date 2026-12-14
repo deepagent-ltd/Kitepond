@@ -55,6 +55,37 @@ def batch(first, second):
 
 
 class QSAGroupingTests(unittest.TestCase):
+    def test_packed_pages_only_apply_to_the_dcp_hisparse_profile(self):
+        from vllm.models.qwen4_exp.nvidia.model import Qwen4ExpForConditionalGeneration
+
+        enabled = object()
+        cache = SimpleNamespace(
+            cache_dtype="nvfp4", enable_prefix_caching=True, user_specified_block_size=False,
+        )
+        attention = SimpleNamespace(hisparse_config=enabled)
+        config = SimpleNamespace(
+            attention_config=attention, cache_config=cache, parallel_config=enabled,
+            model_config=SimpleNamespace(
+                qwen4_replicates_dcp_kv=lambda parallel: parallel is enabled,
+                get_num_kv_heads=lambda parallel: 2, get_head_size=lambda: 256,
+            ),
+        )
+        resolve = Qwen4ExpForConditionalGeneration.get_packed_hybrid_block_size
+        for alignment in (1, 16, 64):
+            self.assertEqual(resolve(config, 1024, 548864, alignment), 320)
+        self.assertEqual(resolve(config, 1024, 548864, 128), 384)
+        for obj, field, value in (
+            (attention, "hisparse_config", None),
+            (cache, "cache_dtype", "auto"),
+            (cache, "user_specified_block_size", True),
+            (cache, "enable_prefix_caching", False),
+            (config, "parallel_config", None),
+        ):
+            original = getattr(obj, field)
+            setattr(obj, field, value)
+            self.assertIsNone(resolve(config, 1024, 548864, 64))
+            setattr(obj, field, original)
+
     def test_dcp_resident_window_covers_unaligned_inflight_batches(self):
         manager = _DCPResidentManager
         cfg = manager.config(dcp_size=4)

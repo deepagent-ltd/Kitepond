@@ -599,6 +599,67 @@ index 41fc28f..52be9d0 100644
              num_kv_heads=1,
              head_size=self.head_size,
              head_size_v=0,
+diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
+index 3e11c99..95c55f8 100644
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -4,6 +4,7 @@
+ 
+ from collections.abc import Iterable
+ from itertools import islice
++from math import lcm
+ 
+ import torch
+ from torch import nn
+@@ -82,7 +83,8 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
+ from vllm.multimodal.inputs import MultiModalFeatureSpec
+ from vllm.sequence import IntermediateTensors
+ from vllm.tokenizers.registry import cached_tokenizer_from_config
+-from vllm.utils.torch_utils import aux_stream, current_stream
++from vllm.utils.math_utils import cdiv
++from vllm.utils.torch_utils import aux_stream, current_stream, nvfp4_kv_cache_full_dim
+ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+ from vllm.v1.kv_cache_interface import MambaSpec
+ 
+@@ -1284,6 +1286,38 @@ class Qwen4ExpForConditionalGeneration(
+     ) -> MambaStateCopyFuncsByType:
+         return Qwen4ExpForCausalLM.get_mamba_state_copy_funcs(mamba_types)
+ 
++    @classmethod
++    def get_packed_hybrid_block_size(
++        cls,
++        vllm_config: VllmConfig,
++        attn_page_size_1_token: int,
++        mamba_page_size: int,
++        alignment: int,
++    ) -> int | None:
++        cache = vllm_config.cache_config
++        model = vllm_config.model_config
++        parallel = vllm_config.parallel_config
++        if (
++            vllm_config.attention_config.hisparse_config is None
++            or cache.cache_dtype != "nvfp4"
++            or not cache.enable_prefix_caching
++            or cache.user_specified_block_size
++            or not model.qwen4_replicates_dcp_kv(parallel)
++        ):
++            return None
++
++        from vllm.v1.attention.backends.gdn_attn import (
++            FLASHINFER_GDN_CHECKPOINT_ALIGNMENT,
++        )
++
++        # HiSparse groups share a pool block across three packed QSA layers.
++        # Size their rows from the actual K/V payload, including scale bytes.
++        # Offline planning can run before any GDN layer registers its grid.
++        alignment = lcm(alignment, FLASHINFER_GDN_CHECKPOINT_ALIGNMENT)
++        heads = model.get_num_kv_heads(parallel)
++        row_bytes = 2 * heads * nvfp4_kv_cache_full_dim(model.get_head_size())
++        return cdiv(mamba_page_size, 3 * row_bytes * alignment) * alignment
++
+     @classmethod
+     def get_mamba_specs_from_config(
+         cls, vllm_config: VllmConfig
 diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
 index 4ce1ced..7cf0a6d 100644
 --- a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
