@@ -33,7 +33,7 @@ SOURCES = {
     ),
     "vllm/models/qwen4_exp/common/qsa_indexer.py": (
         "24bbe175c54f74f71f11017d7cc945c000c5631888f8d1b07f9ff6cc34dabf66",
-        "d87157f17b50b55b8ec918de34ebe0b105bdcd9453e201ea546ee77f10bac1f4",
+        "b404ce495d3104111a610c377c592e4f837d4dd47b096ac84e465c7d82a2790c",
     ),
     "vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py": (
         "797514a28795df414cf9d7266c6156d6e36485a149445abf1462ac0f115a69d6",

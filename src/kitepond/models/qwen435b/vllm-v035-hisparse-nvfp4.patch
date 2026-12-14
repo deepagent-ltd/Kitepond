@@ -383,32 +383,36 @@ index cef74de..db567f2 100644
              self.num_kv_head_replicas = divide(tp_size, self.total_num_kv_heads)
          else:
 diff --git a/vllm/models/qwen4_exp/common/qsa_indexer.py b/vllm/models/qwen4_exp/common/qsa_indexer.py
-index 41fc28f..3f40e62 100644
+index 41fc28f..cce70ab 100644
 --- a/vllm/models/qwen4_exp/common/qsa_indexer.py
 +++ b/vllm/models/qwen4_exp/common/qsa_indexer.py
-@@ -850,7 +850,8 @@ class QSAIndexerBackend(AttentionBackend):
+@@ -850,7 +850,9 @@ class QSAIndexerBackend(AttentionBackend):
  
  
  class _QSAIndexerCache(nn.Module, AttentionLayerBase):
 -    supports_dcp = False
-+    # Each rank runs the same indexer on its full compressed prefix.
++    # DCP ranks each keep the full prefix. At DCP1 the indexer must keep
++    # the main KV's sharding flag so compressed keys can share its block table.
 +    supports_dcp = True
  
      def __init__(
          self,
-@@ -953,6 +954,7 @@ class QSARawKeyCache(_QSAIndexerCache):
+@@ -953,6 +955,7 @@ class QSARawKeyCache(_QSAIndexerCache):
          )
          spec = AttentionSpec(
              block_size=capacity,
-+            dcp_sharded=False,
++            dcp_sharded=vllm_config.parallel_config.decode_context_parallel_size == 1,
              num_kv_heads=1,
              head_size=self.head_size,
              head_size_v=0,
-@@ -968,6 +970,7 @@ class QSACompressedKeyCache(_QSAIndexerCache):
-         del vllm_config
+@@ -965,9 +968,9 @@ class QSACompressedKeyCache(_QSAIndexerCache):
+     """Normed, group-first-RoPE key at one row per complete group."""
+ 
+     def get_kv_cache_config(self, vllm_config: VllmConfig) -> KVCacheLayerConfig:
+-        del vllm_config
          spec = MLAAttentionSpec(
              block_size=self.cache_config.block_size,
-+            dcp_sharded=False,
++            dcp_sharded=vllm_config.parallel_config.decode_context_parallel_size == 1,
              num_kv_heads=1,
              head_size=self.head_size,
              dtype=self.dtype,
