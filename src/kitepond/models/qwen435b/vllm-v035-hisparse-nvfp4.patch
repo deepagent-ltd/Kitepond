@@ -401,7 +401,7 @@ index cef74de..db567f2 100644
              self.num_kv_head_replicas = divide(tp_size, self.total_num_kv_heads)
          else:
 diff --git a/vllm/models/qwen4_exp/common/qsa_indexer.py b/vllm/models/qwen4_exp/common/qsa_indexer.py
-index 41fc28f..52be9d0 100644
+index 41fc28f..af4eb92 100644
 --- a/vllm/models/qwen4_exp/common/qsa_indexer.py
 +++ b/vllm/models/qwen4_exp/common/qsa_indexer.py
 @@ -26,6 +26,7 @@ from vllm.config import (
@@ -551,19 +551,28 @@ index 41fc28f..52be9d0 100644
      if k_work_metadata_buffer is not None:
          query_lens = (
              common_attn_metadata.query_start_loc[1:]
-@@ -672,6 +706,11 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
+@@ -651,6 +685,9 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
+ 
+     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
+     supports_draft_decode_metadata_update = HAS_TRITON
++    # Raw keys and unsharded metadata use one local key space.
++    dcp_size = 1
++    dcp_rank = 0
+ 
+     def __init__(
+         self,
+@@ -672,6 +709,10 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
              self.compress_ratio = compress_ratio
          else:
              self.compress_ratio = 1
-+        self.dcp_size = (
-+            vllm_config.parallel_config.decode_context_parallel_size
-+            if kv_cache_spec.dcp_sharded and not self.is_circular_buffer else 1
-+        )
-+        self.dcp_rank = get_dcp_group().rank_in_group if self.dcp_size > 1 else 0
++        if kv_cache_spec.dcp_sharded and not self.is_circular_buffer:
++            self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
++            if self.dcp_size > 1:
++                self.dcp_rank = get_dcp_group().rank_in_group
          self.storage_block_size = kv_cache_spec.num_states
          max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
          self.token_to_req_buffer = torch.empty(
-@@ -752,6 +791,8 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
+@@ -752,6 +793,8 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
                  ),
                  k_work_metadata_buffer=k_work_metadata if build_k_work else None,
                  request_capacity=request_capacity,
@@ -572,7 +581,7 @@ index 41fc28f..52be9d0 100644
              )
          )
          return QSAIndexerMetadata(
-@@ -796,6 +837,8 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
+@@ -796,6 +839,8 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
                  self.kv_cache_spec.block_size if self.is_circular_buffer else 0
              ),
              request_capacity=self.request_capacity if build_k_work else None,
@@ -581,7 +590,7 @@ index 41fc28f..52be9d0 100644
          )
  
  
-@@ -850,7 +893,8 @@ class QSAIndexerBackend(AttentionBackend):
+@@ -850,7 +895,8 @@ class QSAIndexerBackend(AttentionBackend):
  
  
  class _QSAIndexerCache(nn.Module, AttentionLayerBase):
@@ -591,7 +600,7 @@ index 41fc28f..52be9d0 100644
  
      def __init__(
          self,
-@@ -953,6 +997,7 @@ class QSARawKeyCache(_QSAIndexerCache):
+@@ -953,6 +999,7 @@ class QSARawKeyCache(_QSAIndexerCache):
          )
          spec = AttentionSpec(
              block_size=capacity,
@@ -661,7 +670,7 @@ index 3e11c99..95c55f8 100644
      def get_mamba_specs_from_config(
          cls, vllm_config: VllmConfig
 diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
-index 4ce1ced..7cf0a6d 100644
+index 4ce1ced..db6e55a 100644
 --- a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
 +++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
 @@ -5,16 +5,25 @@
@@ -691,7 +700,17 @@ index 4ce1ced..7cf0a6d 100644
  
  
  @triton.jit
-@@ -569,6 +578,50 @@ def _gvr2_topk(
+@@ -426,6 +435,9 @@ def _prefill_logits(
+         TILE_R, STAGES, num_warps = 32, 2, 8
+     else:
+         TILE_R, STAGES, num_warps = 64, 2, 4
++        if q.shape[1] > 4 and current_platform.is_device_capability_family(120):
++            # Bound the BF16 query tile to 64 KiB for 128-wide index heads.
++            TILE_R = max(1, 256 // next_power_of_2(q.shape[1]))
+     BLOCK_N = 64
+     K_TILES = 16
+     grid = (
+@@ -569,6 +581,50 @@ def _gvr2_topk(
      )
  
  
@@ -742,7 +761,7 @@ index 4ce1ced..7cf0a6d 100644
  def _topk(
      logits: torch.Tensor,
      visible_blocks: torch.Tensor,
-@@ -578,12 +631,38 @@ def _topk(
+@@ -578,12 +634,38 @@ def _topk(
      topk_workspace: torch.Tensor,
      topk_backend: str,
      prefill: bool,
@@ -781,7 +800,7 @@ index 4ce1ced..7cf0a6d 100644
      cooperative_supported = (
          logits.shape[0] <= 64
          and logits.stride(0) % 4 == 0
-@@ -620,6 +699,7 @@ def qsa_select_paged_decode(
+@@ -620,6 +702,7 @@ def qsa_select_paged_decode(
      decode_query_len: int,
      block_indices: torch.Tensor,
      topk_backend: str = "auto",
@@ -789,7 +808,7 @@ index 4ce1ced..7cf0a6d 100644
  ) -> None:
      """Score and select compressed blocks for a request-major decode batch.
  
-@@ -687,7 +767,10 @@ def qsa_select_paged_decode(
+@@ -687,7 +770,10 @@ def qsa_select_paged_decode(
          torch.empty((_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device),
          topk_backend,
          prefill=False,
@@ -800,7 +819,7 @@ index 4ce1ced..7cf0a6d 100644
  
  
  def qsa_select_paged_prefill(
-@@ -702,6 +785,7 @@ def qsa_select_paged_prefill(
+@@ -702,6 +788,7 @@ def qsa_select_paged_prefill(
      block_indices: torch.Tensor,
      max_seq_len: int,
      topk_backend: str = "auto",
@@ -808,7 +827,7 @@ index 4ce1ced..7cf0a6d 100644
  ) -> None:
      """Score and select compressed prefill blocks in bounded chunks.
  
-@@ -726,15 +810,18 @@ def qsa_select_paged_prefill(
+@@ -726,15 +813,18 @@ def qsa_select_paged_prefill(
      assert q.dtype == k_cache.dtype, "Q and the compressed K cache must match"
      rows = q.shape[0]
      logits_width = qsa_prefill_logits_width(
@@ -831,7 +850,7 @@ index 4ce1ced..7cf0a6d 100644
      logits_workspace = q.new_empty(budget_bytes // 4, dtype=torch.float32)
  
      topk_workspace = torch.empty(
-@@ -765,7 +852,10 @@ def qsa_select_paged_prefill(
+@@ -765,7 +855,10 @@ def qsa_select_paged_prefill(
              topk_workspace,
              topk_backend,
              prefill=True,
