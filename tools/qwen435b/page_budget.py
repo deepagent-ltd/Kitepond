@@ -34,7 +34,10 @@ from vllm.v1.core.kv_cache_utils import (
     resolve_cache_hit_alignment_tokens,
     resolve_kv_cache_block_sizes,
 )
-from vllm.v1.core.single_type_kv_cache_manager import MambaManager
+from vllm.v1.core.single_type_kv_cache_manager import (
+    HiSparseResidentManager,
+    MambaManager,
+)
 from vllm.v1.hisparse.binding import resolve_hisparse_specs
 from vllm.v1.hisparse.layout import get_hisparse_steady_state_concurrency
 from vllm.v1.hisparse.runtime import (
@@ -133,6 +136,7 @@ def trace_allocations(config, allocated, scheduler_block, hash_block):
     from vllm.utils.hashing import sha256
     from vllm.v1.core.kv_cache_manager import KVCacheManager
     from vllm.v1.core.kv_cache_utils import get_request_block_hasher, init_none_hash
+    from vllm.v1.core.sched.scheduler import Scheduler
     from vllm.v1.hisparse.coordinator import get_hisparse_coordinator
     from vllm.v1.request import Request, RequestStatus
 
@@ -159,6 +163,21 @@ def trace_allocations(config, allocated, scheduler_block, hash_block):
             assert resident.max_admission_blocks_per_request == (
                 group.max_allocated_blocks_per_request(config)
             )
+    # Reuse the pinned scheduler's split policy. Its prefill chunk grid,
+    # reusable prefix and common block boundary can all be different.
+    partial_hits = hash_block < scheduler_block and manager.coordinator.enable_partial_hash_hits
+    split_config = SimpleNamespace(
+        cache_config=config.cache_config,
+        scheduler_config=config.scheduler_config,
+        block_size=scheduler_block,
+        hash_block_size=hash_block,
+        num_hash_lookahead_tokens=num_hash_lookahead_tokens,
+        max_num_scheduled_tokens=config.scheduler_config.max_num_batched_tokens,
+        mamba_partial_cache_hit=partial_hits,
+        mamba_shared_prefix_checkpoint=partial_hits and manager.mamba_shared_prefix_checkpoint,
+        mamba_has_prefill_checkpoint_blocks=True,
+        mamba_prefill_checkpoint_alignment=config.cache_config.mamba_block_size,
+    )
     groups = [g.layer_names[0] for g in allocated.kv_cache_groups]
 
     def drive(req_id, prompt_tokens, salt):
@@ -171,16 +190,18 @@ def trace_allocations(config, allocated, scheduler_block, hash_block):
         request.shared_prefix_boundary = junction
         prefill_peak = decode_peak = 0
         peak_by_group = [0] * len(groups)
+        reclaimable_peak = 0
         spill_pages = 0
+        block_copies = checkpoint_blocks = 0
         first = True
         while request.num_computed_tokens < max_len:
             start = request.num_computed_tokens + (cached_tokens if first else 0)
             is_prefill = start < prompt_tokens
             if is_prefill:
                 step = min(prompt_tokens - start, config.scheduler_config.max_num_batched_tokens)
-                # Use a common-boundary chunk end before the final prefill chunk.
-                if start + step < prompt_tokens:
-                    step = (start + step) // scheduler_block * scheduler_block - start
+                step = Scheduler._mamba_block_aligned_split(
+                    split_config, request, step, cached_tokens if first else 0
+                )
             else:
                 request.append_output_token_ids(936)
                 step = 1
@@ -199,11 +220,21 @@ def trace_allocations(config, allocated, scheduler_block, hash_block):
                 raise RuntimeError(f"Offline KV allocator rejected {req_id} at token {start}")
             request.status = RequestStatus.RUNNING
             computed = start + step
+            # Sample before the residency update releases clean pages. An
+            # unpinned page stays readable but is already on the free queue.
+            used = allocated.num_blocks - 1 - manager.block_pool.get_num_free_blocks()
+            reclaimable = 0
+            for i, cache in enumerate(manager.coordinator.single_type_managers):
+                if isinstance(cache, HiSparseResidentManager):
+                    blocks = cache.get_residency_row(req_id)
+                    reclaimable += sum(not b.is_null and b.ref_cnt == 0 for b in blocks)
+                else:
+                    blocks = cache.req_to_blocks.get(req_id, ())
+                pinned = sum(not b.is_null and b.ref_cnt > 0 for b in blocks)
+                peak_by_group[i] = max(peak_by_group[i], pinned)
+            reclaimable_peak = max(reclaimable_peak, reclaimable)
             if hisparse is not None:
                 hisparse.advance_scheduled(((req_id, computed),))
-            for i, blocks in enumerate(manager.get_blocks(req_id).blocks):
-                peak_by_group[i] = max(peak_by_group[i], sum(not block.is_null for block in blocks))
-            used = allocated.num_blocks - 1 - manager.block_pool.get_num_free_blocks()
             if is_prefill:
                 prefill_peak = max(prefill_peak, used)
             else:
@@ -213,6 +244,14 @@ def trace_allocations(config, allocated, scheduler_block, hash_block):
                 completed = {transfer.transfer_id: 1 for transfer in command.page_transfers}
                 hisparse.update_spills(completed, completed)
                 spill_pages += len(completed)
+            # Mirror the scheduler's completion fence for detached Mamba
+            # checkpoints and copy-on-write on partially hit index pages.
+            copies, endpoints = manager.take_kv_cache_block_copies()
+            _, checkpoints = manager.take_mamba_prefill_checkpoints()
+            block_copies += len(copies)
+            checkpoint_blocks += len(checkpoints)
+            if endpoints or checkpoints:
+                manager.block_pool.free_blocks(reversed(endpoints + checkpoints))
             request.num_computed_tokens = computed
             first = False
         request.status = RequestStatus.FINISHED_LENGTH_CAPPED
@@ -223,8 +262,11 @@ def trace_allocations(config, allocated, scheduler_block, hash_block):
             "decode_tokens_simulated": max_len - prompt_tokens,
             "apc_hit_tokens": cached_tokens,
             "host_spill_pages_acknowledged": spill_pages,
+            "gpu_block_copies_acknowledged": block_copies,
+            "prefill_checkpoint_blocks_acknowledged": checkpoint_blocks,
             "gpu_prefill_peak_blocks": prefill_peak,
             "gpu_decode_peak_blocks": decode_peak,
+            "gpu_reclaimable_resident_peak_blocks": reclaimable_peak,
             "group_peak_blocks": dict(zip(groups, peak_by_group, strict=True)),
         }
 

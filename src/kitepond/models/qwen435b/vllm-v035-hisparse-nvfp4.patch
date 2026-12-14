@@ -1663,6 +1663,65 @@ index 09d6a19..4484acb 100644
                      f"{g.manager_cls.__name__}."
                  )
          # Fine-grained hash hits require compatible cache managers in every
+diff --git a/vllm/v1/hisparse/binding.py b/vllm/v1/hisparse/binding.py
+index bc92b33..bf5ec78 100644
+--- a/vllm/v1/hisparse/binding.py
++++ b/vllm/v1/hisparse/binding.py
+@@ -124,25 +124,36 @@ def fit_mamba_blocks_to_attention(
+     layer_configs: dict[str, KVCacheLayerConfig],
+     layers: Mapping[str, "AttentionLayerBase"],
+ ) -> dict[str, KVCacheLayerConfig]:
+-    """Shrink prefix-caching Mamba blocks that would grow the scheduler block.
+-
+-    Mamba blocks start at `cache_config.block_size`, which resized attention
+-    specs may no longer use. Rebuilds the Mamba specs at the largest size up to
+-    it that divides the attention blocks' lcm.
+-    """
++    """Fit Mamba checkpoints to the token spans of prefix-cacheable groups."""
+     if not any(isinstance(lc.spec, MambaSpec) for lc in layer_configs.values()):
+         return layer_configs
+     cache_config = vllm_config.cache_config
+     if not cache_config.enable_prefix_caching:
+         return layer_configs
+-    attn_block_sizes = [
+-        lc.spec.block_size
++    attn_specs = [
++        lc.spec
+         for lc in layer_configs.values()
+         if not isinstance(lc.spec, MambaSpec)
+         and lc.manager_cls.prefix_cacheable(lc.manager_config)
+     ]
+-    if not attn_block_sizes:
++    if not attn_specs:
+         return layer_configs
++    # Qwen4 state is not token-sharded. One host KV page spans a stripe
++    # across the DCP ranks, so checkpoints and prefix hashes can share its
++    # logical boundary even when several index pages share one pool block.
++    parallel = vllm_config.parallel_config
++    span = 1
++    if (
++        parallel.decode_context_parallel_size > 1
++        and vllm_config.attention_config.hisparse_config is not None
++        and cache_config.cache_dtype == "nvfp4"
++        and not cache_config.user_specified_block_size
++        and cache_config.prefix_match_unit is None
++        and vllm_config.model_config.qwen4_replicates_dcp_kv(parallel)
++        and all(spec.dcp_sharded for spec in attn_specs)
++    ):
++        span = parallel.decode_context_parallel_size
++    attn_block_sizes = [spec.block_size * span for spec in attn_specs]
+     scheduler_block_size = lcm(*attn_block_sizes)
+     step = lcm(
+         gcd(*attn_block_sizes),
+@@ -152,7 +163,7 @@ def fit_mamba_blocks_to_attention(
+         (
+             size
+             for size in range(
+-                step, min(cache_config.block_size, scheduler_block_size) + 1, step
++                step, min(cache_config.block_size * span, scheduler_block_size) + 1, step
+             )
+             if scheduler_block_size % size == 0
+         ),
 diff --git a/vllm/v1/hisparse/coordinator.py b/vllm/v1/hisparse/coordinator.py
 index 3220792..12fb92e 100644
 --- a/vllm/v1/hisparse/coordinator.py
@@ -1711,7 +1770,7 @@ index 3220792..12fb92e 100644
                  )
                  token_position += num_rows
 diff --git a/vllm/v1/hisparse/layout.py b/vllm/v1/hisparse/layout.py
-index 3f6edfd..ae0e3af 100644
+index 3f6edfd..6deb718 100644
 --- a/vllm/v1/hisparse/layout.py
 +++ b/vllm/v1/hisparse/layout.py
 @@ -120,7 +120,22 @@ def _lay_out_hisparse_groups(
@@ -1801,7 +1860,7 @@ index 3f6edfd..ae0e3af 100644
  
  
  def get_hisparse_host_pool_bytes(vllm_config: VllmConfig) -> int:
-@@ -177,6 +227,29 @@ def _partition_hisparse_specs(
+@@ -177,6 +227,32 @@ def _partition_hisparse_specs(
      return source_specs, indexer_specs
  
  
@@ -1811,6 +1870,7 @@ index 3f6edfd..ae0e3af 100644
 +    @dataclass(frozen=True, slots=True)
 +    class Params(HiSparseResidentManager.Params):
 +        dcp_size: int
++        writeback_tokens: int
 +
 +    @classmethod
 +    def max_admission_blocks(
@@ -1822,16 +1882,18 @@ index 3f6edfd..ae0e3af 100644
 +    ) -> int:
 +        assert isinstance(config.params, cls.Params)
 +        span = block_size * config.params.dcp_size
-+        # Keep the active tail while asynchronous batches finish. A window
-+        # starting on the last token of a stripe can touch an extra page.
-+        window = cdiv(max_in_flight_tokens + span - 1, span)
-+        return min(cdiv(max_model_len, span), ACTIVE_TAIL_PAGES + window)
++        # A completed batch can still own its pages until the draft mirror
++        # and host writes finish. That interval overlaps the active tail.
++        # Count an unaligned window before rounding to logical DCP pages.
++        tail = max(ACTIVE_TAIL_PAGES * span, config.params.writeback_tokens)
++        window = cdiv(max_in_flight_tokens + tail + span - 1, span)
++        return min(cdiv(max_model_len, span), window)
 +
 +
  def get_hisparse_page_layer_configs(
      vllm_config: VllmConfig, sparse_layers: dict[str, KVCacheLayerConfig]
  ) -> dict[str, KVCacheLayerConfig]:
-@@ -202,6 +275,13 @@ def get_hisparse_page_layer_configs(
+@@ -202,6 +278,20 @@ def get_hisparse_page_layer_configs(
      )
      assert config is not None
      resident_manager = HiSparseResidentManager.config()
@@ -1841,11 +1903,18 @@ index 3f6edfd..ae0e3af 100644
 +        and vllm_config.model_config.qwen4_replicates_dcp_kv(vllm_config.parallel_config)
 +        and all(spec.dcp_sharded for spec in source_specs.values())
 +    ):
-+        resident_manager = _DCPResidentManager.config(dcp_size=dcp_size)
++        resident_manager = _DCPResidentManager.config(
++            dcp_size=dcp_size,
++            writeback_tokens=(
++                vllm_config.scheduler_config.max_num_batched_tokens
++                + vllm_config.num_reprefillable_tokens
++                + vllm_config.num_lookahead_tokens
++            ),
++        )
      hot_manager = HiSparseHotManager.config(
          blocks_per_request=cdiv(config.device_buffer_size, gpu_block_size)
      )
-@@ -209,7 +289,14 @@ def get_hisparse_page_layer_configs(
+@@ -209,7 +299,14 @@ def get_hisparse_page_layer_configs(
      for name, spec in source_specs.items():
          layer_configs[f"{name}{HISPARSE_RESIDENT_SUFFIX}"] = KVCacheLayerConfig(
              resident_manager,
@@ -1861,7 +1930,7 @@ index 3f6edfd..ae0e3af 100644
          )
          layer_configs[f"{name}{HISPARSE_HOT_SUFFIX}"] = KVCacheLayerConfig(
              hot_manager,
-@@ -360,17 +447,21 @@ def create_hisparse_layout(
+@@ -360,17 +457,21 @@ def create_hisparse_layout(
              spec.num_states * total_num_kv_heads * spec.state_content_size_bytes
              for spec in gqa_source_specs
          )
@@ -1886,7 +1955,7 @@ index 3f6edfd..ae0e3af 100644
              f"increase host_pool_gib to at least "
              f"{cdiv(min_host_blocks * logical_block_bytes * 100, GiB_bytes) / 100:.2f}."
          )
-@@ -378,7 +469,7 @@ def create_hisparse_layout(
+@@ -378,7 +479,7 @@ def create_hisparse_layout(
          "HiSparse host pool: %.2f GiB per replica holds %d tokens; pinning "
          "%.2f GiB %s.",
          host_budget / GiB_bytes,

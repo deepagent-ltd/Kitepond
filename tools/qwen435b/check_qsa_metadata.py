@@ -4,6 +4,7 @@
 
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import torch
 
@@ -19,10 +20,11 @@ from vllm.models.qwen4_exp.nvidia.qsa_hisparse import Qwen4ExpQSAHiSparseMetadat
 from vllm.v1.attention.backend import CommonAttentionMetadata
 from vllm.v1.attention.backends.utils import split_decodes_and_prefills
 from vllm.v1.core.kv_cache_planning import can_share_block_table
-from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager
+from vllm.v1.core.single_type_kv_cache_manager import FullAttentionManager, MambaManager
+from vllm.v1.hisparse.binding import fit_mamba_blocks_to_attention
 from vllm.v1.hisparse.layout import _DCPResidentManager
 from vllm.v1.hisparse.types import ACTIVE_TAIL_PAGES
-from vllm.v1.kv_cache_interface import AttentionSpec
+from vllm.v1.kv_cache_interface import AttentionSpec, MambaSpec
 
 
 def make_builder(dcp, drafts):
@@ -86,9 +88,56 @@ class QSAGroupingTests(unittest.TestCase):
             self.assertIsNone(resolve(config, 1024, 548864, 64))
             setattr(obj, field, original)
 
+    def test_dcp_checkpoints_follow_the_logical_host_page(self):
+        def state(config):
+            spec = MambaSpec(
+                block_size=config.cache_config.mamba_block_size,
+                shapes=((16,),), dtypes=(torch.float32,),
+            )
+            return MambaManager.layer_config(
+                spec, enable_prefix_caching=True, num_speculative_blocks=3,
+                num_prefill_checkpoint_blocks=1,
+                prefill_checkpoint_alignment=spec.block_size,
+            )
+
+        def grid(dcp=4, sparse=True, packed=True, explicit=False, unit=None, sharded=True):
+            parallel = SimpleNamespace(decode_context_parallel_size=dcp)
+            config = SimpleNamespace(
+                cache_config=SimpleNamespace(
+                    block_size=320, mamba_block_size=320, enable_prefix_caching=True,
+                    cache_dtype="nvfp4" if packed else "auto",
+                    user_specified_block_size=explicit, prefix_match_unit=unit,
+                ),
+                attention_config=SimpleNamespace(hisparse_config={} if sparse else None),
+                model_config=SimpleNamespace(qwen4_replicates_dcp_kv=lambda p: p is parallel),
+                parallel_config=parallel,
+            )
+            kv = AttentionSpec(
+                block_size=320, num_kv_heads=2, head_size=256,
+                dtype=torch.uint8, dcp_sharded=sharded,
+            )
+            groups = {"kv": FullAttentionManager.layer_config(kv), "state": state(config)}
+            layers = {"state": SimpleNamespace(get_kv_cache_config=state)}
+            with patch("vllm.v1.hisparse.binding.get_mamba_prefill_checkpoint_alignment",
+                       return_value=64):
+                result = fit_mamba_blocks_to_attention(config, groups, layers)
+            self.assertIs(result["kv"], groups["kv"])
+            page = result["state"].spec.block_size
+            self.assertEqual(page, config.cache_config.mamba_block_size)
+            self.assertEqual(page, result["state"].manager_config.params.prefill_checkpoint_alignment)
+            return page
+
+        self.assertEqual(grid(), 1280)
+        for opts in (
+            dict(dcp=1), dict(sparse=False), dict(packed=False),
+            dict(explicit=True), dict(unit=320), dict(sharded=False),
+        ):
+            with self.subTest(**opts):
+                self.assertEqual(grid(**opts), 320)
+
     def test_dcp_resident_window_covers_unaligned_inflight_batches(self):
         manager = _DCPResidentManager
-        cfg = manager.config(dcp_size=4)
+        cfg = manager.config(dcp_size=4, writeback_tokens=0)
         block = 576
         span = block * 4
         for tokens in (1, span, span + 1, 8192, 16384):
@@ -101,6 +150,18 @@ class QSAGroupingTests(unittest.TestCase):
                 )
         self.assertEqual(manager.max_admission_blocks(cfg, block, 16384, 2048), 1)
         self.assertEqual(manager.max_admission_blocks(cfg, block, 16384, span + 1), 2)
+
+    def test_dcp_resident_window_covers_pending_writeback(self):
+        manager = _DCPResidentManager
+        span = 4 * 320
+        for batch in (192, 1024, 4096, 7680, 8192):
+            cfg = manager.config(dcp_size=4, writeback_tokens=batch + 3)
+            with self.subTest(batch=batch):
+                length = 2 * batch + max(ACTIVE_TAIL_PAGES * span, batch + 3)
+                pages = max((start + length - 1) // span + 1 for start in range(span))
+                self.assertEqual(
+                    manager.max_admission_blocks(cfg, 320, 2 * batch, 1048576), pages,
+                )
 
     def test_dcp_prefill_workspace_covers_one_local_chunk(self):
         limit = 512 << 20

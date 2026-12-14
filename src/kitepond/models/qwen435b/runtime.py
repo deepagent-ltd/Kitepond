@@ -63,13 +63,17 @@ SOURCES = {
         "6e82b81fda262db8ecb6dad86cd7beec2410349ffaaec296020e211145c902f1",
         "dfde46a4660dfe3e5ea1bd658f05ebd9937042aa8fc3e2399926af30117adcb9",
     ),
+    "vllm/v1/hisparse/binding.py": (
+        "8ea5ae4fa1390d8c3f0b7a656feb7b475fa76beb6a3301654fdd63c68997fe90",
+        "28fff83aa6e9d652e0f827c77328ed70a351d6539c63053663c702bded21c3d3",
+    ),
     "vllm/v1/hisparse/coordinator.py": (
         "042a6087337fbe960a4ff2fd4cde199608505d4461a20e27c027a35d062d3575",
         "cb98d33576c9e9c6b7d9df713f00c3eb199ccd3fb41e9b4955cc2039f00a1b27",
     ),
     "vllm/v1/hisparse/layout.py": (
         "a3cf287fc58b13ccfd53121d690785dac174ecd5b1d2cdc77ccb4dc7fa2a60a7",
-        "77474f9bf24a8c61e9055ca5c493da3597215253bc6251f89500528c2154f1f4",
+        "88af267f21009e81f0ae19e7333cd5a195c7eecf9b193ec8b5802ec86dbb1ffb",
     ),
     "vllm/v1/hisparse/runtime.py": (
         "f76faf95413f49894d255e7aad7168c59fca1967818b3e7e218486d25ae70239",
