@@ -843,7 +843,7 @@ index 4ce1ced..7cf0a6d 100644
  
  __all__ = [
 diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py
-index 778fdd1..f8d1c30 100644
+index 778fdd1..05d76fa 100644
 --- a/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py
 +++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py
 @@ -20,6 +20,66 @@ from vllm.triton_utils import tl, triton
@@ -913,7 +913,23 @@ index 778fdd1..f8d1c30 100644
  @triton.jit
  def _e2m1_to_fp16(packed):
      """fp16 of the low (even-dim) and high (odd-dim) E2M1 nibble of each byte."""
-@@ -87,6 +147,7 @@ def _qsa_nvfp4_splitk_kernel(
+@@ -69,6 +129,15 @@ def _load_qat_rows(rows, valid, HEAD_DIM: tl.constexpr):
+     return even * scales, odd * scales
+ 
+ 
++@triton.jit
++def _repeat_dcp_rows(rows, DCP_SIZE: tl.constexpr):
++    n: tl.constexpr = rows.shape[0]
++    d: tl.constexpr = rows.shape[1]
++    return tl.reshape(
++        tl.broadcast_to(rows[:, None, :], (n, DCP_SIZE, d)), (n * DCP_SIZE, d)
++    )
++
++
+ # positions/token_to_req are one scalar load per row and arrive as row slices
+ # at any offset (e.g. prefill rows after decode): no alignment specialization.
+ @triton.jit(
+@@ -87,6 +156,7 @@ def _qsa_nvfp4_splitk_kernel(
      partial_lse_ptr,
      output_ptr,
      output_gate_ptr,
@@ -921,7 +937,7 @@ index 778fdd1..f8d1c30 100644
      softmax_scale,
      stride_q_row,
      stride_q_head,
-@@ -104,6 +165,11 @@ def _qsa_nvfp4_splitk_kernel(
+@@ -104,6 +174,11 @@ def _qsa_nvfp4_splitk_kernel(
      num_requests,
      BLOCK_TOPK: tl.constexpr,
      COMPRESS_RATIO: tl.constexpr,
@@ -933,7 +949,7 @@ index 778fdd1..f8d1c30 100644
      PAGE_SIZE: tl.constexpr,
      PAGE_TABLE_WIDTH: tl.constexpr,
      GROUP_SIZE: tl.constexpr,
-@@ -123,10 +189,13 @@ def _qsa_nvfp4_splitk_kernel(
+@@ -123,14 +198,23 @@ def _qsa_nvfp4_splitk_kernel(
      split_id = tl.program_id(2)
      if launch_pdl:
          tl.extra.cuda.gdc_wait()
@@ -950,7 +966,18 @@ index 778fdd1..f8d1c30 100644
  
      head_offsets = tl.arange(0, BLOCK_M)
      pair_offsets = tl.arange(0, HALF)
-@@ -151,34 +220,59 @@ def _qsa_nvfp4_splitk_kernel(
+-    column_offsets = tl.arange(0, BLOCK_N)
++    # When a compression group spans exactly one DCP stripe, each rank
++    # needs only its own column from each group, including the causal tail.
++    LOCAL_ROWS: tl.constexpr = DCP_SIZE == 4 and COMPRESS_RATIO == 4 and BLOCK_N == 32
++    if LOCAL_ROWS:
++        column_offsets = tl.arange(0, BLOCK_N // DCP_SIZE) * DCP_SIZE + DCP_RANK
++    else:
++        column_offsets = tl.arange(0, BLOCK_N)
+     first_head = kv_head * GROUP_SIZE
+     head_mask = head_offsets[:, None] < GROUP_SIZE
+     # FP16 holds BF16 Q exactly in its normal range.
+@@ -151,40 +235,75 @@ def _qsa_nvfp4_splitk_kernel(
  
      k_head_ptr = k_cache_ptr + kv_head * stride_kv_head
      v_head_ptr = v_cache_ptr + kv_head * stride_kv_head
@@ -1035,7 +1062,23 @@ index 778fdd1..f8d1c30 100644
          )
          key_even, key_odd = _load_qat_rows(k_head_ptr + token_offset, valid, HEAD_DIM)
          value_even, value_odd = _load_qat_rows(
-@@ -202,7 +296,26 @@ def _qsa_nvfp4_splitk_kernel(
+             v_head_ptr + token_offset, valid, HEAD_DIM
+         )
++        # Unpack only local NVFP4 rows. Keep the original dot shapes and
++        # mask positions so QK, softmax and PV use the same reduction order.
++        if LOCAL_ROWS:
++            key_even = _repeat_dcp_rows(key_even, DCP_SIZE)
++            key_odd = _repeat_dcp_rows(key_odd, DCP_SIZE)
+         scores = tl.dot(query_even, key_even.T) + tl.dot(query_odd, key_odd.T)
++        if LOCAL_ROWS:
++            owned = tl.arange(0, DCP_SIZE) == DCP_RANK
++            valid = tl.reshape(valid[:, None] & owned[None, :], (BLOCK_N,))
++            value_even = _repeat_dcp_rows(value_even, DCP_SIZE)
++            value_odd = _repeat_dcp_rows(value_odd, DCP_SIZE)
+         scores = tl.where(valid[None, :], scores * score_scale, -1.0e20)
+         next_max = tl.maximum(max_value, tl.max(scores, axis=1))
+         alpha = tl.math.exp2(max_value - next_max)
+@@ -202,7 +321,26 @@ def _qsa_nvfp4_splitk_kernel(
      output_even = tl.where(has_values[:, None], acc_even * inv_normalizer[:, None], 0.0)
      output_odd = tl.where(has_values[:, None], acc_odd * inv_normalizer[:, None], 0.0)
      dim_offsets = tl.arange(0, HEAD_DIM)
@@ -1063,7 +1106,7 @@ index 778fdd1..f8d1c30 100644
          # BF16 attention-output rounding before the FP32 gate, as the merge.
          normalized_output = tl.reshape(
              tl.join(
-@@ -273,6 +386,15 @@ def _launch_config(
+@@ -273,6 +411,15 @@ def _launch_config(
      )
  
  
@@ -1079,7 +1122,7 @@ index 778fdd1..f8d1c30 100644
  def _launch(
      q,
      k,
-@@ -286,6 +408,10 @@ def _launch(
+@@ -286,6 +433,10 @@ def _launch(
      gate,
      config: tuple[int, int],
      warmup: bool = False,
@@ -1090,7 +1133,7 @@ index 778fdd1..f8d1c30 100644
  ) -> None:
      """Run (or, with TritonWarmupTensor inputs and `warmup`, only compile) the
      split-K kernel and its merge."""
-@@ -309,6 +435,11 @@ def _launch(
+@@ -309,6 +460,11 @@ def _launch(
          return functools.partial(kernel.warmup, grid=grid) if warmup else kernel[grid]
  
      use_pdl = NUM_SPLITS > 1 and current_platform.is_arch_support_pdl()
@@ -1102,7 +1145,7 @@ index 778fdd1..f8d1c30 100644
      launcher(_qsa_nvfp4_splitk_kernel, (num_rows, num_kv_heads, NUM_SPLITS))(
          q,
          k,
-@@ -321,6 +452,7 @@ def _launch(
+@@ -321,6 +477,7 @@ def _launch(
          partial_lse,
          out,
          gate,
@@ -1110,7 +1153,7 @@ index 778fdd1..f8d1c30 100644
          HEAD_DIM**-0.5,
          q.stride(0),
          q.stride(1),
-@@ -334,8 +466,13 @@ def _launch(
+@@ -334,8 +491,13 @@ def _launch(
          num_rows,
          k.shape[0],
          table.shape[0],
@@ -1125,7 +1168,7 @@ index 778fdd1..f8d1c30 100644
          PAGE_SIZE=k.shape[1],
          PAGE_TABLE_WIDTH=table.shape[1],
          GROUP_SIZE=GROUP_SIZE,
-@@ -381,14 +518,29 @@ def qsa_nvfp4_triton(
+@@ -381,14 +543,29 @@ def qsa_nvfp4_triton(
      compress_ratio: int,
      out: torch.Tensor,
      gate: torch.Tensor,
@@ -1158,7 +1201,7 @@ index 778fdd1..f8d1c30 100644
      gate = gate.view_as(q)
      _launch(
          q,
-@@ -402,6 +554,10 @@ def qsa_nvfp4_triton(
+@@ -402,6 +579,10 @@ def qsa_nvfp4_triton(
          out,
          gate,
          config,

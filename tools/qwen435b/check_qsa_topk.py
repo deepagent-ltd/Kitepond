@@ -168,7 +168,8 @@ def check_dcp_hot_slots(page, block_bytes):
     )
     cache = view.cache.view(pages + 1, page, 2, 288)
     key, value = cache.split(144, dim=-1)
-    key[..., 128:] = value[..., 128:] = 0x38
+    for tensor in (key, value):
+        tensor[..., 128:].random_(20, 63)
     q = torch.randn((rows, 16, 256), device="cuda", dtype=torch.bfloat16)
     reqs = torch.zeros(rows, device="cuda", dtype=torch.int32)
     local = torch.empty((rows, k + 1), dtype=torch.int32, device="cuda")
@@ -190,19 +191,25 @@ def check_dcp_hot_slots(page, block_bytes):
         slots = table[0, local.clamp_min(0) // page] * view.attention_block_stride + local % page
         slots.masked_fill_(local < 0, -1)
 
-        def attend(indices, physical):
+        def attend(indices, physical, world_size=size, owner=rank):
             out = torch.empty_like(q, dtype=torch.float32)
             lse = torch.empty(q.shape[:2], device=q.device, dtype=torch.float32)
             kv = view.attention_cache.view(-1, page, 2, 288) if physical else cache
             qsa_nvfp4_triton(
                 q, *kv.split(144, dim=-1), indices, table, reqs, positions, size, out, out,
-                physical_slots=physical, dcp_size=size, dcp_rank=rank, output_lse=lse,
+                physical_slots=physical, dcp_size=world_size, dcp_rank=owner, output_lse=lse,
             )
             return out, lse
 
         actual = attend(slots, True)
-        reference = attend(ids, False)
+        # The logical and compact paths share the DCP row optimization.
+        # Also run the unsharded kernel on all original selection columns.
+        expanded = slots.new_full((rows, k * size + size - 1), -1)
+        owned = expanded[:, rank::size]
+        owned.copy_(slots[:, :owned.shape[1]])
+        reference = attend(expanded, True, 1, 0)
         torch.testing.assert_close(actual, reference, atol=0, rtol=0)
+        torch.testing.assert_close(attend(ids, False), reference, atol=0, rtol=0)
     print(f"QSA compact DCP hot slots matched logical NVFP4 attention and LSE, page={page}")
 
 

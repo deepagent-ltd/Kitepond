@@ -45,7 +45,7 @@ SOURCES = {
     ),
     "vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py": (
         "6c05aaafb23107c62b4ba10bc5599d6737d19691fd9a4f42474177da6a84ad5e",
-        "23da80fd7ed70a26c0d1b0ad76dd1a3680d5e710c653186e24a412f4fc5b6542",
+        "2141792681de51c1c04900206d4860fed4d376c03408310bc5aea6172bde2ef1",
     ),
     "vllm/models/qwen4_exp/nvidia/qsa.py": (
         "bba8ebb4f038ef6f2db7b2e88475587c898135726c242265b9f2bde86d195d69",
