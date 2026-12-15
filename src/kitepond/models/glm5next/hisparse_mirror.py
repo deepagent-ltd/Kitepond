@@ -4,6 +4,10 @@
 
 from vllm.v1.hisparse.types import SparseKVRowMirror
 
+from kitepond.integrations.vllm.hisparse_mirror import (
+    localize_row_mirrors as _localize_row_mirrors,
+)
+
 
 def localize_row_mirrors(
     mirrors: tuple[SparseKVRowMirror, ...],
@@ -29,37 +33,11 @@ def localize_row_mirrors(
         or block_size % 4
     ):
         raise ValueError("HiSparse row mirrors require DCP4 and interleave-4 pages.")
-    global_block = block_size * dcp_world_size
-
-    def local_prefix(tokens: int) -> int:
-        groups, remainder = divmod(tokens, 16)
-        return groups * 4 + min(max(remainder - dcp_rank * 4, 0), 4)
-
-    result = []
-    for mirror in mirrors:
-        destination_block, offset = divmod(mirror.destination_start, global_block)
-        if mirror.num_rows <= 0 or offset + mirror.num_rows > global_block:
-            raise ValueError("HiSparse row mirror crosses a logical page boundary.")
-        source_blocks = []
-        for start in mirror.source_starts:
-            source_block, source_offset = divmod(start, global_block)
-            if start < 0 or source_offset != offset:
-                raise ValueError(
-                    "HiSparse mirror endpoints have different row offsets."
-                )
-            source_blocks.append(source_block)
-        if mirror.destination_start < 0:
-            raise ValueError("HiSparse mirror destination is negative.")
-        begin = local_prefix(offset)
-        count = local_prefix(offset + mirror.num_rows) - begin
-        if count:
-            result.append(
-                SparseKVRowMirror(
-                    source_starts=tuple(
-                        block * block_size + begin for block in source_blocks
-                    ),
-                    destination_start=destination_block * block_size + begin,
-                    num_rows=count,
-                )
-            )
-    return tuple(result)
+    return _localize_row_mirrors(
+        mirrors,
+        block_size=block_size,
+        dcp_size=dcp_world_size,
+        dcp_rank=dcp_rank,
+        interleave=4,
+        allow_page_zero=True,
+    )

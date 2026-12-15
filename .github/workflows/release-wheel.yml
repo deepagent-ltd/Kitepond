@@ -71,7 +71,7 @@ jobs:
         run: |
           python -m pip install setuptools==80.9.0
           vllm_repo="$RUNNER_TEMP/vllm-v034"
-          native_manifest="$GITHUB_WORKSPACE/compat/vllm-v034/qwen-native-runtime.json"
+          native_manifest="$GITHUB_WORKSPACE/compat/vllm/v034/models/qwen38flash/native-runtime.json"
           overlay_commit=$(PYTHONPATH="$GITHUB_WORKSPACE/src" python - "$native_manifest" <<'PY'
           import json
           from pathlib import Path
@@ -100,13 +100,13 @@ jobs:
           if [[ -n "$overlay_commit" ]]; then
             git -C "$vllm_repo" -c user.name=deepagent-ai -c user.email=deepagent-ai@deepagent.ltd \
               -c commit.gpgSign=false am --committer-date-is-author-date \
-              "$GITHUB_WORKSPACE/compat/qwen-v034/upstream/vllm-qsa-dcp4.patch"
+              "$GITHUB_WORKSPACE/compat/vllm/v034/models/qwen38flash/upstream/vllm-qsa-dcp4.patch"
             test "$(git -C "$vllm_repo" rev-parse HEAD)" = "$overlay_commit"
             export QWEN_BUNDLE="$RUNNER_TEMP/qwen-runtime.zip"
             export QWEN_NATIVE_MANIFEST="$native_manifest"
             PYTHONPATH="$GITHUB_WORKSPACE/src" python -B tools/seal_qwen_runtime.py \
               --vllm-root "$vllm_repo" \
-              --stock-manifest compat/vllm-v034/stock-runtime.json \
+              --stock-manifest compat/vllm/v034/stock-runtime.json \
               --overlay-commit "$overlay_commit" --output "$QWEN_BUNDLE"
           fi
           bash tools/build_release.sh "$vllm_repo" dist

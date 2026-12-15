@@ -1,0 +1,140 @@
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py b/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py
+index 3ea0b7db..396f9b29 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py
+@@ -42,6 +42,11 @@ from vllm.v1.kv_cache_interface import (
+ )
+ from vllm.v1.worker.utils import copy_kv_cache_blocks_inplace
+ 
++from kitepond.integrations.vllm.hisparse_mirror import (
++    dcp_prefix_rows as _dcp_prefix_rows,
++    localize_row_mirrors as _localize_dcp_row_mirrors,
++)
++
+ if TYPE_CHECKING:
+     from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
+         HiSparseConnectorMetadata,
+diff --git a/vllm/v1/attention/backend.py b/vllm/v1/attention/backend.py
+index ab0857f8..7669777f 100644
+--- a/vllm/v1/attention/backend.py
++++ b/vllm/v1/attention/backend.py
+@@ -471,6 +471,9 @@ class CommonAttentionMetadata:
+     fixed sliding window. None disables R-SWA. The attention backend copies this
+     into its own persistent buffer and reads ``rswa_window`` from model config."""
+ 
++    # Synthetic batches have no scheduler-owned KV writes.
++    is_dummy: bool = False
++
+     _num_computed_tokens_cache: torch.Tensor | None = None
+     _token_to_req_indices_cache: torch.Tensor | None = None
+ 
+diff --git a/vllm/v1/core/kv_cache_manager.py b/vllm/v1/core/kv_cache_manager.py
+index 3fb3e3df..8053c7b8 100644
+--- a/vllm/v1/core/kv_cache_manager.py
++++ b/vllm/v1/core/kv_cache_manager.py
+@@ -9,6 +9,7 @@ from typing import Literal, overload
+ from vllm.distributed.kv_events import BlockStored, KVCacheEvent
+ from vllm.logger import init_logger
+ from vllm.utils.math_utils import cdiv
++from vllm.v1.core.block_pool import BlockPool
+ from vllm.v1.core.kv_cache_coordinator import (
+     HybridKVCacheCoordinator,
+     get_kv_cache_coordinator,
+@@ -753,6 +754,10 @@ class KVCacheManager:
+         """Get the block ids of a request."""
+         return self.get_blocks(request_id).get_block_ids()
+ 
++    def get_group_block_pool(self, group_id: int) -> BlockPool:
++        """Return the physical pool that owns this group's block IDs."""
++        return self.coordinator.single_type_managers[group_id].block_pool
++
+     def get_block_ids_for_computed_tokens(
+         self,
+         request_id: str,
+diff --git a/vllm/v1/kv_cache_interface.py b/vllm/v1/kv_cache_interface.py
+index 9e8d3373..82eb27ef 100644
+--- a/vllm/v1/kv_cache_interface.py
++++ b/vllm/v1/kv_cache_interface.py
+@@ -529,6 +529,9 @@ class HiSparseResidentSpec(KVCacheSpec):
+ 
+     page_size: int
+ 
++    def _logical_page_span(self, dcp_size: int) -> int:
++        return self.block_size * (dcp_size if self.dcp_sharded else 1)
++
+     @property
+     def prefix_cacheable(self) -> bool:
+         return False
+diff --git a/vllm/v1/worker/gpu/attn_utils.py b/vllm/v1/worker/gpu/attn_utils.py
+index 94e8268f..c625c25c 100644
+--- a/vllm/v1/worker/gpu/attn_utils.py
++++ b/vllm/v1/worker/gpu/attn_utils.py
+@@ -494,6 +494,7 @@ def build_attn_metadata(
+     ubatch_idx: int = 0,
+     fast_prefill: FastPrefillBatchMetadata | None = None,
+     req_idx: np.ndarray | None = None,
++    is_dummy: bool = False,
+ ) -> dict[str, Any]:
+     seq_lens = seq_lens[:num_reqs]
+     if rswa_prefix_lens is not None and rswa_prefix_lens.shape[0] < num_reqs:
+@@ -563,6 +564,7 @@ def build_attn_metadata(
+             mm_req_doc_ranges=mm_req_doc_ranges,
+             rswa_prefix_lens=rswa_prefix_lens,
+             req_idx=req_idx,
++            is_dummy=is_dummy,
+             _token_to_req_indices_cache=token_to_req_indices,
+             **common_attn_metadata_extra_kwargs,
+         )
+diff --git a/vllm/v1/worker/gpu/input_batch.py b/vllm/v1/worker/gpu/input_batch.py
+index b2040891..71341d10 100644
+--- a/vllm/v1/worker/gpu/input_batch.py
++++ b/vllm/v1/worker/gpu/input_batch.py
+@@ -131,6 +131,9 @@ class InputBatch:
+     # adaptive verification with batch-sharded sampling, when the budget binds.
+     num_admitted_draft_tokens: "AdmittedDraftCounts | None" = None
+ 
++    # Capture, warmup, or an idle DP participant with no request owner.
++    is_dummy: bool = False
++
+     @classmethod
+     def make_dummy(
+         cls,
+@@ -225,6 +228,7 @@ class InputBatch:
+             has_structured_output_reqs=False,
+             prompt_lens=None,
+             max_query_len=max_query_len,
++            is_dummy=True,
+         )
+ 
+ 
+@@ -232,7 +236,7 @@ def set_dummy_context(
+     input_batch: InputBatch,
+     block_tables: "BlockTables",
+     context_len: int,
+-    num_kv_blocks: int,
++    num_kv_blocks: int | Sequence[int],
+     max_model_len: int,
+     input_block_tables: Sequence[torch.Tensor] | None = None,
+ ) -> None:
+@@ -261,7 +265,11 @@ def set_dummy_context(
+     input_batch.positions.copy_(torch.from_numpy(local_pos + context_len))
+ 
+     seq_len = context_len + query_len
+-    for block_table, block_size in zip(input_block_tables, block_tables.block_sizes):
++    if isinstance(num_kv_blocks, int):
++        num_kv_blocks = [num_kv_blocks] * len(input_block_tables)
++    for block_table, block_size, group_blocks in zip(
++        input_block_tables, block_tables.block_sizes, num_kv_blocks, strict=True
++    ):
+         num_blocks = min(cdiv(seq_len, block_size), block_table.shape[1])
+         # Spans are disjoint until the pool runs out, then they wrap and share
+         # blocks: profiling only needs the reads to be realistic, not distinct.
+@@ -271,7 +279,7 @@ def set_dummy_context(
+                 dtype=block_table.dtype,
+                 device=block_table.device,
+             )
+-            % num_kv_blocks
++            % group_blocks
+         )
+         block_table[:num_reqs, :num_blocks] = block_ids.view(num_reqs, num_blocks)
+ 

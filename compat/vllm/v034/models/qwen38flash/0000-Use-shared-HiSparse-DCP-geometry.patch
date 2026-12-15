@@ -1,0 +1,86 @@
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py b/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py
+index 923d3b0d..c0b4a180 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py
+@@ -642,47 +642,13 @@ class HiSparseConnectorWorker:
+     ) -> tuple[SparseKVRowMirror, ...]:
+         if dcp_world_size <= 1 or not mirrors:
+             return mirrors
+-        scheduler_block_size = kernel_block_size * dcp_world_size
+-        localized: list[SparseKVRowMirror] = []
+-        for mirror in mirrors:
+-            destination_block, first_position = divmod(
+-                mirror.destination_start, scheduler_block_size
+-            )
+-            source_blocks = tuple(
+-                start // scheduler_block_size for start in mirror.source_starts
+-            )
+-            runs: list[tuple[int, int]] = []
+-            run_start = None
+-            previous_local = None
+-            run_count = 0
+-            for global_position in range(
+-                first_position, first_position + mirror.num_rows
+-            ):
+-                if (global_position // cp_interleave) % dcp_world_size != dcp_rank:
+-                    continue
+-                local_position = (
+-                    global_position // (dcp_world_size * cp_interleave)
+-                ) * cp_interleave + global_position % cp_interleave
+-                if previous_local is not None and local_position != previous_local + 1:
+-                    assert run_start is not None
+-                    runs.append((run_start, run_count))
+-                    run_start = None
+-                    run_count = 0
+-                if run_start is None:
+-                    run_start = local_position
+-                previous_local = local_position
+-                run_count += 1
+-            if run_start is not None:
+-                runs.append((run_start, run_count))
+-            localized.extend(
+-                SparseKVRowMirror(
+-                    tuple(block * kernel_block_size + start for block in source_blocks),
+-                    destination_block * kernel_block_size + start,
+-                    count,
+-                )
+-                for start, count in runs
+-            )
+-        return tuple(localized)
++        return _localize_dcp_row_mirrors(
++            mirrors,
++            block_size=kernel_block_size,
++            dcp_size=dcp_world_size,
++            dcp_rank=dcp_rank,
++            interleave=cp_interleave,
++        )
+ 
+     def _set_row_mirrors(
+         self, mirrors: tuple[SparseKVRowMirror, ...], *, rank_local: bool = False
+diff --git a/vllm/v1/kv_cache_interface.py b/vllm/v1/kv_cache_interface.py
+index db558e12..7b2fd806 100644
+--- a/vllm/v1/kv_cache_interface.py
++++ b/vllm/v1/kv_cache_interface.py
+@@ -552,8 +552,7 @@ class HiSparseResidentSpec(KVCacheSpec):
+         dcp_world_size: int = 1,
+     ) -> int:
+         num_tokens = min(max_in_flight_tokens, max_model_len)
+-        shard_count = dcp_world_size if self.dcp_sharded else 1
+-        return cdiv(num_tokens, self.block_size * shard_count)
++        return cdiv(num_tokens, self._logical_page_span(dcp_world_size))
+ 
+     def max_memory_usage_bytes(self, vllm_config: VllmConfig) -> int:
+         dcp_world_size = vllm_config.parallel_config.decode_context_parallel_size
+@@ -566,10 +565,8 @@ class HiSparseResidentSpec(KVCacheSpec):
+ 
+     def max_num_blocks_per_req(self, vllm_config: VllmConfig, max_len: int) -> int:
+         parallel_config = vllm_config.parallel_config
+-        shard_count = (
+-            parallel_config.decode_context_parallel_size if self.dcp_sharded else 1
+-        )
+-        return cdiv(max_len, self.block_size * shard_count)
++        span = self._logical_page_span(parallel_config.decode_context_parallel_size)
++        return cdiv(max_len, span)
+ 
+     @property
+     def has_layer_views(self) -> bool:

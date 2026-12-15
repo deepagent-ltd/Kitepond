@@ -100,10 +100,14 @@ if ! running; then
             packed_source="$root/src"
             if [[ -L "$root/pack-source" ]]; then packed_source=$(realpath "$root/pack-source"); fi
             if [[ "$arm" == pack-rounded ]]; then packed_source="$root/versions/staging-rounded/src"; fi
-            env_path=/kitepond-src:/overlay
+            env_path=/kitepond/src:/overlay
             cmd=(-c 'from kitepond.ops.cli import main; raise SystemExit(main())' serve /model --enable)
             flags=()
-            mounts=(-v "$packed_source:/kitepond-src:ro")
+            mounts=(-v "$packed_source:/kitepond/src:ro")
+            compat="$(dirname "$packed_source")/compat/vllm/v035"
+            if [[ -d "$compat" ]]; then
+                mounts+=(-v "$compat:/kitepond/compat/vllm/v035:ro")
+            fi
         fi
         if nsys=$(command -v nsys); then
             nsys_root=$(dirname "$(dirname "$(readlink -f "$nsys")")")
@@ -145,8 +149,18 @@ args = json.load(sys.stdin)
 print(int(args[args.index("--kv-cache-memory-bytes") + 1]))
 ' > "$out/pool-bytes.txt"
 if [[ "$packed" == true ]]; then
-    packed_source=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/kitepond-src"}}{{.Source}}{{end}}{{end}}' "$name")
-    sha256sum "$packed_source/kitepond/models/qwen435b/vllm-v035-hisparse-nvfp4.patch" > "$out/kitepond-patch.sha256"
+    # Resumed comparisons may still use a snapshot with a single bundled patch.
+    docker exec "$name" /usr/bin/python3 -B -c '
+from hashlib import sha256
+from kitepond.models.qwen435b import runtime
+if hasattr(runtime, "PATCH_FILE"):
+    paths = (runtime.PATCH_FILE,)
+else:
+    from kitepond.integrations.vllm.v035 import runtime_patches
+    paths = (layer.path for layer in runtime_patches(runtime.HISPARSE_NVFP4))
+for path in paths:
+    print(f"{sha256(path.read_bytes()).hexdigest()}  {path}")
+' > "$out/kitepond-patch.sha256"
 fi
 
 for ((attempt=0; attempt<180; attempt++)); do

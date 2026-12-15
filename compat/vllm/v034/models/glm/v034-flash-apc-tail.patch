@@ -114,47 +114,6 @@ diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/connector.py 
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py b/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py
-@@ -105,6 +105,15 @@
-     )
- 
- 
-+def _dcp_prefix_rows(
-+    offset: int, dcp_size: int, dcp_rank: int, interleave: int
-+) -> int:
-+    stripes, remainder = divmod(offset, interleave * dcp_size)
-+    return stripes * interleave + min(
-+        max(remainder - dcp_rank * interleave, 0), interleave
-+    )
-+
-+
- def _localize_dcp_row_mirrors(
-     mirrors: tuple[SparseKVRowMirror, ...],
-     *,
-@@ -122,13 +131,6 @@
-     ):
-         raise ValueError("Invalid HiSparse DCP mirror geometry.")
-     logical_block_size = block_size * dcp_size
--    stripe_width = interleave * dcp_size
--
--    def local_prefix(offset: int) -> int:
--        stripes, remainder = divmod(offset, stripe_width)
--        return stripes * interleave + min(
--            max(remainder - dcp_rank * interleave, 0), interleave
--        )
- 
-     localized = []
-     for mirror in mirrors:
-@@ -144,8 +146,8 @@
-                 raise ValueError("Invalid HiSparse DCP mirror source span.")
-             source_pages.append(source_page)
- 
--        local_begin = local_prefix(offset)
--        local_count = local_prefix(end) - local_begin
-+        local_begin = _dcp_prefix_rows(offset, dcp_size, dcp_rank, interleave)
-+        local_count = _dcp_prefix_rows(end, dcp_size, dcp_rank, interleave) - local_begin
-         if local_count:
-             localized.append(
-                 SparseKVRowMirror(
 @@ -552,6 +554,14 @@
                  transfer.transfer_id for transfer in terminal_transfers
              )

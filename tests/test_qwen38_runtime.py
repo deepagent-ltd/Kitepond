@@ -14,7 +14,7 @@ import tomllib
 import unittest
 import warnings
 from contextlib import redirect_stderr, redirect_stdout
-from io import StringIO
+from io import BytesIO, StringIO
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -673,6 +673,9 @@ class QwenReleaseBuildTests(unittest.TestCase):
             bundle = write_bundle(root, native)
             native_manifest = root / "qwen-runtime.json"
             native_manifest.write_text(json.dumps(native), encoding="utf-8")
+            # CI inputs can come from a private workspace with umask 077.
+            bundle.chmod(0o600)
+            native_manifest.chmod(0o600)
             default_output = root / "default"
             candidate_output = root / "candidate"
             missing = self.build(default_output)
@@ -688,8 +691,28 @@ class QwenReleaseBuildTests(unittest.TestCase):
             ))
 
             candidate_wheel_path = next(candidate_output.glob("*.whl"))
+            compat = self.root / "compat"
             with ZipFile(candidate_wheel_path) as wheel:
                 names = set(wheel.namelist())
+                patches = {
+                    "kitepond/compat/vllm/v035/framework/runtime.patch",
+                    "kitepond/compat/vllm/v035/models/qwen435b/hisparse-nvfp4.patch",
+                }
+                self.assertEqual({n for n in names if n.endswith(".patch")}, patches)
+                for name in patches:
+                    path = self.root / name.removeprefix("kitepond/")
+                    self.assertEqual(wheel.read(name), path.read_bytes())
+                with ZipFile(BytesIO(wheel.read("kitepond/v034-runtime.zip"))) as stock:
+                    targets = [
+                        line.removeprefix("+++ b/")
+                        for patch_path in (compat / "vllm/v034/framework").glob("*.patch")
+                        for line in patch_path.read_text(encoding="utf-8").splitlines()
+                        if line.startswith("+++ b/vllm/")
+                    ]
+                    self.assertTrue(targets)
+                    self.assertCountEqual(targets, set(targets))
+                    for path in targets:
+                        self.assertIn(f"overlay/{path}", stock.namelist())
                 self.assertEqual(
                     names & {
                         "kitepond/v034-runtime.zip",
@@ -703,6 +726,8 @@ class QwenReleaseBuildTests(unittest.TestCase):
                     },
                 )
                 self.assertEqual(wheel.read("kitepond/qwen-runtime.zip"), bundle.read_bytes())
+                for member in ("kitepond/qwen-runtime.zip", "kitepond/qwen-runtime.json"):
+                    self.assertEqual((wheel.getinfo(member).external_attr >> 16) & 0o777, 0o644)
                 self.assertEqual(
                     wheel.read("kitepond/qwen-runtime.json"), native_manifest.read_bytes()
                 )
@@ -710,6 +735,14 @@ class QwenReleaseBuildTests(unittest.TestCase):
                 self.assertIn(b"QWEN_BUNDLE", runtime)
                 self.assertIn(b"_assemble_qwen_runtime", runtime)
             with tarfile.open(next(candidate_output.glob("*.tar.gz")), "r:gz") as source:
+                shipped = {
+                    item.name.split("/", 1)[1] for item in source
+                    if item.isfile() and "/compat/" in item.name
+                }
+                self.assertEqual(shipped, {
+                    path.relative_to(self.root).as_posix() for path in compat.rglob("*")
+                    if path.suffix in {".patch", ".json"}
+                })
                 self.assertTrue(any(
                     name.endswith("/tools/seal_qwen_runtime.py") for name in source.getnames()
                 ))
@@ -730,7 +763,7 @@ class QwenReleaseBuildTests(unittest.TestCase):
                 .replace(', "qwen-runtime.zip", "qwen-runtime.json"', ''),
                 encoding="utf-8",
             )
-            (repository / "compat/vllm-v034/qwen-native-runtime.json").unlink()
+            (repository / "compat/vllm/v034/models/qwen38flash/native-runtime.json").unlink()
             shutil.copyfile(self.script, repository / "tools" / "build_release.sh")
 
             output = root / "glm-only"

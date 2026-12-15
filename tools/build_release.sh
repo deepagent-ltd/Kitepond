@@ -63,7 +63,7 @@ qwen_files = {"qwen-runtime.zip", "qwen-runtime.json"}
 declares_qwen = (
     project["version"] == "0.2.1"
     or bool(qwen_files & runtime_files)
-    or (source / "compat/vllm-v034/qwen-native-runtime.json").is_file()
+    or (source / "compat/vllm/v034/models/qwen38flash/native-runtime.json").is_file()
 )
 if declares_qwen and not with_qwen:
     raise SystemExit("Qwen releases require QWEN_BUNDLE and QWEN_NATIVE_MANIFEST.")
@@ -73,8 +73,8 @@ print(f"{project['name']}-{project['version']}")
 PY
 )
 if [[ $with_qwen == 1 ]]; then
-    cp "$qwen_bundle" "$scratch/source/src/kitepond/qwen-runtime.zip"
-    cp "$qwen_native" "$scratch/source/src/kitepond/qwen-runtime.json"
+    install -m 0644 "$qwen_bundle" "$scratch/source/src/kitepond/qwen-runtime.zip"
+    install -m 0644 "$qwen_native" "$scratch/source/src/kitepond/qwen-runtime.json"
     PYTHONDONTWRITEBYTECODE=1 PYTHONPATH="$scratch/source/src${PYTHONPATH:+:$PYTHONPATH}" python - "$qwen_native" "$qwen_bundle" <<'PY'
 import json
 import sys
@@ -96,63 +96,38 @@ mkdir -p "$2"
 output=$(cd "$2" && pwd)
 
 cd "$scratch/source"
-patches=(compat/vllm-v034/*.patch)
-last_patch=$((${#patches[@]} - 1))
-target=$(sed -n '1s/^From \([0-9a-f]\{40\}\) .*/\1/p' "${patches[$last_patch]}")
-if [[ -z $target ]]; then
-    # An unformatted compatibility patch has no upstream commit header.
-    # Pin the Git revision of the exact selected patch set instead.
-    target=$(git -C "$root" rev-parse HEAD)
-fi
-
-if install -D -m 0644 /dev/null "$scratch/install-probe/file" 2>/dev/null; then
-    bash tools/stage_v034_runtime.sh "$upstream" "$scratch/runtime-sources"
-else
-    staging="$scratch/v034-stock"
-    mkdir "$staging" "$scratch/runtime-sources"
-    git -C "$upstream" archive 62d4bc3c7e33b1b6c906e233e6af2d3506c482ca vllm | tar -x -C "$staging"
-    for patch in "$scratch/source"/compat/vllm-v034/*.patch; do
-        git -C "$staging" apply --include='vllm/**' "$patch"
-        git -C "$staging" apply --numstat --include='vllm/**' "$patch" | cut -f3
-    done | sort -u | while IFS= read -r path; do
-        [[ $path == vllm/*.py ]]
-        mkdir -p "$scratch/runtime-sources/$(dirname "$path")"
-        cp "$staging/$path" "$scratch/runtime-sources/$path"
-        chmod 0644 "$scratch/runtime-sources/$path"
-    done
-fi
+# Both framework and model patches belong to this Kitepond revision.
+target=$(git -C "$root" rev-parse HEAD)
+bash tools/stage_v034_runtime.sh "$upstream" "$scratch/runtime-sources"
 python tools/seal_v034_runtime.py \
-    --stock-manifest compat/vllm-v034/stock-runtime.json \
+    --stock-manifest compat/vllm/v034/stock-runtime.json \
     --sources "$scratch/runtime-sources" --output src/kitepond/v034-runtime.zip \
     --target "$target"
 
 python -c 'import sys; from setuptools.build_meta import build_sdist; build_sdist(sys.argv[1])' "$scratch"
 tar -xzf "$scratch/$release.tar.gz" -C "$scratch/sdist"
 
-# Normalize the setuptools archive, including generated metadata timestamps.
-if tar --sort=name --version >/dev/null 2>&1; then
-    tar --sort=name --mtime="@$SOURCE_DATE_EPOCH" --owner=0 --group=0 --numeric-owner \
-        -C "$scratch/sdist" -cf - "$release" | gzip -n > "$output/$release.tar.gz"
-else
-    python - "$SOURCE_DATE_EPOCH" "$scratch/sdist" "$release" <<'PY' | gzip -n > "$output/$release.tar.gz"
+# Use one encoder for long compat paths and generated metadata on all hosts.
+python - "$SOURCE_DATE_EPOCH" "$scratch/sdist" "$release" <<'PY' > "$output/$release.tar.gz"
+import gzip
 import sys
 import tarfile
 from pathlib import Path
 
 epoch, root, release = int(sys.argv[1]), Path(sys.argv[2]), sys.argv[3]
-with tarfile.open(fileobj=sys.stdout.buffer, mode="w|", format=tarfile.GNU_FORMAT) as archive:
-    for path in sorted(root.rglob("*")):
-        info = archive.gettarinfo(str(path), arcname=path.relative_to(root).as_posix())
-        info.uid = info.gid = 0
-        info.uname = info.gname = ""
-        info.mtime = epoch
-        if info.isfile():
-            with path.open("rb") as stream:
-                archive.addfile(info, stream)
-        else:
-            archive.addfile(info)
+
+def normalize(info):
+    info.uid = info.gid = 0
+    info.uname = info.gname = ""
+    info.mtime = epoch
+    return info
+
+with gzip.GzipFile(
+    filename="", mode="wb", fileobj=sys.stdout.buffer, mtime=0, compresslevel=6
+) as stream:
+    with tarfile.open(fileobj=stream, mode="w|", format=tarfile.GNU_FORMAT) as archive:
+        archive.add(root / release, arcname=release, filter=normalize)
 PY
-fi
 cd "$scratch/sdist/$release"
 python -c 'import sys; from setuptools.build_meta import build_wheel; build_wheel(sys.argv[1])' "$output"
 
@@ -165,8 +140,9 @@ with_qwen = sys.argv[2] == "1"
 with ZipFile(sys.argv[1]) as wheel:
     if not wheel.read("kitepond/v034-runtime.zip"):
         raise ValueError("The wheel must include the sealed vLLM runtime")
-    if not wheel.read("kitepond/models/qwen435b/vllm-v035-hisparse-nvfp4.patch"):
-        raise ValueError("The wheel must include the Qwen4 vLLM patch")
+    for patch in ("framework/runtime.patch", "models/qwen435b/hisparse-nvfp4.patch"):
+        if not wheel.read(f"kitepond/compat/vllm/v035/{patch}"):
+            raise ValueError(f"The wheel must include the vLLM 0.35 patch {patch}")
     if with_qwen:
         for name in ("kitepond/qwen-runtime.zip", "kitepond/qwen-runtime.json"):
             if not wheel.read(name):

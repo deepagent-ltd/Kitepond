@@ -1,4 +1,1 @@
-compat/vllm-v034/*.patch -whitespace
-compat/qwen-v034/*.patch -whitespace
-compat/qwen-v034/upstream/*.patch -whitespace
-src/kitepond/models/qwen435b/*.patch -whitespace
+compat/vllm/**/*.patch -whitespace

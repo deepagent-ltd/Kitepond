@@ -1,22 +1,3 @@
-From e0df7127ba3b0bc9b869f65816ddc272d153c6da Mon Sep 17 00:00:00 2001
-From: deepagent-ai <deepagent-ai@deepagent.ltd>
-Date: Fri, 20 Nov 2026 03:11:02 +0000
-Subject: [PATCH 3/7] Expose opt-in scheduler lifecycle and connector owner
- controls
-
-(cherry picked from commit 39835ba61eb5e94ff6e9c51c1e2d8f6ecd334512)
----
- tests/v1/engine/test_quiescent_callback.py    | 235 ++++++++++++
- .../engine/test_synchronous_step_callback.py  | 352 ++++++++++++++++++
- .../kv_transfer/kv_connector/v1/base.py       |  11 +
- .../kv_connector/v1/multi_connector.py        |  11 +
- vllm/v1/core/sched/interface.py               |  63 +++-
- vllm/v1/engine/core.py                        | 210 ++++++++++-
- vllm/v1/engine/core_client.py                 |  14 +
- 7 files changed, 891 insertions(+), 5 deletions(-)
- create mode 100644 tests/v1/engine/test_quiescent_callback.py
- create mode 100644 tests/v1/engine/test_synchronous_step_callback.py
-
 diff --git a/tests/v1/engine/test_quiescent_callback.py b/tests/v1/engine/test_quiescent_callback.py
 new file mode 100644
 index 00000000..75fecefe
@@ -616,6 +597,228 @@ index 00000000..de815bb3
 +        call = thread.submit(scheduler.owner_rpc, "cache_ready", timeout=1.0)
 +        with pytest.raises(RuntimeError, match="EngineCore owner"):
 +            call.result()
+diff --git a/tests/v1/executor/test_multiproc_rpc_timeout.py b/tests/v1/executor/test_multiproc_rpc_timeout.py
+new file mode 100644
+index 00000000..31e64d45
+--- /dev/null
++++ b/tests/v1/executor/test_multiproc_rpc_timeout.py
+@@ -0,0 +1,174 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++import multiprocessing as mp
++import os
++from collections import deque
++from contextlib import contextmanager
++from dataclasses import fields
++from threading import Lock
++from types import SimpleNamespace
++
++import pytest
++
++from vllm.distributed.device_communicators.shm_broadcast import MessageQueue
++from vllm.v1.core.sched.output import SchedulerOutput
++from vllm.v1.executor.multiproc_executor import MultiprocExecutor, WorkerProc
++from vllm.v1.outputs import ModelRunnerOutput
++
++LATE = {"utility": "old-owner-response"}
++REQUEST = SchedulerOutput.make_empty()
++MODEL_OUTPUT_FIELDS = {field.name for field in fields(ModelRunnerOutput)}
++MODEL_OUTPUT_REQ_ID = "synthetic-new-model-request"
++MODEL_OUTPUT_EXTRA = (
++    {"req_id_to_index": {MODEL_OUTPUT_REQ_ID: 0}}
++    if "req_id_to_index" in MODEL_OUTPUT_FIELDS
++    else {}
++)
++FRESH = ModelRunnerOutput(req_ids=[MODEL_OUTPUT_REQ_ID], **MODEL_OUTPUT_EXTRA)
++
++
++class CpuWorker:
++    def __init__(self, rank, delayed_rank, entered, complete):
++        self.rank = rank
++        self.delayed_rank = delayed_rank
++        self.entered = entered
++        self.complete = complete
++
++    def owner_resolve(self):
++        if self.rank == self.delayed_rank:
++            self.entered.set()
++            if not self.complete.wait(10):
++                raise RuntimeError("CPU fixture did not release the delayed owner call")
++            return LATE
++        return {"utility": "first-rank-response"}
++
++    def execute_model(self, scheduler_output):
++        assert isinstance(scheduler_output, SchedulerOutput)
++        return FRESH
++
++
++def run_worker(rank, requests, send_reply, delayed_rank, entered, complete):
++    replies = MessageQueue(1, 1, max_chunk_bytes=64 * 1024, max_chunks=4)
++    send_reply.send(replies.export_handle())
++    send_reply.close()
++    worker = WorkerProc.__new__(WorkerProc)
++    worker.rank = rank
++    worker.worker = CpuWorker(rank, delayed_rank, entered, complete)
++    worker.use_async_scheduling = False
++    worker.rpc_broadcast_mq = MessageQueue.create_from_handle(requests, rank)
++    worker.worker_response_mq = replies
++    worker.rpc_broadcast_mq.wait_until_ready()
++    replies.wait_until_ready()
++    worker.worker_busy_loop()
++
++
++@contextmanager
++def native_executor(delayed_rank):
++    ctx = mp.get_context("spawn")
++    requests = MessageQueue(2, 2, max_chunk_bytes=64 * 1024, max_chunks=4)
++    entered, complete = ctx.Event(), ctx.Event()
++    workers, replies, handles = [], [], []
++    try:
++        for rank in range(2):
++            recv_reply, send_reply = ctx.Pipe(duplex=False)
++            proc = ctx.Process(
++                target=run_worker,
++                args=(
++                    rank,
++                    requests.export_handle(),
++                    send_reply,
++                    delayed_rank,
++                    entered,
++                    complete,
++                ),
++            )
++            proc.start()
++            workers.append(proc)
++            send_reply.close()
++            handles.append(recv_reply)
++        for handle in handles:
++            assert handle.poll(20), "CPU worker transport did not publish its queue"
++            replies.append(MessageQueue.create_from_handle(handle.recv(), 0))
++        requests.wait_until_ready()
++        for reply in replies:
++            reply.wait_until_ready()
++
++        executor = MultiprocExecutor.__new__(MultiprocExecutor)
++        executor.is_failed = False
++        executor.failure_callback = None
++        executor._failure_lock = Lock()
++        executor.rpc_broadcast_mq = requests
++        executor.response_mqs = replies
++        executor.futures_queue = deque()
++        executor.output_rank = delayed_rank
++        executor.kv_output_aggregator = None
++        executor.ec_output_aggregator = None
++        executor.vllm_config = SimpleNamespace(
++            parallel_config=SimpleNamespace(enable_fault_tolerance=False)
++        )
++        notifications = []
++        executor.register_failure_callback(lambda: notifications.append("failed"))
++        assert executor.execute_model(REQUEST) == FRESH
++        yield executor, entered, complete, notifications
++    finally:
++        complete.set()
++        for worker in workers:
++            worker.terminate()
++        for worker in workers:
++            worker.join(3)
++            if worker.is_alive():
++                worker.kill()
++                worker.join(3)
++        for handle in handles:
++            handle.close()
++        for queue in (*replies, requests):
++            queue.shutdown()
++
++
++@pytest.mark.parametrize("output_rank", [0, 1])
++def test_execute_after_a_timed_out_owner_call(output_rank):
++    with native_executor(output_rank) as (executor, entered, complete, notifications):
++        with pytest.raises(TimeoutError, match="RPC call to owner_resolve timed out"):
++            executor.collective_rpc("owner_resolve", timeout=0.3)
++        assert entered.is_set(), "the selected worker must really have the timed RPC"
++        complete.set()
++        try:
++            result = executor.execute_model(REQUEST)
++        except RuntimeError as error:
++            assert str(error) == "Executor failed."
++        else:
++            assert result != LATE, "native execute_model consumed the delayed utility reply"
++            pytest.fail("the timed-out executor accepted a replacement model RPC")
++        assert notifications == ["failed"]
++        assert not executor.futures_queue
++
++
++def test_enqueued_model_future_cannot_consume_late_owner_reply():
++    with native_executor(1) as (executor, entered, complete, notifications):
++        owner_future = executor.collective_rpc(
++            "owner_resolve", timeout=0.3, non_block=True
++        )
++        assert entered.wait(5)
++        model_future = executor.execute_model(REQUEST, non_block=True)
++        with pytest.raises(TimeoutError, match="RPC call to owner_resolve timed out"):
++            owner_future.result()
++
++        if os.environ.get("VLLM_RPC_EXPECT_UNPATCHED") == "1":
++            # Drive the old executor to a ready reply before checking output
++            # provenance. On the fixed executor poll resolves while the
++            # original worker is still waiting, with no response available.
++            complete.set()
++            try:
++                result = model_future.result()
++            except RuntimeError as error:
++                assert str(error) == "Executor failed."
++            else:
++                assert result != LATE, "native model future consumed the delayed reply"
++                pytest.fail("the executor accepted an enqueued model response")
++        else:
++            assert model_future.poll(), "poisoned futures must finish without a late frame"
++            with pytest.raises(RuntimeError, match="Executor failed."):
++                model_future.result()
++        assert notifications == ["failed"]
++        assert not executor.futures_queue
+diff --git a/tests/v1/worker/test_default_model_state_dummy.py b/tests/v1/worker/test_default_model_state_dummy.py
+new file mode 100644
+index 00000000..ba88d2eb
+--- /dev/null
++++ b/tests/v1/worker/test_default_model_state_dummy.py
+@@ -0,0 +1,36 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++
++from dataclasses import replace
++from types import SimpleNamespace
++
++import pytest
++import torch
++
++from vllm.config.compilation import CUDAGraphMode
++from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
++from vllm.v1.worker.gpu.model_states import default
++
++
++@pytest.mark.parametrize("for_capture", [False, True])
++def test_default_model_state_preserves_dummy_writer_boundary(monkeypatch, for_capture):
++    """The non-hybrid state must keep synthetic slots distinct from real ones."""
++    device = torch.device("cpu")
++    state = object.__new__(default.DefaultModelState)
++    state.supports_mm_inputs = False
++    state.model_config = SimpleNamespace(max_model_len=128)
++    batch = InputBatch.make_dummy(2, 19, InputBuffers(2, 19, device))
++    monkeypatch.setattr(default, "build_attn_metadata", lambda **kwargs: kwargs)
++
++    for is_dummy in (True, False):
++        result = state.prepare_attn(
++            replace(batch, is_dummy=is_dummy),
++            CUDAGraphMode.PIECEWISE,
++            (),
++            torch.empty(0),
++            [],
++            None,
++            for_capture=for_capture,
++        )
++        assert result["is_dummy"] is is_dummy
++        assert result["for_cudagraph_capture"] is for_capture
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/base.py b/vllm/distributed/kv_transfer/kv_connector/v1/base.py
 index e1593505..0026141b 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/base.py
@@ -1105,3 +1308,184 @@ index 44296622..b152b984 100644
      async def call_utility_all_async(self, method: str, *args) -> list[Any]:
          # Like the Rust client's call_utility: one result per managed engine.
          return await asyncio.gather(
+diff --git a/vllm/v1/executor/multiproc_executor.py b/vllm/v1/executor/multiproc_executor.py
+index af8d8bf3..51a09ae8 100644
+--- a/vllm/v1/executor/multiproc_executor.py
++++ b/vllm/v1/executor/multiproc_executor.py
+@@ -148,9 +148,11 @@ class FutureWrapper(Future):
+ 
+ class MultiprocExecutor(Executor):
+     supports_pp: bool = True
++    supports_timed_collective_rpc: bool = True
+ 
+     def __init__(self, vllm_config: VllmConfig, monitor_workers: bool = True):
+         self.monitor_workers = monitor_workers
++        self._failure_lock = threading.Lock()
+         super().__init__(vllm_config)
+ 
+     def _init_executor(self) -> None:
+@@ -399,7 +401,7 @@ class MultiprocExecutor(Executor):
+             if not _self or getattr(_self, "shutting_down", False):
+                 logger.debug("MultiprocWorkerMonitor: shutdown already initiated")
+                 return
+-            _self.is_failed = True
++            callback = _self._take_failure_callback()
+             proc = next(h.proc for h in workers if h.proc.sentinel == died[0])
+             logger.error(
+                 "Worker proc %s died unexpectedly (exit code: %s), "
+@@ -408,9 +410,7 @@ class MultiprocExecutor(Executor):
+                 proc.exitcode,
+             )
+             _self.shutdown()
+-            callback = _self.failure_callback
+             if callback is not None:
+-                _self.failure_callback = None
+                 callback()
+ 
+         if not inline:
+@@ -421,11 +421,21 @@ class MultiprocExecutor(Executor):
+ 
+         monitor_workers()
+ 
++    def _take_failure_callback(self) -> FailureCallback | None:
++        with self._failure_lock:
++            if self.is_failed:
++                return None
++            self.is_failed = True
++            callback = self.failure_callback
++            self.failure_callback = None
++            return callback
++
+     def register_failure_callback(self, callback: FailureCallback):
+-        if self.is_failed:
+-            callback()
+-        else:
+-            self.failure_callback = callback
++        with self._failure_lock:
++            if not self.is_failed:
++                self.failure_callback = callback
++                return
++        callback()
+ 
+     def execute_model(  # type: ignore[override]
+         self, scheduler_output: SchedulerOutput, non_block: bool = False
+@@ -481,11 +491,11 @@ class MultiprocExecutor(Executor):
+     ) -> Any:
+         """Returns single result if unique_reply_rank and/or an output
+         aggregator is provided, otherwise list."""
++        if self.is_failed:
++            raise RuntimeError("Executor failed.")
+         assert self.rpc_broadcast_mq is not None, (
+             "collective_rpc should not be called on follower node"
+         )
+-        if self.is_failed:
+-            raise RuntimeError("Executor failed.")
+ 
+         deadline = None if timeout is None else time.monotonic() + timeout
+         kwargs = kwargs or {}
+@@ -520,6 +530,8 @@ class MultiprocExecutor(Executor):
+             response_mqs = (response_mqs[output_rank],)
+ 
+         def get_response():
++            if self.is_failed:
++                raise RuntimeError("Executor failed.")
+             responses = []
+             has_failure = False
+ 
+@@ -530,6 +542,14 @@ class MultiprocExecutor(Executor):
+                 try:
+                     status, result = mq.dequeue(timeout=dequeue_timeout)
+                 except TimeoutError as e:
++                    # Rank queues are FIFO with no RPC identity in the response.
++                    # A late reply from this call must never reach a later future.
++                    callback = self._take_failure_callback()
++                    if callback is not None:
++                        try:
++                            callback()
++                        except Exception:
++                            logger.exception("Executor failure callback failed")
+                     raise TimeoutError(f"RPC call to {method} timed out.") from e
+ 
+                 if status == WorkerProc.ResponseStatus.FAILURE_WITH_KV_OUTPUT:
+@@ -574,6 +594,8 @@ class MultiprocExecutor(Executor):
+             return responses[0] if output_rank is not None else responses
+ 
+         def wait_for_response(pending: Sized, deadline: float) -> None:
++            if self.is_failed:
++                return
+             for mq in response_mqs:
+                 if not mq.readable():
+                     mq.spin_until_readable(pending, deadline)
+@@ -583,7 +605,8 @@ class MultiprocExecutor(Executor):
+             self.futures_queue,
+             get_response=get_response,
+             aggregate=aggregate,
+-            response_ready=lambda: all(mq.readable() for mq in response_mqs),
++            response_ready=lambda: self.is_failed
++            or all(mq.readable() for mq in response_mqs),
+             wait_for_response=wait_for_response,
+         )
+ 
+diff --git a/vllm/v1/executor/ray_executor_v2.py b/vllm/v1/executor/ray_executor_v2.py
+index 63c3ff0f..916bd63a 100644
+--- a/vllm/v1/executor/ray_executor_v2.py
++++ b/vllm/v1/executor/ray_executor_v2.py
+@@ -518,15 +518,13 @@ class RayExecutorV2(MultiprocExecutor):
+                 executor = self_ref()
+                 if not executor:
+                     return
+-                executor.is_failed = True
++                callback = executor._take_failure_callback()
+                 logger.error(
+                     "RayWorkerProc rank=%s died unexpectedly, shutting down executor.",
+                     dead_ranks,
+                 )
+                 executor.shutdown()
+-                if executor.failure_callback is not None:
+-                    callback = executor.failure_callback
+-                    executor.failure_callback = None
++                if callback is not None:
+                     callback()
+                 return
+ 
+diff --git a/vllm/v1/worker/gpu/model_states/default.py b/vllm/v1/worker/gpu/model_states/default.py
+index a17bc779..ab9c472a 100644
+--- a/vllm/v1/worker/gpu/model_states/default.py
++++ b/vllm/v1/worker/gpu/model_states/default.py
+@@ -218,6 +218,12 @@ class DefaultModelState(ModelState):
+             dcp_local_seq_lens_cpu_upper_bound = (
+                 input_batch.pcp.dcp_local_seq_lens_cpu_upper_bound
+             )
++        is_prefilling = torch.from_numpy(input_batch.is_prefilling_np)
++        if is_prefilling.numel() < num_reqs:
++            # Padded FULL-graph rows have no prefill work.
++            is_prefilling = torch.nn.functional.pad(
++                is_prefilling, (0, num_reqs - is_prefilling.numel()), value=False
++            )
+         attn_metadata = build_attn_metadata(
+             attn_groups=attn_groups,
+             num_reqs=num_reqs,
+@@ -234,9 +240,10 @@ class DefaultModelState(ModelState):
+             dcp_local_seq_lens=input_batch.dcp_local_seq_lens,
+             dcp_local_seq_lens_cpu_upper_bound=dcp_local_seq_lens_cpu_upper_bound,
+             positions=input_batch.positions,
+-            is_prefilling=torch.from_numpy(input_batch.is_prefilling_np),
++            is_prefilling=is_prefilling,
+             mm_req_doc_ranges=req_doc_ranges,
+             for_cudagraph_capture=for_capture,
++            is_dummy=input_batch.is_dummy,
+             rswa_prefix_lens=input_batch.prompt_lens,
+             req_idx=input_batch.idx_mapping_np,
+             ubatch_idx=ubatch_idx,
+diff --git a/vllm/v1/worker/gpu/model_states/mamba_hybrid.py b/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+index c0205c7c..2b65c5d1 100644
+--- a/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
++++ b/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
+@@ -359,6 +359,7 @@ class MambaHybridModelState(DefaultModelState):
+             model_specific_attn_metadata=mamba_attn_metadata,
+             for_cudagraph_capture=for_capture,
+             rswa_prefix_lens=input_batch.prompt_lens,
++            is_dummy=input_batch.is_dummy,
+         )
+         if self._use_flashinfer_replayssm:
+             self._replayssm_query_start_loc = None

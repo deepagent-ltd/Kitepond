@@ -7,7 +7,7 @@ if [[ $# != 2 ]]; then
     exit 2
 fi
 
-root=$(cd "$(dirname "$0")/.." && pwd)
+compat=$(cd "$(dirname "$0")/../compat/vllm/v034" && pwd)
 repo=$(cd "$1" && pwd)
 base=62d4bc3c7e33b1b6c906e233e6af2d3506c482ca
 mkdir "$2"
@@ -16,10 +16,13 @@ staging=$(mktemp -d)
 trap 'rm -r -- "$staging"' EXIT
 
 git -C "$repo" archive "$base" vllm | tar -x -C "$staging"
-for patch in "$root"/compat/vllm-v034/*.patch; do
+# The stock bundle also uses engine lifecycle hooks and Mooncake. The pinned
+# QSA overlay is sealed separately with just the shared runtime patch.
+for patch in "$compat"/framework/{runtime,engine,mooncake}.patch "$compat"/models/glm/*.patch; do
     git -C "$staging" apply --include='vllm/**' "$patch"
     git -C "$staging" apply --numstat --include='vllm/**' "$patch" | cut -f3
 done | sort -u | while IFS= read -r path; do
     [[ "$path" == vllm/*.py ]]
-    install -D -m 0644 "$staging/$path" "$output/$path"
+    mkdir -p "$output/${path%/*}"
+    install -m 0644 "$staging/$path" "$output/$path"
 done

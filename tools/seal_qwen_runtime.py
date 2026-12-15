@@ -31,7 +31,8 @@ QWEN_COMPONENT_SOURCE_FILES = {
     "vllm/v1/worker/gpu/input_batch.py",
 }
 QWEN_COMPONENT_NEW_SOURCE_FILES = {"vllm/v1/hisparse/qwen_index_pool.py"}
-COMPONENT_PATCH_DIR = Path(__file__).resolve().parents[1] / "compat" / "qwen-v034"
+COMPAT_DIR = Path(__file__).resolve().parents[1] / "compat/vllm/v034"
+COMPONENT_PATCH_DIR = COMPAT_DIR / "models/qwen38flash"
 
 
 def _git(root: Path, *args: str, check: bool = True) -> subprocess.CompletedProcess:
@@ -209,13 +210,16 @@ def main() -> None:
     parser.add_argument("--overlay-commit", required=True)
     parser.add_argument(
         "--component-patch", type=Path, action="append",
-        help="Override the ordered Qwen compatibility patches shipped with Kitepond",
+        help="Override the ordered Qwen model patches after the shared framework patch",
     )
     parser.add_argument("--output", type=Path, required=True)
     args = parser.parse_args()
     manifest = seal(
         args.vllm_root, args.stock_manifest, args.overlay_commit, args.output,
-        component_patches=tuple(args.component_patch or sorted(COMPONENT_PATCH_DIR.glob("*.patch"))),
+        component_patches=(
+            COMPAT_DIR / "framework/runtime.patch",
+            *(args.component_patch or sorted(COMPONENT_PATCH_DIR.glob("*.patch"))),
+        ),
     )
     print(json.dumps({
         "status": "QWEN_RUNTIME_SEALED",
