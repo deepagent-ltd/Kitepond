@@ -31,13 +31,51 @@ jobs:
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+    outputs:
+      version_tag: ${{ steps.version.outputs.tag }}
+      source_sha: ${{ steps.version.outputs.source }}
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
         with:
           persist-credentials: false
+          fetch-depth: 0
       - uses: actions/setup-python@a309ff8b426b58ec0e2a45f0f869d46889d02405 # v6.2.0
         with:
           python-version: '3.12'
+      - name: Select a stable release on main
+        id: version
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          BEFORE: ${{ github.event.before }}
+        shell: bash
+        run: |
+          read_version() {
+            python -c 'import sys, tomllib; print(tomllib.load(sys.stdin.buffer)["project"]["version"])'
+          }
+          version=$(read_version < pyproject.toml)
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Only stable package versions publish automatically."
+            exit 0
+          fi
+
+          source_sha=$GITHUB_SHA
+          if [[ "$BEFORE" != 0000000000000000000000000000000000000000 ]]; then
+            git merge-base --is-ancestor "$BEFORE" "$GITHUB_SHA"
+            previous=$(git show "$BEFORE:pyproject.toml" | read_version)
+            if [[ "$version" == "$previous" ]]; then
+              # An existing preview embeds its original source SHA. Rebuild that
+              # exact commit so promotion can verify all assets without replacing them.
+              if ! git show-ref --verify --quiet "refs/tags/main-$BEFORE"; then
+                echo "Version $version is unchanged. Build only."
+                exit 0
+              fi
+              test "$(git rev-parse "refs/tags/main-$BEFORE^{commit}")" = "$BEFORE"
+              source_sha=$BEFORE
+              git checkout --detach "$source_sha"
+            fi
+          fi
+          echo "tag=v$version" >> "$GITHUB_OUTPUT"
+          echo "source=$source_sha" >> "$GITHUB_OUTPUT"
       - name: Check release tag matches the package version
         if: github.ref_type == 'tag' || github.event_name == 'release' || inputs.stage_draft == true
         env:
@@ -161,9 +199,12 @@ jobs:
           if-no-files-found: error
 
   publish:
-    if: (github.event_name == 'push' && github.ref == 'refs/heads/main') || github.event_name == 'release' || inputs.stage_draft == true
+    if: needs.build.outputs.version_tag != '' || github.event_name == 'release' || inputs.stage_draft == true
     needs: build
     runs-on: ubuntu-24.04
+    concurrency:
+      group: publish-wheel-${{ needs.build.outputs.version_tag && 'main' || github.ref }}
+      cancel-in-progress: false
     permissions:
       contents: write
     steps:
@@ -174,7 +215,8 @@ jobs:
       - name: Attach verified assets to the release
         env:
           GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.event.release.tag_name || github.ref_name }}
+          RELEASE_TAG: ${{ needs.build.outputs.version_tag || github.event.release.tag_name || github.ref_name }}
+          SOURCE_SHA: ${{ needs.build.outputs.source_sha || github.sha }}
           STAGE_DRAFT: ${{ inputs.stage_draft == true }}
           PUBLISH_MAIN: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
           EXPECTED_MANIFEST_SHA256: ${{ inputs.expected_manifest_sha256 }}
@@ -185,30 +227,59 @@ jobs:
             printf '%s  SHA256SUMS\n' "$EXPECTED_MANIFEST_SHA256" | sha256sum --check --strict
           fi
           sha256sum --check --strict SHA256SUMS
+          promote=false
+          existing_tag=$RELEASE_TAG
           if [[ "$PUBLISH_MAIN" == true ]]; then
-            RELEASE_TAG="main-$GITHUB_SHA"
+            [[ "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && "$SOURCE_SHA" =~ ^[0-9a-f]{40}$ ]]
+            test -f "kitepond-${RELEASE_TAG#v}-py3-none-any.whl"
+            test -f "kitepond-${RELEASE_TAG#v}.tar.gz"
+            releases=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --slurp |
+              jq -c '[.[][]]')
+            # A delayed run must never supersede a newer stable version.
+            newer=$(jq -er --arg tag "$RELEASE_TAG" '
+              def version: ltrimstr("v") | split(".") | map(tonumber);
+              any(.[]; (.draft == false and .prerelease == false) and
+                (.tag_name | test("^v[0-9]+[.][0-9]+[.][0-9]+$")) and
+                ((.tag_name | version) > ($tag | version))) | tostring' <<<"$releases")
+            if [[ "$newer" == true ]]; then
+              echo "A newer stable version has already been published."
+              exit 0
+            fi
+            find_release() {
+              jq -c --arg tag "$1" '[.[] | select(.tag_name == $tag)] |
+                if length <= 1 then .[0] // {} else error("Duplicate release tag") end' <<<"$releases"
+            }
+            release=$(find_release "$RELEASE_TAG")
+            if [[ "$release" == '{}' && "$SOURCE_SHA" != "$GITHUB_SHA" ]]; then
+              existing_tag="main-$SOURCE_SHA"
+              release=$(find_release "$existing_tag")
+              jq -e --arg sha "$SOURCE_SHA" '
+                .target_commitish == $sha and .prerelease == true and .draft == false and
+                .immutable != true and .author.login == "github-actions[bot]"' <<<"$release" >/dev/null
+              promote=true
+            fi
             release_ref="refs/tags/$RELEASE_TAG"
             tag=$(gh api "repos/$GITHUB_REPOSITORY/git/matching-refs/tags/$RELEASE_TAG" |
               jq -c --arg ref "$release_ref" '[.[] | select(.ref == $ref)] | .[0] // {}')
-            if [[ "$tag" == '{}' ]]; then
-              tag=$(gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
-                -f ref="$release_ref" -f sha="$GITHUB_SHA")
+            if [[ "$tag" != '{}' ]]; then
+              jq -e --arg sha "$SOURCE_SHA" '.object.type == "commit" and .object.sha == $sha' <<<"$tag" >/dev/null
+            elif [[ "$promote" == false ]] && jq -e '.draft == false' <<<"$release" >/dev/null; then
+              echo "Refusing to recreate the tag of an existing release." >&2
+              exit 1
             fi
-            jq -e --arg ref "$release_ref" --arg sha "$GITHUB_SHA" \
-              '.ref == $ref and .object.type == "commit" and .object.sha == $sha' <<<"$tag" >/dev/null
-            release=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --slurp |
-              jq -c --arg tag "$RELEASE_TAG" '
-                [.[][] | select(.tag_name == $tag)] |
-                if length <= 1 then .[0] // {} else error("Multiple releases for the same commit") end')
             if [[ "$release" == '{}' ]]; then
               release=$(gh api --method POST "repos/$GITHUB_REPOSITORY/releases" \
-                -f tag_name="$RELEASE_TAG" -f target_commitish="$GITHUB_SHA" \
-                -f name="Kitepond main ${GITHUB_SHA:0:12}" \
-                -f body="Built from $GITHUB_SHA." \
-                -F draft=true -F prerelease=true -f make_latest=false)
+                -f tag_name="$RELEASE_TAG" -f target_commitish="$SOURCE_SHA" \
+                -f name="Kitepond $RELEASE_TAG" -f body="Built from $SOURCE_SHA." \
+                -F draft=true -F prerelease=false -f make_latest=false)
             fi
-            jq -e '.prerelease == true' <<<"$release" >/dev/null
             STAGE_DRAFT=$(jq -er '.draft | tostring' <<<"$release")
+            if [[ "$STAGE_DRAFT" == true ]]; then
+              jq -e --arg sha "$SOURCE_SHA" '.target_commitish == $sha and
+                .prerelease == false and .author.login == "github-actions[bot]"' <<<"$release" >/dev/null
+            elif [[ "$promote" == false ]]; then
+              jq -e '.prerelease == false' <<<"$release" >/dev/null
+            fi
           elif [[ "$STAGE_DRAFT" == true ]]; then
             release=$(gh api "repos/$GITHUB_REPOSITORY/releases?per_page=100" --paginate --slurp |
               jq -e --arg tag "$RELEASE_TAG" '
@@ -217,13 +288,14 @@ jobs:
           else
             release=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$RELEASE_TAG")
           fi
-          jq -e --arg tag "$RELEASE_TAG" --argjson draft "$STAGE_DRAFT" \
+          jq -e --arg tag "$existing_tag" --argjson draft "$STAGE_DRAFT" \
             '.draft == $draft and .tag_name == $tag' <<<"$release" >/dev/null
           missing=()
           for asset in ./*.whl ./*.tar.gz ./SHA256SUMS; do
             name=${asset#./}
             expected=$(sha256sum -- "$asset" | cut -d ' ' -f 1)
-            observed=$(jq -r --arg name "$name" '.assets[] | select(.name == $name) | .digest // "unknown"' <<<"$release")
+            observed=$(jq -r --arg name "$name" '.assets[] | select(.name == $name) |
+              if .state == "uploaded" then .digest // "unknown" else "incomplete" end' <<<"$release")
             if [[ -z "$observed" ]]; then
               missing+=("$asset")
             elif [[ "$observed" != "sha256:$expected" ]]; then
@@ -232,6 +304,10 @@ jobs:
             fi
           done
           if (( ${#missing[@]} )); then
+            if [[ "$PUBLISH_MAIN" == true && "$STAGE_DRAFT" != true ]]; then
+              echo 'Refusing to change the assets of a published release.' >&2
+              exit 1
+            fi
             if jq -e '.immutable == true' <<<"$release" >/dev/null; then
               echo 'An immutable release must have its assets staged before publication.' >&2
               exit 1
@@ -253,10 +329,17 @@ jobs:
               fi
             done
           fi
-          if [[ "$PUBLISH_MAIN" == true && "$STAGE_DRAFT" == true ]]; then
+          if [[ "$PUBLISH_MAIN" == true && ( "$STAGE_DRAFT" == true || "$promote" == true ) ]]; then
+            if [[ "$tag" == '{}' ]]; then
+              gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" \
+                -f ref="$release_ref" -f sha="$SOURCE_SHA" |
+                jq -e --arg ref "$release_ref" --arg sha "$SOURCE_SHA" \
+                  '.ref == $ref and .object.type == "commit" and .object.sha == $sha' >/dev/null
+            fi
             release_id=$(jq -er '.id | numbers' <<<"$release")
             gh api --method PATCH "repos/$GITHUB_REPOSITORY/releases/$release_id" \
-              -F draft=false -f make_latest=false |
+              -f tag_name="$RELEASE_TAG" -f target_commitish="$SOURCE_SHA" \
+              -f name="Kitepond $RELEASE_TAG" -F draft=false -F prerelease=false -f make_latest=true |
               jq -er --arg tag "$RELEASE_TAG" \
-                'select(.tag_name == $tag and .draft == false and .prerelease == true) | .html_url'
+                'select(.tag_name == $tag and .draft == false and .prerelease == false) | .html_url'
           fi
