@@ -29,20 +29,20 @@ def _require(args: argparse.Namespace, **settings) -> None:
             raise ValueError(f"{option}={value!r} conflicts with Kitepond; expected {required!r}")
 
 
-def _check_gpus(args: argparse.Namespace) -> None:
+def _check_gpus(args: argparse.Namespace, *, count: int = 8) -> None:
     from vllm.platforms import current_platform
     from vllm.platforms.interface import DeviceCapability
 
     if not current_platform.is_cuda():
-        raise ValueError("Kitepond needs eight CUDA GPUs for this topology")
+        raise ValueError(f"Kitepond needs {count} CUDA GPU(s) for this topology")
     sm120 = DeviceCapability(12, 0)
-    if args.device_ids:
+    if getattr(args, "device_ids", None):
         from vllm.engine.arg_utils import EngineArgs
         from vllm.utils.import_utils import import_pynvml
 
         selected = EngineArgs.from_cli_args(args)._resolve_device_ids()
-        if selected is None or len(selected) != 8:
-            raise ValueError("--device-ids must select eight GPUs for this topology")
+        if selected is None or len(selected) != count:
+            raise ValueError(f"--device-ids must select {count} GPU(s) for this topology")
         nvml = import_pynvml()
         nvml.nvmlInit()
         try:
@@ -57,11 +57,11 @@ def _check_gpus(args: argparse.Namespace) -> None:
         finally:
             nvml.nvmlShutdown()
     else:
-        if current_platform.device_count() < 8:
-            raise ValueError("Kitepond needs eight visible CUDA GPUs for this topology")
-        capabilities = [current_platform.get_device_capability(rank) for rank in range(8)]
+        if current_platform.device_count() < count:
+            raise ValueError(f"Kitepond needs {count} visible CUDA GPU(s) for this topology")
+        capabilities = [current_platform.get_device_capability(rank) for rank in range(count)]
     if any(capability != sm120 for capability in capabilities):
-        raise ValueError("Kitepond needs eight SM120 GPUs for this topology")
+        raise ValueError(f"Kitepond needs {count} SM120 GPU(s) for this topology")
 
 
 def _validate_qwen_native_offload(args: argparse.Namespace, transfer) -> None:
@@ -451,6 +451,151 @@ def _prepare_qwen_serve(args: argparse.Namespace, model) -> None:
     _check_gpus(args)
 
 
+def _prepare_qwen4_serve(args: argparse.Namespace, model) -> None:
+    from vllm.config.attention import HiSparseConfig
+    from vllm.config.compilation import CUDAGraphMode
+    from vllm.config.kv_transfer import KVTransferConfig
+
+    from kitepond.models.qwen435b import DCP4_HOT_ROWS, DCP4_PAGE_ROWS
+    from kitepond.models.qwen435b.runtime import verify_qwen4_runtime
+
+    tp = args.tensor_parallel_size
+    if tp not in (1, 4):
+        raise ValueError("Qwen4 --tensor-parallel-size must be 1 or 4")
+    _require(
+        args,
+        data_parallel_size=1,
+        data_parallel_size_local=1,
+        decode_context_parallel_size=tp,
+        cp_kv_cache_interleave_size=1,
+        kv_cache_dtype="nvfp4",
+        enable_prefix_caching=True,
+        enable_expert_parallel=False,
+    )
+    if tp == 4:
+        _require(args, dcp_comm_backend="ag_rs", dcp_q_replicate=False)
+    if args.dtype in (None, "auto"):
+        args.dtype = "bfloat16"
+    if args.quantization in (None, "auto"):
+        args.quantization = "modelopt_mixed"
+    _require(args, dtype="bfloat16", quantization="modelopt_mixed")
+    if args.hf_overrides or args.kv_cache_dtype_skip_layers:
+        raise ValueError("Qwen4 requires the checkpoint geometry and NVFP4 main KV")
+    if args.max_model_len is None:
+        args.max_model_len = model.context_limit
+    if (
+        type(args.max_model_len) is not int
+        or not 1 <= args.max_model_len <= model.context_limit
+    ):
+        raise ValueError(f"Qwen4 max_model_len must be in 1..{model.context_limit}")
+    if args.max_num_batched_tokens is None:
+        args.max_num_batched_tokens = 8192
+
+    if args.max_num_seqs is None:
+        args.max_num_seqs = 64
+    if not getattr(args, "enforce_eager", False):
+        graph = args.compilation_config
+        if graph is None:
+            graph = args.compilation_config = {}
+        options = graph if isinstance(graph, dict) else vars(graph)
+        mode = options.get("cudagraph_mode")
+        if mode is not None and getattr(mode, "name", mode) != "FULL_AND_PIECEWISE":
+            raise ValueError("Qwen4 uses FULL_AND_PIECEWISE CUDA graphs")
+        options["cudagraph_mode"] = CUDAGraphMode.FULL_AND_PIECEWISE
+        if options.get("prefill_cudagraph_capture_token_sizes") is None and (
+            options.get("max_prefill_cudagraph_capture_tokens") is None
+        ):
+            options["max_prefill_cudagraph_capture_tokens"] = args.max_num_batched_tokens
+        if options.get("decode_cudagraph_capture_request_sizes") is None and (
+            options.get("max_decode_cudagraph_capture_requests") is None
+        ):
+            options["max_decode_cudagraph_capture_requests"] = args.max_num_seqs
+
+    mtp = {
+        "method": "mtp",
+        "num_speculative_tokens": 3,
+        "index_share_for_mtp_iteration": True,
+        "draft_lm_head_quantization": "nvfp4",
+    }
+    requested = args.speculative_config
+    if requested is not None and (
+        not isinstance(requested, dict)
+        or any(
+            key not in mtp or type(value) is not type(mtp[key]) or value != mtp[key]
+            for key, value in requested.items()
+        )
+    ):
+        raise ValueError("Qwen4 uses MTP3 with NVFP4 draft LM head and index sharing")
+    args.speculative_config = mtp
+
+    attention = args.attention_config
+    if (
+        args.attention_backend not in (None, "auto")
+        or attention.backend is not None
+        or attention.backend_per_kind
+        or attention.indexer_kv_dtype not in (None, "auto", "fp8")
+    ):
+        raise ValueError("Qwen4 requires native QSA and FP8 indexer KV")
+    # vLLM bypasses packed hybrid sizing for an explicit block size. Asking
+    # for the default page would then round 320 rows up to 640.
+    if (
+        tp == 4
+        and args.block_size == DCP4_PAGE_ROWS
+        and args.mamba_block_size in (None, DCP4_PAGE_ROWS * tp)
+        and args.prefix_match_unit is None
+    ):
+        args.block_size = None
+    sparse = attention.hisparse_config or HiSparseConfig()
+    if (
+        tp == 4
+        and args.block_size in (None, DCP4_PAGE_ROWS)
+        and sparse.device_buffer_size is None
+    ):
+        sparse = replace(sparse, device_buffer_size=DCP4_HOT_ROWS)
+    args.attention_config = replace(
+        attention, indexer_kv_dtype="fp8", hisparse_config=sparse,
+    )
+    transfer = args.kv_transfer_config or KVTransferConfig(
+        kv_connector="HiSparseConnector", kv_role="kv_both",
+        kv_connector_extra_config={"host_pool_gib": 16},
+    )
+    local_transfer = transfer
+    if transfer.kv_connector == "MultiConnector":
+        children = transfer.kv_connector_extra_config.get("connectors")
+        if (
+            tp != 4
+            or transfer.kv_role != "kv_both"
+            or transfer.kv_connector_module_path is not None
+            or not isinstance(children, list)
+            or len(children) != 2
+            or not all(isinstance(child, dict) for child in children)
+            or [child.get("kv_connector") for child in children]
+            != ["MooncakeConnector", "HiSparseConnector"]
+        ):
+            raise ValueError(
+                "Qwen4 P/D requires TP4 with native MooncakeConnector followed by HiSparseConnector"
+            )
+        mooncake, local_transfer = (KVTransferConfig(**child) for child in children)
+        if (
+            mooncake.kv_role not in ("kv_producer", "kv_consumer")
+            or mooncake.kv_connector_module_path is not None
+        ):
+            raise ValueError("Qwen4 P/D requires a native Mooncake producer or consumer")
+    pool = local_transfer.kv_connector_extra_config.get("host_pool_gib")
+    if (
+        local_transfer.kv_connector != "HiSparseConnector"
+        or local_transfer.kv_role != "kv_both"
+        or local_transfer.kv_connector_module_path is not None
+        or type(pool) not in (int, float)
+        or not math.isfinite(pool)
+        or pool <= 0
+    ):
+        raise ValueError("Qwen4 requires the native HiSparseConnector and positive host_pool_gib")
+    args.kv_transfer_config = transfer
+    verify_qwen4_runtime()
+    _check_gpus(args, count=tp)
+
+
 def _prepare_serve(args: argparse.Namespace) -> None:
     from vllm.config.attention import AttentionConfig, HiSparseConfig
     from vllm.v1.attention.backends.registry import AttentionBackendEnum
@@ -458,10 +603,11 @@ def _prepare_serve(args: argparse.Namespace) -> None:
     mode = (args.tensor_parallel_size, args.data_parallel_size, args.decode_context_parallel_size)
     glm_modes = ((1, 8, 1), (8, 1, 1), (8, 1, 8))
     qwen_modes = ((8, 1, 1), (8, 1, 4), (4, 2, 1), (4, 2, 2))
-    if mode not in glm_modes + qwen_modes:
+    if mode not in glm_modes + qwen_modes + ((1, 1, 1), (4, 1, 4)):
         raise ValueError(
             "supported GLM topologies are DP8/DCP1, TP8/DCP1 and TP8/DCP8; "
-            "Qwen also declares TP8/DCP4 and TP4/DP2/DCP1 or DCP2"
+            "Qwen3.8 also declares TP8/DCP4 and TP4/DP2/DCP1 or DCP2; "
+            "Qwen4-35B declares TP1/DCP1 and TP4/DCP4 with DP1"
         )
     if (
         args.pipeline_parallel_size != 1
@@ -480,6 +626,9 @@ def _prepare_serve(args: argparse.Namespace) -> None:
     # Match ServeSubcommand.cmd before EngineArgs is built for device selection.
     args.model = args.model_tag or args.model
     model = inspect_checkpoint(Path(args.model))
+    if model.kind == CheckpointKind.QWEN4_35B_NVFP4:
+        _prepare_qwen4_serve(args, model)
+        return
     if model.kind == CheckpointKind.QWEN38_FLASH_FP8:
         _prepare_qwen_serve(args, model)
         return

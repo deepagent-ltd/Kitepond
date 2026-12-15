@@ -4,28 +4,27 @@ Date: Thu, 3 Dec 2026 00:23:37 +0800
 Subject: [PATCH] Pack owner-sharded Qwen HiSparse index pages in a typed pool
 
 ---
- .../kv_connector/v1/offloading/config.py      |  17 +-
- .../kv_connector/v1/offloading/scheduler.py   |  48 ++++--
- .../kv_connector/v1/offloading/worker.py      |  31 +++-
- vllm/v1/core/kv_cache_coordinator.py          |  67 +++++++-
- vllm/v1/core/kv_cache_manager.py              |  41 +++--
- vllm/v1/core/kv_cache_planning.py             |  44 ++++--
- vllm/v1/core/kv_cache_utils.py                |  19 ++-
- vllm/v1/core/sched/scheduler.py               |  21 ++-
- vllm/v1/hisparse/binding.py                   |   8 +-
- vllm/v1/hisparse/coordinator.py               |   4 +-
- vllm/v1/hisparse/layout.py                    | 118 ++++++++++++--
- vllm/v1/hisparse/qwen_index_pool.py           | 148 ++++++++++++++++++
- vllm/v1/kv_cache_interface.py                 |  32 +++-
- vllm/v1/worker/gpu/cudagraph_utils.py         |   3 +
- vllm/v1/worker/gpu/input_batch.py             |  10 +-
- vllm/v1/worker/gpu/model_runner.py            |  53 ++++++-
- vllm/v1/worker/utils.py                       |  35 +++++
- 17 files changed, 624 insertions(+), 75 deletions(-)
+ .../kv_connector/v1/offloading/config.py          |  17 ++-
+ .../kv_connector/v1/offloading/scheduler.py       |  48 +++++--
+ .../kv_connector/v1/offloading/worker.py          |  31 +++-
+ vllm/v1/core/kv_cache_coordinator.py              |  67 ++++++++-
+ vllm/v1/core/kv_cache_manager.py                  |  41 ++++--
+ vllm/v1/core/kv_cache_planning.py                 |  44 ++++--
+ vllm/v1/core/kv_cache_utils.py                    |  19 ++-
+ vllm/v1/core/sched/scheduler.py                   |  21 ++-
+ vllm/v1/hisparse/binding.py                       |   8 +-
+ vllm/v1/hisparse/coordinator.py                   |   4 +-
+ vllm/v1/hisparse/layout.py                        | 118 ++++++++++++++--
+ vllm/v1/hisparse/qwen_index_pool.py               | 148 ++++++++++++++++++++
+ vllm/v1/kv_cache_interface.py                     |  32 ++++-
+ vllm/v1/worker/gpu/cudagraph_utils.py             |   3 +
+ vllm/v1/worker/gpu/model_runner.py                |  53 ++++++-
+ vllm/v1/worker/utils.py                           |  35 +++++
+ 16 files changed, 617 insertions(+), 72 deletions(-)
  create mode 100644 vllm/v1/hisparse/qwen_index_pool.py
 
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/config.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/config.py
-index 7d5845a485..5ef35decc0 100644
+index 7d5845a4..5ef35dec 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/config.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/config.py
 @@ -9,6 +9,7 @@ from vllm.v1.core.kv_cache_utils import (
@@ -74,7 +73,7 @@ index 7d5845a485..5ef35decc0 100644
      # Only canonical pages can be parallelism-invariant: they are
      # topology-free, so every config whose mappings derive portable, group by
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
-index f49b7c9f93..018dd647f3 100644
+index f49b7c9f..018dd647 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/scheduler.py
 @@ -37,6 +37,7 @@ from vllm.v1.core.kv_cache_manager import KVCacheBlocks
@@ -201,7 +200,7 @@ index f49b7c9f93..018dd647f3 100644
                  group_sizes.append(num_group_blocks)
                  block_indices.append(start_gpu_block_idx or 0)
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
-index 0811d7ce8e..c6036021ad 100644
+index 0811d7ce..c6036021 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/offloading/worker.py
 @@ -35,6 +35,7 @@ from vllm.v1.kv_offload.base import (
@@ -265,7 +264,7 @@ index 0811d7ce8e..c6036021ad 100644
              for layer_name in kv_cache_group.layer_names:
                  group_refs += block_data_refs[layer_name]
 diff --git a/vllm/v1/core/kv_cache_coordinator.py b/vllm/v1/core/kv_cache_coordinator.py
-index b28b0fab9a..a5fc6cd046 100644
+index b28b0fab..a5fc6cd0 100644
 --- a/vllm/v1/core/kv_cache_coordinator.py
 +++ b/vllm/v1/core/kv_cache_coordinator.py
 @@ -19,6 +19,8 @@ from vllm.v1.core.single_type_kv_cache_manager import (
@@ -409,10 +408,10 @@ index b28b0fab9a..a5fc6cd046 100644
  
      def allocate_new_computed_blocks(
 diff --git a/vllm/v1/core/kv_cache_manager.py b/vllm/v1/core/kv_cache_manager.py
-index 3fb3e3df09..16f3867292 100644
+index 8053c7b8..a6bde3b8 100644
 --- a/vllm/v1/core/kv_cache_manager.py
 +++ b/vllm/v1/core/kv_cache_manager.py
-@@ -16,6 +16,7 @@ from vllm.v1.core.kv_cache_coordinator import (
+@@ -17,6 +17,7 @@ from vllm.v1.core.kv_cache_coordinator import (
  from vllm.v1.core.kv_cache_metrics import KVCacheMetricsCollector
  from vllm.v1.core.kv_cache_utils import KVCacheBlock, KVCacheBlockCopy, trim_null_head
  from vllm.v1.core.single_type_kv_cache_manager import MambaManager
@@ -420,7 +419,7 @@ index 3fb3e3df09..16f3867292 100644
  from vllm.v1.kv_cache_interface import (
      AttentionSpec,
      CrossAttentionSpec,
-@@ -207,7 +208,7 @@ class KVCacheManager:
+@@ -208,7 +209,7 @@ class KVCacheManager:
          # Watermark: minimum number of KV cache blocks to keep free when
          # admitting waiting/preempted requests, to avoid frequent preemptions.
          assert watermark >= 0.0, "watermark must be non-negative"
@@ -429,7 +428,7 @@ index 3fb3e3df09..16f3867292 100644
          self.kv_cache_event_metadata = tuple(
              (
                  get_kv_cache_spec_kind(group.kv_cache_spec).value,
-@@ -233,6 +234,14 @@ class KVCacheManager:
+@@ -234,6 +235,14 @@ class KVCacheManager:
              The KV cache usage (between 0.0 and 1.0).
  
          """
@@ -444,7 +443,7 @@ index 3fb3e3df09..16f3867292 100644
          return self.block_pool.get_usage()
  
      def make_prefix_cache_stats(self) -> PrefixCacheStats | None:
-@@ -410,6 +419,7 @@ class KVCacheManager:
+@@ -411,6 +420,7 @@ class KVCacheManager:
          num_encoder_tokens: int = 0,
          full_sequence_must_fit: bool = False,
          reserved_blocks: int = 0,
@@ -452,7 +451,7 @@ index 3fb3e3df09..16f3867292 100644
          has_scheduled_reqs: bool = True,
          skip_zeroing_group_ids: tuple[int, ...] = (),
      ) -> KVCacheBlocks | None:
-@@ -442,6 +452,7 @@ class KVCacheManager:
+@@ -443,6 +453,7 @@ class KVCacheManager:
                  made if it fits within (free blocks - reserved_blocks). Used to gate
                  async KV-connector loads so their initial allocation cannot consume
                  blocks an already in-flight (prefilling) sequence is relying on.
@@ -460,7 +459,7 @@ index 3fb3e3df09..16f3867292 100644
              has_scheduled_reqs: Whether any requests are already scheduled to run
                  this step, controls whether watermark is applied.
              skip_zeroing_group_ids: Groups whose external-token blocks will be
-@@ -563,6 +574,7 @@ class KVCacheManager:
+@@ -564,6 +575,7 @@ class KVCacheManager:
                  num_tokens_main_model=full_num_tokens,
                  apply_admission_cap=True,
                  prefill_end=prefill_end,
@@ -468,7 +467,7 @@ index 3fb3e3df09..16f3867292 100644
              )
              required_blocks = num_blocks_to_allocate + watermark_blocks
              if required_blocks > self.block_pool.get_num_free_blocks():
-@@ -598,6 +610,7 @@ class KVCacheManager:
+@@ -599,6 +611,7 @@ class KVCacheManager:
              num_local_computed_tokens=num_local_computed_tokens,
              num_tokens_main_model=num_tokens_main_model,
              prefill_end=prefill_end,
@@ -476,7 +475,7 @@ index 3fb3e3df09..16f3867292 100644
          )
  
          # Keep `reserved_blocks` free for other in-flight sequences, and an
-@@ -859,7 +872,11 @@ class KVCacheManager:
+@@ -864,7 +877,11 @@ class KVCacheManager:
          """Drain and return new attention block IDs for zeroing."""
          ids: list[int] = []
          for mgr in self.coordinator.single_type_managers:
@@ -489,7 +488,7 @@ index 3fb3e3df09..16f3867292 100644
          return ids
  
      def record_blocks_for_zeroing(self, request_id: str, start_token: int) -> None:
-@@ -880,17 +897,17 @@ class KVCacheManager:
+@@ -885,17 +902,17 @@ class KVCacheManager:
          self,
      ) -> tuple[list[KVCacheBlockCopy], list[KVCacheBlock]]:
          """Drain pending copies and return their retained endpoints."""
@@ -518,7 +517,7 @@ index 3fb3e3df09..16f3867292 100644
  
      def take_boundary_state_offloads(
 diff --git a/vllm/v1/core/kv_cache_planning.py b/vllm/v1/core/kv_cache_planning.py
-index de51a25cae..509d76d47d 100644
+index de51a25c..509d76d4 100644
 --- a/vllm/v1/core/kv_cache_planning.py
 +++ b/vllm/v1/core/kv_cache_planning.py
 @@ -22,6 +22,7 @@ from vllm.v1.core.kv_cache_utils import (
@@ -616,7 +615,7 @@ index de51a25cae..509d76d47d 100644
      # different layer names, and different TP ranks of the same PP stage should
      # have the same KV cache spec.
 diff --git a/vllm/v1/core/kv_cache_utils.py b/vllm/v1/core/kv_cache_utils.py
-index 6e22b2ef84..043689c03f 100644
+index 6e22b2ef..043689c0 100644
 --- a/vllm/v1/core/kv_cache_utils.py
 +++ b/vllm/v1/core/kv_cache_utils.py
 @@ -1096,16 +1096,26 @@ def get_max_concurrency_for_kv_cache_config(
@@ -661,7 +660,7 @@ index 6e22b2ef84..043689c03f 100644
      # decision, so use an arbitrary one to initialize the scheduler.
      cfg = copy.deepcopy(kv_cache_configs[0])
 diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
-index 3dd7aa3d00..ea1cb801e0 100644
+index 3dd7aa3d..ea1cb801 100644
 --- a/vllm/v1/core/sched/scheduler.py
 +++ b/vllm/v1/core/sched/scheduler.py
 @@ -374,10 +374,16 @@ class Scheduler(SchedulerInterface):
@@ -732,7 +731,7 @@ index 3dd7aa3d00..ea1cb801e0 100644
  
      def _set_kv_fetch_stage(self, request: Request, stage: str | None) -> None:
 diff --git a/vllm/v1/hisparse/binding.py b/vllm/v1/hisparse/binding.py
-index 0958043cc5..5f73bcf3c4 100644
+index 0958043c..5f73bcf3 100644
 --- a/vllm/v1/hisparse/binding.py
 +++ b/vllm/v1/hisparse/binding.py
 @@ -291,7 +291,7 @@ def bind_hisparse_kv_caches(
@@ -772,7 +771,7 @@ index 0958043cc5..5f73bcf3c4 100644
                          block_table=runtime.hot_block_table,
                          owner=None if reader_runtime is runtime else runtime,
 diff --git a/vllm/v1/hisparse/coordinator.py b/vllm/v1/hisparse/coordinator.py
-index 97a5960e5d..5addb4f461 100644
+index 97a5960e..5addb4f4 100644
 --- a/vllm/v1/hisparse/coordinator.py
 +++ b/vllm/v1/hisparse/coordinator.py
 @@ -166,7 +166,9 @@ class HiSparseCoordinator:
@@ -787,7 +786,7 @@ index 97a5960e5d..5addb4f461 100644
          # Host copies handed to the worker, by destination block id, until it
          # reports having run them.
 diff --git a/vllm/v1/hisparse/layout.py b/vllm/v1/hisparse/layout.py
-index 54f2aa4347..132f408969 100644
+index 54f2aa43..132f4089 100644
 --- a/vllm/v1/hisparse/layout.py
 +++ b/vllm/v1/hisparse/layout.py
 @@ -10,6 +10,7 @@ from vllm.config.kv_transfer import hisparse_host_pool_gib
@@ -991,7 +990,7 @@ index 54f2aa4347..132f408969 100644
      return min(gpu_concurrency, kv_cache_config.hisparse_host_num_blocks / host_blocks)
 diff --git a/vllm/v1/hisparse/qwen_index_pool.py b/vllm/v1/hisparse/qwen_index_pool.py
 new file mode 100644
-index 0000000000..bd8da01ea9
+index 00000000..bd8da01e
 --- /dev/null
 +++ b/vllm/v1/hisparse/qwen_index_pool.py
 @@ -0,0 +1,148 @@
@@ -1144,7 +1143,7 @@ index 0000000000..bd8da01ea9
 +    """Use a disjoint namespace for block clears, COW and offload fences."""
 +    return -block_id - 1
 diff --git a/vllm/v1/kv_cache_interface.py b/vllm/v1/kv_cache_interface.py
-index 9f6e89b4b8..0f0f34aaae 100644
+index 7b2fd806..18fe6165 100644
 --- a/vllm/v1/kv_cache_interface.py
 +++ b/vllm/v1/kv_cache_interface.py
 @@ -1587,6 +1587,7 @@ class KVCacheTensor:
@@ -1204,7 +1203,7 @@ index 9f6e89b4b8..0f0f34aaae 100644
          return self.hisparse_host_num_blocks
  
 diff --git a/vllm/v1/worker/gpu/cudagraph_utils.py b/vllm/v1/worker/gpu/cudagraph_utils.py
-index f3304bbda8..5637921d7c 100644
+index f3304bbd..5637921d 100644
 --- a/vllm/v1/worker/gpu/cudagraph_utils.py
 +++ b/vllm/v1/worker/gpu/cudagraph_utils.py
 @@ -1110,6 +1110,7 @@ def _init_minimal_kv_cache_for_profiling(runner: "GPUModelRunner") -> None:
@@ -1224,43 +1223,8 @@ index f3304bbda8..5637921d7c 100644
      minimal_config = builder.get_kv_cache_config_from_groups(
          runner.vllm_config, kv_cache_groups, num_blocks=min_blocks
      )
-diff --git a/vllm/v1/worker/gpu/input_batch.py b/vllm/v1/worker/gpu/input_batch.py
-index b204089161..9307076fee 100644
---- a/vllm/v1/worker/gpu/input_batch.py
-+++ b/vllm/v1/worker/gpu/input_batch.py
-@@ -232,7 +232,7 @@ def set_dummy_context(
-     input_batch: InputBatch,
-     block_tables: "BlockTables",
-     context_len: int,
--    num_kv_blocks: int,
-+    num_kv_blocks: int | Sequence[int],
-     max_model_len: int,
-     input_block_tables: Sequence[torch.Tensor] | None = None,
- ) -> None:
-@@ -261,7 +261,11 @@ def set_dummy_context(
-     input_batch.positions.copy_(torch.from_numpy(local_pos + context_len))
- 
-     seq_len = context_len + query_len
--    for block_table, block_size in zip(input_block_tables, block_tables.block_sizes):
-+    if isinstance(num_kv_blocks, int):
-+        num_kv_blocks = [num_kv_blocks] * len(input_block_tables)
-+    for block_table, block_size, group_blocks in zip(
-+        input_block_tables, block_tables.block_sizes, num_kv_blocks, strict=True
-+    ):
-         num_blocks = min(cdiv(seq_len, block_size), block_table.shape[1])
-         # Spans are disjoint until the pool runs out, then they wrap and share
-         # blocks: profiling only needs the reads to be realistic, not distinct.
-@@ -271,7 +275,7 @@ def set_dummy_context(
-                 dtype=block_table.dtype,
-                 device=block_table.device,
-             )
--            % num_kv_blocks
-+            % group_blocks
-         )
-         block_table[:num_reqs, :num_blocks] = block_ids.view(num_reqs, num_blocks)
- 
 diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
-index 87ff46596b..f991bcf0f2 100644
+index 87ff4659..f991bcf0 100644
 --- a/vllm/v1/worker/gpu/model_runner.py
 +++ b/vllm/v1/worker/gpu/model_runner.py
 @@ -197,6 +197,8 @@ from vllm.v1.worker.utils import (
@@ -1371,7 +1335,7 @@ index 87ff46596b..f991bcf0f2 100644
              self.kv_caches.clear()
          if hasattr(self, "replayssm_block_copy_tensors"):
 diff --git a/vllm/v1/worker/utils.py b/vllm/v1/worker/utils.py
-index 92931c5ed1..fcc0227772 100644
+index 92931c5e..fcc02277 100644
 --- a/vllm/v1/worker/utils.py
 +++ b/vllm/v1/worker/utils.py
 @@ -27,6 +27,7 @@ from vllm.v1.attention.backend import (
@@ -1423,6 +1387,3 @@ index 92931c5ed1..fcc0227772 100644
  def copy_kv_cache_blocks_inplace(
      kv_caches: Iterable[torch.Tensor],
      num_blocks: int,
--- 
-2.39.5 (Apple Git-154)
-

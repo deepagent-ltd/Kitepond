@@ -1,0 +1,2188 @@
+diff --git a/vllm/config/model.py b/vllm/config/model.py
+index 4b88d0c..eeea528 100644
+--- a/vllm/config/model.py
++++ b/vllm/config/model.py
+@@ -1677,6 +1677,20 @@ class ModelConfig:
+         if cls is not None:
+             cls.verify_and_update_model_config(self)
+ 
++    def qwen4_replicates_dcp_kv(self, parallel_config: ParallelConfig) -> bool:
++        """Use both KV heads on each token shard of the Qwen4 TP4 group."""
++        return (
++            self.architecture in ("Qwen4MoeForConditionalGeneration", "Qwen4ExpMTP")
++            and self.model_arch_config.total_num_attention_heads == 16
++            and self.get_total_num_kv_heads() == 2
++            and parallel_config.tensor_parallel_size == 4
++            and parallel_config.decode_context_parallel_size == 4
++            and parallel_config.prefill_context_parallel_size == 1
++            and parallel_config.data_parallel_size == 1
++            and parallel_config.pipeline_parallel_size == 1
++            and parallel_config.cp_kv_cache_interleave_size == 1
++        )
++
+     def verify_with_parallel_config(
+         self,
+         parallel_config: ParallelConfig,
+@@ -1747,7 +1761,10 @@ class ModelConfig:
+                 max_dcp_size = (
+                     tensor_parallel_size // total_num_kv_heads
+                 ) * prefill_context_parallel_size
+-                if decode_context_parallel_size > max_dcp_size:
++                if (
++                    decode_context_parallel_size > max_dcp_size
++                    and not self.qwen4_replicates_dcp_kv(parallel_config)
++                ):
+                     raise ValueError(
+                         "`--decode-context-parallel-size` "
+                         f"({decode_context_parallel_size}) exceeds the maximum "
+@@ -1929,6 +1946,8 @@ class ModelConfig:
+ 
+         arch_config = arch_config or self.model_arch_config
+         total_num_kv_heads = arch_config.total_num_kv_heads
++        if self.qwen4_replicates_dcp_kv(parallel_config):
++            return total_num_kv_heads
+         # If tensor parallelism is used, we divide the number of KV heads by
+         # the tensor parallel size. We will replicate the KV heads in the
+         # case where the number of KV heads is smaller than the tensor
+diff --git a/vllm/config/vllm.py b/vllm/config/vllm.py
+index 0a64759..7b9569e 100644
+--- a/vllm/config/vllm.py
++++ b/vllm/config/vllm.py
+@@ -2076,7 +2076,11 @@ class VllmConfig:
+                 raise ValueError("The current platform does not support HiSparse.")
+             if self.parallel_config.pipeline_parallel_size > 1:
+                 raise ValueError("HiSparse does not support pipeline parallelism.")
+-            if self.parallel_config.decode_context_parallel_size > 1:
++            if self.parallel_config.decode_context_parallel_size > 1 and not (
++                self.model_config is not None
++                and self.cache_config.cache_dtype == "nvfp4"
++                and self.model_config.qwen4_replicates_dcp_kv(self.parallel_config)
++            ):
+                 raise ValueError(
+                     "HiSparse does not support decode context parallelism."
+                 )
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
+index bf67bac..71e9134 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
+@@ -648,6 +648,18 @@ def _get_tensor_dense_flag(tensor: torch.Tensor) -> bool | None:
+     return None
+ 
+ 
++def _qwen4_qsa_handoff_group_size(config: VllmConfig) -> int:
++    model = config.model_config
++    if (
++        config.cache_config.cache_dtype == "nvfp4"
++        and model is not None
++        and model.architecture == "Qwen4MoeForConditionalGeneration"
++        and model.qwen4_replicates_dcp_kv(config.parallel_config)
++    ):
++        return model.hf_text_config.indexer_compress_ratio
++    return 0
++
++
+ class MooncakeXferMetadata(
+     msgspec.Struct,
+     omit_defaults=True,  # type: ignore[call-arg]
+@@ -670,6 +682,9 @@ class MooncakeXferMetadata(
+     # peer did not send the field, so the run must not be promoted.
+     registered_row_offsets: list[int] = msgspec.field(default_factory=list)
+     remote_pp_size: int = 1
++    remote_dcp_size: int = 1
++    qsa_handoff_group_size: int = 0
++    qsa_index_shards: int = 1
+     # Random per register_kv_caches, so ids never repeat across restarts.
+     # 0 means the peer sends the layout on every pull.
+     layout_id: int = 0
+@@ -866,6 +881,15 @@ class MooncakeConnector(KVConnectorBase_V1, SupportsHMA):
+             return None
+         if vllm_config.model_config.use_mla:
+             return None
++        if (
++            getattr(vllm_config.model_config, "architecture", None)
++            == "Qwen4MoeForConditionalGeneration"
++            and vllm_config.cache_config.cache_dtype == "nvfp4"
++            and vllm_config.attention_config.hisparse_config is not None
++        ):
++            # A homogeneous TP handoff transfers complete pages, preserving
++            # QSA's HiSparse NVFP4 block-outermost layout.
++            return "BLNHC"
+         logger.info_once(
+             "MooncakeConnector setting KV cache layout to LBHNC for "
+             "heterogeneous TP-safe KV transfer."
+@@ -1047,6 +1071,7 @@ class MooncakeConnectorScheduler:
+         self.vllm_config = vllm_config
+         self.block_size = vllm_config.cache_config.block_size
+         self.kv_cache_config = kv_cache_config
++        self.qsa_handoff_group_size = _qwen4_qsa_handoff_group_size(vllm_config)
+ 
+         assert vllm_config.kv_transfer_config
+         self.is_kv_producer: bool = (
+@@ -1136,11 +1161,18 @@ class MooncakeConnectorScheduler:
+     def _prefill_backoff(self) -> int:
+         """Trailing prompt tokens the prefiller must not compute; the decoder
+         recomputes them locally."""
++        needs_replay = (
++            self._has_mamba or self._bounded_replay or self.qsa_handoff_group_size
++        )
+         return max(
+-            1 if self._has_mamba or self._bounded_replay else 0,
++            1 if needs_replay else 0,
+             self.vllm_config.num_reprefillable_tokens,
+         )
+ 
++    def _qwen4_prefill_handoff_tokens(self, num_prompt_tokens: int) -> int:
++        limit = max(num_prompt_tokens - self._prefill_backoff(), 0)
++        return limit - limit % self.qsa_handoff_group_size
++
+     def _num_prefill_backoff_tokens(self, num_prompt_tokens: int) -> int:
+         """Trailing prompt tokens the prefiller skips and the decoder
+         recomputes: `_prefill_backoff()`. With `mamba_checkpoint_backoff`, it
+@@ -1150,6 +1182,11 @@ class MooncakeConnectorScheduler:
+         backoff = self._prefill_backoff()
+         if backoff and num_prompt_tokens <= backoff:
+             return 0
++        if self.qsa_handoff_group_size:
++            prefix = self._qwen4_prefill_handoff_tokens(num_prompt_tokens)
++            # Keep the producer's request non-empty for short prompts.
++            # The decoder will pull no pages and release the producer's blocks.
++            return num_prompt_tokens - prefix if prefix else backoff
+         if not self._mamba_checkpoint_backoff:
+             return backoff
+         if self._kv_cache_manager is not None:
+@@ -1168,6 +1205,21 @@ class MooncakeConnectorScheduler:
+         disagrees with the mirrored cut, follow it unless a recurrent state
+         sits past what this decoder must recompute."""
+         num_prompt_tokens = len(request.prompt_token_ids or [])
++        params = request.kv_transfer_params or {}
++        remote_num_tokens = params.get("remote_num_tokens")
++        if self.qsa_handoff_group_size:
++            if request.skip_reading_external_kv:
++                return 0
++            expected = self._qwen4_prefill_handoff_tokens(num_prompt_tokens)
++            if remote_num_tokens is not None and remote_num_tokens != expected:
++                logger.warning_once(
++                    "Qwen4 prefill reported %r tokens, expected %d at the "
++                    "QSA group boundary. Recomputing the prompt locally.",
++                    remote_num_tokens,
++                    expected,
++                )
++                return 0
++            return expected
+         backoff = self._prefill_backoff()
+         max_tokens = (
+             num_prompt_tokens - backoff
+@@ -1179,8 +1231,6 @@ class MooncakeConnectorScheduler:
+         expected = num_prompt_tokens - self._num_prefill_backoff_tokens(
+             num_prompt_tokens
+         )
+-        params = request.kv_transfer_params or {}
+-        remote_num_tokens = params.get("remote_num_tokens")
+         if not remote_num_tokens or remote_num_tokens == expected:
+             return expected
+         if remote_num_tokens <= max_tokens or not self._has_mamba:
+@@ -1445,7 +1495,16 @@ class MooncakeConnectorScheduler:
+ 
+         assert not self.is_kv_consumer
+ 
+-        if request.status != RequestStatus.FINISHED_LENGTH_CAPPED:
++        # check_stop handles EOS and stop IDs before the one-token limit.
++        # The decoder needs the completed QSA prefix even if the producer's
++        # disposable token stopped generation.
++        stopped_prefill = (
++            request.status == RequestStatus.FINISHED_STOPPED
++            and self.qsa_handoff_group_size > 0
++            and request.max_tokens == request.num_output_tokens == 1
++            and 0 < request.num_prompt_tokens <= request.num_computed_tokens
++        )
++        if request.status != RequestStatus.FINISHED_LENGTH_CAPPED and not stopped_prefill:
+             # Also include the case of a P/D Prefill request with immediate
+             # block free (eg abort). Stop tracking this request.
+             self._reqs_not_processed.add(params["transfer_id"])
+@@ -1456,10 +1515,22 @@ class MooncakeConnectorScheduler:
+         delay_free_blocks = any(len(group) > 0 for group in block_ids)
+ 
+         if delay_free_blocks:
+-            self._reqs_need_send[request.request_id] = (
+-                request,
+-                self.get_sw_clipped_blocks(block_ids),
+-            )
++            selected = self.get_sw_clipped_blocks(block_ids)
++            if self.qsa_handoff_group_size:
++                # MTP may reserve a host or index page past the QSA cut.
++                # Mooncake matches suffixes on a partial hit, so dropping
++                # unused pages must precede that match. State slots are not
++                # addressed by prompt position.
++                dcp = self.vllm_config.parallel_config.decode_context_parallel_size
++                for i, group in enumerate(self.kv_cache_config.transfer_groups):
++                    if group.host_resident or (
++                        group.dcp_sharded
++                        and issubclass(group.manager_cls, FullAttentionManager)
++                    ):
++                        span = group.block_size * (dcp if group.dcp_sharded else 1)
++                        pages = cdiv(request.num_prompt_tokens, span)
++                        selected[i] = selected[i][:pages]
++            self._reqs_need_send[request.request_id] = (request, selected)
+ 
+         return delay_free_blocks, None
+ 
+@@ -1659,6 +1730,13 @@ class MooncakeConnectorWorker:
+         self.cache_config = vllm_config.cache_config
+         self.kv_cache_config = kv_cache_config
+         self.use_mla = self.model_config.use_mla
++        self.qsa_handoff_group_size = _qwen4_qsa_handoff_group_size(vllm_config)
++        # Old DCP peers replicated the entire index with identical page strides.
++        # Reject that layout before interpreting any transferred block IDs.
++        self.qsa_index_shards = (
++            vllm_config.parallel_config.decode_context_parallel_size
++            if self.qsa_handoff_group_size else 1
++        )
+         self._physical_blocks_per_logical_kv_block = 1
+         self._sync_block_size_with_kernel()
+ 
+@@ -1756,6 +1834,8 @@ class MooncakeConnectorWorker:
+             tp_rank=self.tp_rank,
+             pp_rank=self.pp_rank,
+             addr=worker_addr,
++            qsa_handoff_group_size=getattr(self, "qsa_handoff_group_size", 0),
++            qsa_index_shards=getattr(self, "qsa_index_shards", 1),
+         )
+         timeout = envs.VLLM_MOONCAKE_CONNECTOR_TIMEOUT
+         max_attempts = _BOOTSTRAP_MAX_ATTEMPTS
+@@ -1892,6 +1972,22 @@ class MooncakeConnectorWorker:
+         self, identity: bytes, sock: zmq.asyncio.Socket, meta: MooncakeXferMetadata
+     ):
+         pending_reqs: dict[ReqId, SendBlockMeta] = {}
++        dcp = 4 if self.qsa_handoff_group_size else 1
++        if (
++            meta.remote_dcp_size != dcp
++            or meta.qsa_handoff_group_size != self.qsa_handoff_group_size
++            or meta.qsa_index_shards != self.qsa_index_shards
++            or (dcp > 1 and meta.remote_tp_size != self.tp_size)
++        ):
++            response = MooncakeXferResponse(
++                status=MooncakeXferResponseStatus.ERROR,
++                err_msg=(
++                    "Qwen4 NVFP4 DCP KV handoff requires the same TP, DCP, "
++                    "QSA group size and index sharding on both engines."
++                ),
++            )
++            await sock.send_multipart((identity, self._encoder.encode(response)))
++            return
+         remote_tp_ranks = self.transfer_topo.handshake_target_ranks(meta.remote_tp_size)
+         if meta.remote_tp_rank not in remote_tp_ranks:
+             # This D worker does not pair with the P worker.
+@@ -2055,6 +2151,7 @@ class MooncakeConnectorWorker:
+                 else MooncakeXferResponseStatus.FINISH
+             )
+             ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
++            unavailable_reqs: list[ReqId] = []
+             for task in done:
+                 d_req_id, send_meta = task.result()
+                 del pending_reqs[d_req_id]
+@@ -2067,8 +2164,11 @@ class MooncakeConnectorWorker:
+                             send_meta, remote_tp_ranks, meta.remote_pp_size
+                         )
+                     ready_reqs.append((d_req_id, send_meta))
++                elif self.qsa_handoff_group_size and not send_meta.local_block_ids:
++                    # P aborted before recording any blocks. Report the error
++                    # even if other requests in this batch are still waiting.
++                    unavailable_reqs.append(d_req_id)
+                 else:
+-                    # Otherwise (expired, very unlikely), just forget it.
+                     logger.warning(
+                         "Request %s expired before sending on P side.", d_req_id
+                     )
+@@ -2085,6 +2185,9 @@ class MooncakeConnectorWorker:
+                 local_regions,
+                 remote_regions,
+             )
++            if unavailable_reqs:
++                err_reqs.extend(unavailable_reqs)
++                err_msg = err_msg or "KV no longer available on P side."
+             err_req_set = set(err_reqs)
+             ok_ready_reqs = [
+                 (d_req_id, send_meta)
+@@ -2377,6 +2480,23 @@ class MooncakeConnectorWorker:
+                 elif n_local > n_remote:
+                     # Partial prefix cache hit: just read uncomputed blocks.
+                     local_group = local_group[-n_remote:] if n_remote > 0 else []
++                if is_mamba_group and getattr(self, "qsa_handoff_group_size", 0):
++                    params = group_specs[group_index].manager_config.params
++                    offered = send_meta.local_block_ids[group_index]
++                    requested = remote_block_ids_per_group[group_index]
++                    # Match the suffix before selecting the live state. In a
++                    # complete Qwen4 MTP window only its first slot holds the
++                    # prefill result. Decode overwrites the draft slots.
++                    if (
++                        isinstance(params, MambaManager.Params)
++                        and params.enable_prefix_caching
++                        and params.num_speculative_blocks > 0
++                        and n_remote == 1 + params.num_speculative_blocks
++                        and local_group == offered[-n_remote:]
++                        and remote_group == requested[-n_remote:]
++                    ):
++                        local_group = local_group[:1]
++                        remote_group = remote_group[:1]
+                 local_block_ids_by_group.append(local_group)
+                 remote_block_ids_by_group.append(remote_group)
+ 
+@@ -3118,6 +3238,18 @@ class MooncakeConnectorWorker:
+                 data: dict = response.json()
+                 for _, dp_entry in data.items():
+                     remote_engine_id = dp_entry["engine_id"]
++                    if (
++                        dp_entry.get("qsa_handoff_group_size", 0)
++                        != self.qsa_handoff_group_size
++                        or dp_entry.get("qsa_index_shards", 1) != self.qsa_index_shards
++                    ):
++                        logger.warning_once(
++                            "Mooncake peer %s at %s has an incompatible QSA "
++                            "handoff group size. Upgrade both engines together.",
++                            remote_engine_id,
++                            remote_bootstrap_addr,
++                        )
++                        continue
+                     self._remote_agents[remote_engine_id] = {
+                         int(tp_rank): {
+                             int(pp_rank): worker_addr
+@@ -3311,6 +3443,12 @@ class MooncakeConnectorWorker:
+             aborted_meta = self.reqs_need_send.pop(transfer_id, None)
+             if aborted_meta is not None:
+                 assert not aborted_meta.ready.is_set()
++            if getattr(self, "qsa_handoff_group_size", 0):
++                # Fail late pulls through the normal expiry window. Wake
++                # early pulls only after removing their entry from the map.
++                self._expired_transfer_ids.setdefault(transfer_id, time.perf_counter())
++                if aborted_meta is not None:
++                    aborted_meta.ready.set()
+ 
+     async def _send_lease_heartbeats(
+         self, lease_heartbeats: dict[EngineId, LeaseHeartbeat]
+@@ -3537,6 +3675,9 @@ class MooncakeConnectorWorker:
+                 remote_tp_size=self.tp_size,
+                 remote_tp_rank=self.tp_rank,
+                 remote_pp_size=self.pp_size,
++                remote_dcp_size=4 if self.qsa_handoff_group_size else 1,
++                qsa_handoff_group_size=self.qsa_handoff_group_size,
++                qsa_index_shards=self.qsa_index_shards,
+                 layout_id=self._kv_layout_id,
+                 req_blocks=req_blocks,
+                 kv_caches_base_addr=[],
+@@ -3549,6 +3690,9 @@ class MooncakeConnectorWorker:
+             remote_tp_size=self.tp_size,
+             remote_tp_rank=self.tp_rank,
+             remote_pp_size=self.pp_size,
++            remote_dcp_size=4 if self.qsa_handoff_group_size else 1,
++            qsa_handoff_group_size=self.qsa_handoff_group_size,
++            qsa_index_shards=self.qsa_index_shards,
+             layout_id=self._kv_layout_id,
+             req_blocks=req_blocks,
+             kv_caches_base_addr=self.kv_caches_base_addr,
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_utils.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_utils.py
+index 0db8715..a48b4c0 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_utils.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_utils.py
+@@ -23,6 +23,8 @@ class RegisterWorkerPayload(BaseModel):
+     tp_rank: int
+     pp_rank: int
+     addr: WorkerAddr
++    qsa_handoff_group_size: int = 0
++    qsa_index_shards: int = 1
+ 
+ 
+ @dataclass(slots=True)
+@@ -30,6 +32,8 @@ class EngineEntry:
+     engine_id: EngineId
+     # {tp_rank: {pp_rank: worker_addr}}
+     worker_addr: dict[int, dict[int, WorkerAddr]]
++    qsa_handoff_group_size: int = 0
++    qsa_index_shards: int = 1
+ 
+ 
+ class MooncakeBootstrapServer:
+@@ -130,6 +134,8 @@ class MooncakeBootstrapServer:
+             self.workers[payload.dp_rank] = EngineEntry(
+                 engine_id=payload.engine_id,
+                 worker_addr={},
++                qsa_handoff_group_size=payload.qsa_handoff_group_size,
++                qsa_index_shards=payload.qsa_index_shards,
+             )
+ 
+         dp_entry = self.workers[payload.dp_rank]
+@@ -141,6 +147,13 @@ class MooncakeBootstrapServer:
+                     f"expected {dp_entry.engine_id}, got {payload.engine_id}"
+                 ),
+             )
++        if (
++            dp_entry.qsa_handoff_group_size != payload.qsa_handoff_group_size
++            or dp_entry.qsa_index_shards != payload.qsa_index_shards
++        ):
++            raise HTTPException(
++                status_code=400, detail="QSA handoff layout mismatch between ranks"
++            )
+         if payload.tp_rank not in dp_entry.worker_addr:
+             dp_entry.worker_addr[payload.tp_rank] = {}
+ 
+diff --git a/vllm/models/qwen4_exp/common/qsa_indexer.py b/vllm/models/qwen4_exp/common/qsa_indexer.py
+index 41fc28f..af4eb92 100644
+--- a/vllm/models/qwen4_exp/common/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/common/qsa_indexer.py
+@@ -26,6 +26,7 @@ from vllm.config import (
+     get_layers_from_vllm_config,
+ )
+ from vllm.config.cache import CacheDType
++from vllm.distributed import get_dcp_group
+ from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import HAS_TRITON, tl, triton
+@@ -176,6 +177,9 @@ def compressed_qsa_slot_mapping(
+     storage_block_size: int,
+     compress_ratio: int,
+     out: torch.Tensor | None = None,
++    *,
++    dcp_size: int = 1,
++    dcp_rank: int = 0,
+ ) -> torch.Tensor:
+     """Build boundary-only slots for an `MLAAttentionSpec` QSA cache."""
+     if storage_block_size <= 0 or compress_ratio <= 0:
+@@ -186,12 +190,14 @@ def compressed_qsa_slot_mapping(
+     slots = _logical_to_physical_qsa_slots(
+         block_table,
+         token_to_req,
+-        compressed_positions,
++        compressed_positions // dcp_size,
+         storage_block_size,
+     )
+     valid = (logical_positions >= 0) & (
+         (logical_positions + 1).remainder(compress_ratio) == 0
+     )
++    if dcp_size > 1:
++        valid &= (compressed_positions % dcp_size == dcp_rank) & (slots >= storage_block_size)
+     slots = torch.where(valid, slots, PAD_SLOT_ID).to(torch.int64)
+     if out is not None:
+         out.fill_(PAD_SLOT_ID)
+@@ -235,6 +241,8 @@ def _build_qsa_metadata_kernel(
+     compress_ratio: tl.constexpr,
+     circular_buffer_size: tl.constexpr,
+     num_block_table_columns: tl.constexpr,
++    dcp_size: tl.constexpr,
++    dcp_rank: tl.constexpr,
+     launch_pdl: tl.constexpr,
+     TOKEN_BLOCK_SIZE: tl.constexpr,
+     REQUEST_SCAN_SIZE: tl.constexpr,
+@@ -286,6 +294,8 @@ def _build_qsa_metadata_kernel(
+             seq_len // compress_ratio,
+         ),
+     ).to(tl.int32)
++    if dcp_size > 1:
++        visible_blocks = (visible_blocks + dcp_size - 1 - dcp_rank) // dcp_size
+     tl.store(visible_blocks_ptr + token_idx, visible_blocks, mask=store_mask)
+ 
+     # circular_buffer_size is constexpr, so each builder instance compiles out
+@@ -309,6 +319,10 @@ def _build_qsa_metadata_kernel(
+         )
+     elif compress_ratio != 1:
+         compressed_position = tl.maximum(logical_position, 0) // compress_ratio
++        # A compressed key belongs to one rank as a whole. The token at
++        # its right boundary may belong to a different main-KV shard.
++        owner = compressed_position % dcp_size
++        compressed_position = compressed_position // dcp_size
+         logical_block = compressed_position // storage_block_size
+         valid = (
+             mapped
+@@ -323,10 +337,15 @@ def _build_qsa_metadata_kernel(
+             mask=valid,
+             other=-1,
+         )
+-        valid &= physical_block >= 0
+-        valid &= (
+-            tl.load(common_slot_mapping_ptr + token_idx, mask=mapped, other=-1) >= 0
+-        )
++        if dcp_size > 1:
++            # Padded requests have the null block. Common slots encode
++            # token ownership and cannot gate compressed-key writes.
++            valid &= (owner == dcp_rank) & (physical_block > 0)
++        else:
++            valid &= physical_block >= 0
++            valid &= (
++                tl.load(common_slot_mapping_ptr + token_idx, mask=mapped, other=-1) >= 0
++            )
+         slot = physical_block * storage_block_size + (
+             compressed_position % storage_block_size
+         )
+@@ -410,6 +429,8 @@ def build_qsa_metadata_triton(
+     circular_buffer_size: int = 0,
+     k_work_metadata_buffer: torch.Tensor | None = None,
+     request_capacity: int | None = None,
++    dcp_size: int = 1,
++    dcp_rank: int = 0,
+ ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+     """Build QSA indexer cache and optional pre-indexer work metadata."""
+     num_tokens = common_attn_metadata.num_actual_tokens
+@@ -433,6 +454,8 @@ def build_qsa_metadata_triton(
+         compress_ratio=compress_ratio,
+         circular_buffer_size=circular_buffer_size,
+         request_capacity=request_capacity,
++        dcp_size=dcp_size,
++        dcp_rank=dcp_rank,
+     )
+     if circular_buffer_size == 0 and compress_ratio == 1:
+         slot_mapping = common_attn_metadata.slot_mapping[:num_tokens]
+@@ -454,6 +477,8 @@ def _launch_qsa_metadata_kernel(
+     compress_ratio: int,
+     circular_buffer_size: int,
+     request_capacity: int | None,
++    dcp_size: int = 1,
++    dcp_rank: int = 0,
+ ) -> None:
+     """Fill QSA metadata in place; capture-safe given fixed shapes and scalars."""
+     num_tokens = token_to_req.shape[0]
+@@ -499,6 +524,8 @@ def _launch_qsa_metadata_kernel(
+         compress_ratio,
+         circular_buffer_size,
+         block_table.shape[1],
++        dcp_size,
++        dcp_rank,
+         launch_pdl=_metadata_launch_pdl(),
+         TOKEN_BLOCK_SIZE=128,
+         REQUEST_SCAN_SIZE=request_scan_size,
+@@ -519,6 +546,8 @@ def _build_qsa_metadata_torch(
+     circular_buffer_size: int = 0,
+     k_work_metadata_buffer: torch.Tensor | None = None,
+     request_capacity: int | None = None,
++    dcp_size: int = 1,
++    dcp_rank: int = 0,
+ ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+     del request_capacity
+     num_tokens = common_attn_metadata.num_actual_tokens
+@@ -567,10 +596,15 @@ def _build_qsa_metadata_torch(
+             storage_block_size,
+             compress_ratio,
+             slot_mapping_buffer,
++            dcp_size=dcp_size,
++            dcp_rank=dcp_rank,
+         )
+-        slot_mapping.masked_fill_(
+-            common_attn_metadata.slot_mapping[:num_tokens] < 0, -1
+-        )
++        if dcp_size > 1:
++            visible_blocks.add_(dcp_size - 1 - dcp_rank).floor_divide_(dcp_size)
++        else:
++            slot_mapping.masked_fill_(
++                common_attn_metadata.slot_mapping[:num_tokens] < 0, -1
++            )
+     if k_work_metadata_buffer is not None:
+         query_lens = (
+             common_attn_metadata.query_start_loc[1:]
+@@ -651,6 +685,9 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
+ 
+     _cudagraph_support: ClassVar[AttentionCGSupport] = AttentionCGSupport.UNIFORM_BATCH
+     supports_draft_decode_metadata_update = HAS_TRITON
++    # Raw keys and unsharded metadata use one local key space.
++    dcp_size = 1
++    dcp_rank = 0
+ 
+     def __init__(
+         self,
+@@ -672,6 +709,10 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
+             self.compress_ratio = compress_ratio
+         else:
+             self.compress_ratio = 1
++        if kv_cache_spec.dcp_sharded and not self.is_circular_buffer:
++            self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
++            if self.dcp_size > 1:
++                self.dcp_rank = get_dcp_group().rank_in_group
+         self.storage_block_size = kv_cache_spec.num_states
+         max_tokens = vllm_config.scheduler_config.max_num_batched_tokens
+         self.token_to_req_buffer = torch.empty(
+@@ -752,6 +793,8 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
+                 ),
+                 k_work_metadata_buffer=k_work_metadata if build_k_work else None,
+                 request_capacity=request_capacity,
++                dcp_size=self.dcp_size,
++                dcp_rank=self.dcp_rank,
+             )
+         )
+         return QSAIndexerMetadata(
+@@ -796,6 +839,8 @@ class QSAIndexerMetadataBuilder(AttentionMetadataBuilder[QSAIndexerMetadata]):
+                 self.kv_cache_spec.block_size if self.is_circular_buffer else 0
+             ),
+             request_capacity=self.request_capacity if build_k_work else None,
++            dcp_size=self.dcp_size,
++            dcp_rank=self.dcp_rank,
+         )
+ 
+ 
+@@ -850,7 +895,8 @@ class QSAIndexerBackend(AttentionBackend):
+ 
+ 
+ class _QSAIndexerCache(nn.Module, AttentionLayerBase):
+-    supports_dcp = False
++    # Replicate the open-group ring, shard the completed keys like main KV.
++    supports_dcp = True
+ 
+     def __init__(
+         self,
+@@ -953,6 +999,7 @@ class QSARawKeyCache(_QSAIndexerCache):
+         )
+         spec = AttentionSpec(
+             block_size=capacity,
++            dcp_sharded=vllm_config.parallel_config.decode_context_parallel_size == 1,
+             num_kv_heads=1,
+             head_size=self.head_size,
+             head_size_v=0,
+diff --git a/vllm/models/qwen4_exp/nvidia/model.py b/vllm/models/qwen4_exp/nvidia/model.py
+index 3e11c99..95c55f8 100644
+--- a/vllm/models/qwen4_exp/nvidia/model.py
++++ b/vllm/models/qwen4_exp/nvidia/model.py
+@@ -4,6 +4,7 @@
+ 
+ from collections.abc import Iterable
+ from itertools import islice
++from math import lcm
+ 
+ import torch
+ from torch import nn
+@@ -82,7 +83,8 @@ from vllm.multimodal import MULTIMODAL_REGISTRY
+ from vllm.multimodal.inputs import MultiModalFeatureSpec
+ from vllm.sequence import IntermediateTensors
+ from vllm.tokenizers.registry import cached_tokenizer_from_config
+-from vllm.utils.torch_utils import aux_stream, current_stream
++from vllm.utils.math_utils import cdiv
++from vllm.utils.torch_utils import aux_stream, current_stream, nvfp4_kv_cache_full_dim
+ from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
+ from vllm.v1.kv_cache_interface import MambaSpec
+ 
+@@ -1284,6 +1286,38 @@ class Qwen4ExpForConditionalGeneration(
+     ) -> MambaStateCopyFuncsByType:
+         return Qwen4ExpForCausalLM.get_mamba_state_copy_funcs(mamba_types)
+ 
++    @classmethod
++    def get_packed_hybrid_block_size(
++        cls,
++        vllm_config: VllmConfig,
++        attn_page_size_1_token: int,
++        mamba_page_size: int,
++        alignment: int,
++    ) -> int | None:
++        cache = vllm_config.cache_config
++        model = vllm_config.model_config
++        parallel = vllm_config.parallel_config
++        if (
++            vllm_config.attention_config.hisparse_config is None
++            or cache.cache_dtype != "nvfp4"
++            or not cache.enable_prefix_caching
++            or cache.user_specified_block_size
++            or not model.qwen4_replicates_dcp_kv(parallel)
++        ):
++            return None
++
++        from vllm.v1.attention.backends.gdn_attn import (
++            FLASHINFER_GDN_CHECKPOINT_ALIGNMENT,
++        )
++
++        # HiSparse groups share a pool block across three packed QSA layers.
++        # Size their rows from the actual K/V payload, including scale bytes.
++        # Offline planning can run before any GDN layer registers its grid.
++        alignment = lcm(alignment, FLASHINFER_GDN_CHECKPOINT_ALIGNMENT)
++        heads = model.get_num_kv_heads(parallel)
++        row_bytes = 2 * heads * nvfp4_kv_cache_full_dim(model.get_head_size())
++        return cdiv(mamba_page_size, 3 * row_bytes * alignment) * alignment
++
+     @classmethod
+     def get_mamba_specs_from_config(
+         cls, vllm_config: VllmConfig
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
+index 4ce1ced..f76eb21 100644
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_indexer.py
+@@ -5,16 +5,25 @@
+ import torch
+ 
+ import vllm.envs as envs
++from vllm.distributed import get_dcp_group
+ from vllm.model_executor.warmup.jit_warmup_triton_helper import (
+     TritonWarmupTensor,
+ )
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
+ from vllm.utils.flashinfer import has_flashinfer_topk_varlen_gvr2
+-from vllm.utils.math_utils import round_up
++from vllm.utils.math_utils import next_power_of_2, round_up
+ 
+ _TOPK_WORKSPACE_BYTES = 1024 * 1024
+ _DECODE_BLOCK_N = 64
++# Four ranks exchanging 512 candidates use 15 MiB per chunk (20 MiB for wide IDs).
++_DCP_MAX_CHUNK_ROWS = 1024
++
++
++def dcp_logits_bytes(rows: int, width: int, limit: int) -> int:
++    """Bound the prefill allocation by the largest live chunk, in reusable bins."""
++    needed = min(rows, _DCP_MAX_CHUNK_ROWS) * width * 4
++    return min(next_power_of_2(max(needed, 1)), max(limit, width * 4))
+ 
+ 
+ @triton.jit
+@@ -426,6 +435,9 @@ def _prefill_logits(
+         TILE_R, STAGES, num_warps = 32, 2, 8
+     else:
+         TILE_R, STAGES, num_warps = 64, 2, 4
++        if q.shape[1] > 4 and current_platform.is_device_capability_family(120):
++            # Bound the BF16 query tile to 64 KiB for 128-wide index heads.
++            TILE_R = max(1, 256 // next_power_of_2(q.shape[1]))
+     BLOCK_N = 64
+     K_TILES = 16
+     grid = (
+@@ -569,6 +581,82 @@ def _gvr2_topk(
+     )
+ 
+ 
++@triton.jit
++def _pack_candidates_kernel(
++    logits, indices, packed, stride, rank, SIZE: tl.constexpr, K: tl.constexpr,
++    COMPACT: tl.constexpr = False,
++):
++    row = tl.program_id(0)
++    col = tl.arange(0, K)
++    local = tl.load(indices + row * K + col)
++    valid = local >= 0
++    score = tl.load(logits + row * stride + local, mask=valid, other=0.0)
++    # QSA scores are non-negative. Keep all magnitude bits, including
++    # subnormals, and treat the two signed zeros identically.
++    bits = score.to(tl.int32, bitcast=True) & 0x7fffffff
++    if COMPACT:
++        # A 17-bit local ID occupies the sign bit and half a second word.
++        # The rank comes from the all-gather order. All ones means padding.
++        local = tl.where(valid, local, -1)
++        dest = packed + row * (K + K // 2)
++        tl.store(dest + col, bits | ((local & 0x10000) << 15))
++        even, odd = tl.split(tl.reshape(local, (K // 2, 2)))
++        tl.store(dest + K + tl.arange(0, K // 2), (even & 0xffff) | (odd << 16))
++    else:
++        global_id = local * SIZE + rank
++        key = (bits.to(tl.int64) << 32) | (0xFFFFFFFF - global_id.to(tl.int64))
++        tl.store(packed + row * K + col, tl.where(valid, key, -1))
++
++
++@triton.jit
++def _merge_candidates_kernel(
++    candidates, indices, rows, SIZE: tl.constexpr, K: tl.constexpr,
++    COMPACT: tl.constexpr = False,
++):
++    row = tl.program_id(0)
++    i = tl.arange(0, SIZE * K)
++    rank = i // K
++    col = i % K
++    if COMPACT:
++        base = candidates + (rank * rows + row) * (K + K // 2)
++        scores = tl.load(base + col)
++        low = tl.load(base + K + col // 2)
++        local = ((low >> ((col & 1) * 16)) & 0xffff) | ((scores >> 15) & 0x10000)
++        global_id = local * SIZE + rank
++        # Smaller global IDs win ties, exactly as in the wide exchange.
++        bits = (scores & 0x7fffffff).to(tl.int64)
++        key = (bits << 32) | (0xFFFFFFFF - global_id.to(tl.int64))
++        packed = tl.where(local == 0x1ffff, -1, key)
++    else:
++        packed = tl.load(candidates + (rank * rows + row) * K + col)
++    keys = tl.topk(packed, K)
++    # Keep the same reduction order as the unsharded SM120 selector.
++    ids = tl.where(keys >= 0, ~keys.to(tl.int32), -1)
++    ordered = tl.sort(ids, descending=True)
++    tl.store(indices + row * K + tl.arange(0, K), ordered)
++
++
++def _merge_dcp_topk(logits: torch.Tensor, indices: torch.Tensor) -> None:
++    """Exchange at most k scored blocks per rank, independent of context length."""
++    group = get_dcp_group()
++    rows, k = indices.shape
++    assert indices.is_contiguous() and k == 512 and group.world_size == 4
++    # All ranks share the padded logits width, even for an uneven tail.
++    compact = logits.shape[1] <= 0x1ffff
++    if compact:
++        packed = indices.new_empty((rows, k + k // 2), dtype=torch.int32)
++    else:
++        packed = torch.empty_like(indices, dtype=torch.int64)
++    _pack_candidates_kernel[(rows,)](
++        logits, indices, packed, logits.stride(0), group.rank_in_group,
++        group.world_size, k, compact,
++    )
++    candidates = group.all_gather(packed, dim=0)
++    _merge_candidates_kernel[(rows,)](
++        candidates, indices, rows, group.world_size, k, compact,
++    )
++
++
+ def _topk(
+     logits: torch.Tensor,
+     visible_blocks: torch.Tensor,
+@@ -578,12 +666,38 @@ def _topk(
+     topk_workspace: torch.Tensor,
+     topk_backend: str,
+     prefill: bool,
++    *,
++    sort_output: bool = True,
+ ) -> None:
+     # gvr_2 where it can run, else the cooperative/persistent chain.
+     block_topk = token_topk // compress_ratio
+     if use_gvr2_topk(topk_backend, block_topk, logits.shape[1]):
+         _gvr2_topk(logits, visible_blocks, block_topk, block_indices, prefill)
+         return
++    if (
++        topk_backend == "auto"
++        and block_topk == 512
++        and current_platform.is_device_capability_family(120)
++    ):
++        from flashinfer.topk import TopKTieBreak, top_k_ragged_transform
++
++        # QSA may leave the logits past each causal prefix uninitialized.
++        # Select equal scores by logical block, then use a fixed reduction
++        # order even when CUB emits the chosen set in a different order.
++        lengths = visible_blocks.clamp(0, logits.shape[1])
++        selected = top_k_ragged_transform(
++            logits,
++            torch.zeros_like(lengths),
++            lengths,
++            block_topk,
++            tie_break=TopKTieBreak.SMALL,
++            dsa_graph_safe=True,
++        )
++        # The DCP merge orders global IDs once, after all-gather.
++        if sort_output:
++            selected = selected.sort(dim=-1, descending=True).values
++        block_indices.copy_(selected)
++        return
+     cooperative_supported = (
+         logits.shape[0] <= 64
+         and logits.stride(0) % 4 == 0
+@@ -620,6 +734,7 @@ def qsa_select_paged_decode(
+     decode_query_len: int,
+     block_indices: torch.Tensor,
+     topk_backend: str = "auto",
++    dcp_size: int = 1,
+ ) -> None:
+     """Score and select compressed blocks for a request-major decode batch.
+ 
+@@ -687,7 +802,10 @@ def qsa_select_paged_decode(
+         torch.empty((_TOPK_WORKSPACE_BYTES,), dtype=torch.uint8, device=q.device),
+         topk_backend,
+         prefill=False,
++        sort_output=dcp_size == 1,
+     )
++    if dcp_size > 1:
++        _merge_dcp_topk(logits, block_indices)
+ 
+ 
+ def qsa_select_paged_prefill(
+@@ -702,6 +820,7 @@ def qsa_select_paged_prefill(
+     block_indices: torch.Tensor,
+     max_seq_len: int,
+     topk_backend: str = "auto",
++    dcp_size: int = 1,
+ ) -> None:
+     """Score and select compressed prefill blocks in bounded chunks.
+ 
+@@ -726,15 +845,18 @@ def qsa_select_paged_prefill(
+     assert q.dtype == k_cache.dtype, "Q and the compressed K cache must match"
+     rows = q.shape[0]
+     logits_width = qsa_prefill_logits_width(
+-        max_seq_len, compress_ratio, page_table.shape[1] * k_cache.shape[1]
++        max_seq_len, compress_ratio * dcp_size, page_table.shape[1] * k_cache.shape[1]
+     )
+ 
+     # chunk the inputs to keep temp logits below VLLM_SPARSE_INDEXER_MAX_LOGITS_MB
+-    # always allocate the worst case to avoid memory fragmentation.
++    # Use reusable size classes for DCP and keep the original DCP1 budget.
+     max_logits_bytes = envs.VLLM_SPARSE_INDEXER_MAX_LOGITS_MB * 1024 * 1024
+     rows_per_chunk = max(1, max_logits_bytes // (logits_width * 4))
+-
+-    budget_bytes = max(max_logits_bytes, page_table.shape[1] * k_cache.shape[1] * 4)
++    if dcp_size > 1:
++        rows_per_chunk = min(rows_per_chunk, _DCP_MAX_CHUNK_ROWS)
++        budget_bytes = dcp_logits_bytes(rows, logits_width, max_logits_bytes)
++    else:
++        budget_bytes = max(max_logits_bytes, page_table.shape[1] * k_cache.shape[1] * 4)
+     logits_workspace = q.new_empty(budget_bytes // 4, dtype=torch.float32)
+ 
+     topk_workspace = torch.empty(
+@@ -765,7 +887,10 @@ def qsa_select_paged_prefill(
+             topk_workspace,
+             topk_backend,
+             prefill=True,
++            sort_output=dcp_size == 1,
+         )
++        if dcp_size > 1:
++            _merge_dcp_topk(logits, block_indices[query_slice])
+ 
+ 
+ __all__ = [
+diff --git a/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py b/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py
+index 778fdd1..d8c1987 100644
+--- a/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py
++++ b/vllm/models/qwen4_exp/nvidia/ops/qsa_nvfp4_triton.py
+@@ -20,6 +20,66 @@ from vllm.triton_utils import tl, triton
+ from vllm.utils.math_utils import cdiv
+ 
+ 
++@triton.jit(do_not_specialize=["num_rows", "source_rows"])
++def _gather_nvfp4_resident_rows_kernel(
++    src,
++    dst,
++    row_ids,
++    num_rows,
++    source_rows,
++    PAGE_SIZE: tl.constexpr,
++    BLOCK_STRIDE: tl.constexpr,
++    ROW_WORDS: tl.constexpr,
++    ROW_TILE: tl.constexpr,
++    WORD_TILE: tl.constexpr,
++):
++    row = tl.program_id(0) * ROW_TILE + tl.arange(0, ROW_TILE)
++    source_row = tl.load(row_ids + row, row < num_rows, other=-1)
++    valid = (source_row >= 0) & (source_row < source_rows)
++    if tl.sum(valid.to(tl.int32), axis=0) > 0:
++        word = tl.arange(0, WORD_TILE)
++        source_offset = (
++            (source_row // PAGE_SIZE).to(tl.int64) * BLOCK_STRIDE
++            + (source_row % PAGE_SIZE) * ROW_WORDS
++        )
++        keep = valid[:, None] & (word[None, :] < ROW_WORDS)
++        payload = tl.load(src + source_offset[:, None] + word[None, :], keep, 0)
++        destination_offset = row.to(tl.int64) * ROW_WORDS
++        tl.store(dst + destination_offset[:, None] + word[None, :], payload, keep)
++
++
++def gather_nvfp4_resident_rows(
++    source: torch.Tensor, destination: torch.Tensor, row_ids: torch.Tensor
++) -> None:
++    """Write packed resident rows directly into their staging positions.
++
++    The native host gather fills the misses on the same stream. Positions
++    outside the staging plan are never referenced by the page table.
++    """
++    assert source.dtype == destination.dtype == torch.uint8
++    assert source.stride(1) == source.shape[2] == destination.shape[1]
++    assert destination.is_contiguous() and row_ids.is_contiguous()
++    assert row_ids.dtype == torch.int32 and row_ids.shape == (destination.shape[0],)
++    if not row_ids.numel():
++        return
++    src = source.view(torch.int32)
++    dst = destination.view(torch.int32)
++    row_words = dst.shape[1]
++    row_tile = 16
++    _gather_nvfp4_resident_rows_kernel[(cdiv(row_ids.numel(), row_tile),)](
++        src,
++        dst,
++        row_ids,
++        row_ids.numel(),
++        source.shape[0] * source.shape[1],
++        PAGE_SIZE=source.shape[1],
++        BLOCK_STRIDE=src.stride(0),
++        ROW_WORDS=row_words,
++        ROW_TILE=row_tile,
++        WORD_TILE=triton.next_power_of_2(row_words),
++    )
++
++
+ @triton.jit
+ def _e2m1_to_fp16(packed):
+     """fp16 of the low (even-dim) and high (odd-dim) E2M1 nibble of each byte."""
+@@ -69,6 +129,15 @@ def _load_qat_rows(rows, valid, HEAD_DIM: tl.constexpr):
+     return even * scales, odd * scales
+ 
+ 
++@triton.jit
++def _repeat_dcp_rows(rows, DCP_SIZE: tl.constexpr):
++    n: tl.constexpr = rows.shape[0]
++    d: tl.constexpr = rows.shape[1]
++    return tl.reshape(
++        tl.broadcast_to(rows[:, None, :], (n, DCP_SIZE, d)), (n * DCP_SIZE, d)
++    )
++
++
+ # positions/token_to_req are one scalar load per row and arrive as row slices
+ # at any offset (e.g. prefill rows after decode): no alignment specialization.
+ @triton.jit(
+@@ -87,6 +156,7 @@ def _qsa_nvfp4_splitk_kernel(
+     partial_lse_ptr,
+     output_ptr,
+     output_gate_ptr,
++    output_lse_ptr,
+     softmax_scale,
+     stride_q_row,
+     stride_q_head,
+@@ -104,6 +174,11 @@ def _qsa_nvfp4_splitk_kernel(
+     num_requests,
+     BLOCK_TOPK: tl.constexpr,
+     COMPRESS_RATIO: tl.constexpr,
++    PHYSICAL_SLOTS: tl.constexpr,
++    PHYSICAL_BLOCK_STRIDE_ROWS: tl.constexpr,
++    DCP_SIZE: tl.constexpr,
++    DCP_RANK: tl.constexpr,
++    RETURN_LSE: tl.constexpr,
+     PAGE_SIZE: tl.constexpr,
+     PAGE_TABLE_WIDTH: tl.constexpr,
+     GROUP_SIZE: tl.constexpr,
+@@ -123,14 +198,23 @@ def _qsa_nvfp4_splitk_kernel(
+     split_id = tl.program_id(2)
+     if launch_pdl:
+         tl.extra.cuda.gdc_wait()
+-    request = tl.load(token_to_req_ptr + row)
+-    safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
+     position = tl.load(positions_ptr + row)
+-    valid_count = qsa_selection_count(position, BLOCK_TOPK, COMPRESS_RATIO)
++    # A HiSparse row can contain holes. Its valid-entry count is not the
++    # column of its last selected token.
++    selection_extent = qsa_selection_count(position, BLOCK_TOPK, COMPRESS_RATIO)
++    if not PHYSICAL_SLOTS:
++        request = tl.load(token_to_req_ptr + row)
++        safe_request = tl.minimum(tl.maximum(request, 0), num_requests - 1)
+ 
+     head_offsets = tl.arange(0, BLOCK_M)
+     pair_offsets = tl.arange(0, HALF)
+-    column_offsets = tl.arange(0, BLOCK_N)
++    # When a compression group spans exactly one DCP stripe, each rank
++    # needs only its own column from each group, including the causal tail.
++    LOCAL_ROWS: tl.constexpr = DCP_SIZE == 4 and COMPRESS_RATIO == 4 and BLOCK_N == 32
++    if LOCAL_ROWS:
++        column_offsets = tl.arange(0, BLOCK_N // DCP_SIZE) * DCP_SIZE + DCP_RANK
++    else:
++        column_offsets = tl.arange(0, BLOCK_N)
+     first_head = kv_head * GROUP_SIZE
+     head_mask = head_offsets[:, None] < GROUP_SIZE
+     # FP16 holds BF16 Q exactly in its normal range.
+@@ -151,40 +235,75 @@ def _qsa_nvfp4_splitk_kernel(
+ 
+     k_head_ptr = k_cache_ptr + kv_head * stride_kv_head
+     v_head_ptr = v_cache_ptr + kv_head * stride_kv_head
+-    for tile in range(split_id, tl.cdiv(valid_count, BLOCK_N), NUM_SPLITS):
+-        selected_token = qsa_selected_tokens(
+-            block_ids_ptr + row * stride_block_ids_row,
+-            position,
+-            tile * BLOCK_N + column_offsets,
+-            BLOCK_TOPK,
+-            COMPRESS_RATIO,
+-        )
+-        safe_token = tl.maximum(selected_token, 0)
+-        selected_page = safe_token // PAGE_SIZE
+-        valid = (
+-            (request >= 0)
+-            & (request < num_requests)
+-            & (selected_token >= 0)
+-            & (selected_page < PAGE_TABLE_WIDTH)
+-        )
+-        physical_page = tl.load(
+-            block_table_ptr
+-            + safe_request * stride_table_req
+-            + tl.minimum(selected_page, PAGE_TABLE_WIDTH - 1),
+-            mask=valid,
+-            other=-1,
+-        )
+-        valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
++    for tile in range(split_id, tl.cdiv(selection_extent, BLOCK_N), NUM_SPLITS):
++        columns = tile * BLOCK_N + column_offsets
++        if PHYSICAL_SLOTS:
++            # The resolver stores rank-local slots. Reuse the logical path's
++            # global tile positions to keep the NVFP4 reduction order identical.
++            slot = tl.load(
++                block_ids_ptr + row * stride_block_ids_row + columns // DCP_SIZE,
++                mask=(columns < selection_extent) & (columns % DCP_SIZE == DCP_RANK),
++                other=-1,
++            )
++            safe_slot = tl.maximum(slot, 0)
++            physical_page = safe_slot // PHYSICAL_BLOCK_STRIDE_ROWS
++            page_offset = safe_slot % PHYSICAL_BLOCK_STRIDE_ROWS
++            valid = (
++                (slot >= 0)
++                & (physical_page < num_cache_blocks)
++                & (page_offset < PAGE_SIZE)
++            )
++        else:
++            selected_token = qsa_selected_tokens(
++                block_ids_ptr + row * stride_block_ids_row,
++                position,
++                columns,
++                BLOCK_TOPK,
++                COMPRESS_RATIO,
++            )
++            if DCP_SIZE > 1:
++                selected_token = tl.where(
++                    (selected_token >= 0) & (selected_token % DCP_SIZE == DCP_RANK),
++                    selected_token // DCP_SIZE,
++                    -1,
++                )
++            safe_token = tl.maximum(selected_token, 0)
++            selected_page = safe_token // PAGE_SIZE
++            page_offset = safe_token % PAGE_SIZE
++            valid = (
++                (request >= 0)
++                & (request < num_requests)
++                & (selected_token >= 0)
++                & (selected_page < PAGE_TABLE_WIDTH)
++            )
++            physical_page = tl.load(
++                block_table_ptr
++                + safe_request * stride_table_req
++                + tl.minimum(selected_page, PAGE_TABLE_WIDTH - 1),
++                mask=valid,
++                other=-1,
++            )
++            valid &= (physical_page >= 0) & (physical_page < num_cache_blocks)
+         # int64: the block stride spans every layer of the KV pool.
+         token_offset = (
+             tl.maximum(physical_page, 0).to(tl.int64) * stride_kv_block
+-            + (safe_token % PAGE_SIZE) * stride_kv_token
++            + page_offset * stride_kv_token
+         )
+         key_even, key_odd = _load_qat_rows(k_head_ptr + token_offset, valid, HEAD_DIM)
+         value_even, value_odd = _load_qat_rows(
+             v_head_ptr + token_offset, valid, HEAD_DIM
+         )
++        # Unpack only local NVFP4 rows. Keep the original dot shapes and
++        # mask positions so QK, softmax and PV use the same reduction order.
++        if LOCAL_ROWS:
++            key_even = _repeat_dcp_rows(key_even, DCP_SIZE)
++            key_odd = _repeat_dcp_rows(key_odd, DCP_SIZE)
+         scores = tl.dot(query_even, key_even.T) + tl.dot(query_odd, key_odd.T)
++        if LOCAL_ROWS:
++            owned = tl.arange(0, DCP_SIZE) == DCP_RANK
++            valid = tl.reshape(valid[:, None] & owned[None, :], (BLOCK_N,))
++            value_even = _repeat_dcp_rows(value_even, DCP_SIZE)
++            value_odd = _repeat_dcp_rows(value_odd, DCP_SIZE)
+         scores = tl.where(valid[None, :], scores * score_scale, -1.0e20)
+         next_max = tl.maximum(max_value, tl.max(scores, axis=1))
+         alpha = tl.math.exp2(max_value - next_max)
+@@ -202,7 +321,26 @@ def _qsa_nvfp4_splitk_kernel(
+     output_even = tl.where(has_values[:, None], acc_even * inv_normalizer[:, None], 0.0)
+     output_odd = tl.where(has_values[:, None], acc_odd * inv_normalizer[:, None], 0.0)
+     dim_offsets = tl.arange(0, HEAD_DIM)
+-    if NUM_SPLITS == 1:
++    if RETURN_LSE:
++        head = first_head + head_offsets
++        tl.store(
++            output_ptr
++            + row * stride_output_row
++            + head[:, None] * stride_output_head
++            + dim_offsets[None, :],
++            tl.reshape(tl.join(output_even, output_odd), (BLOCK_M, HEAD_DIM)),
++            mask=head_mask,
++        )
++        tl.store(
++            output_lse_ptr + row * NUM_QUERY_HEADS + head,
++            tl.where(
++                has_values,
++                max_value + tl.math.log2(tl.maximum(normalizer, 1.0e-20)),
++                -float("inf"),
++            ),
++            mask=head_offsets < GROUP_SIZE,
++        )
++    elif NUM_SPLITS == 1:
+         # BF16 attention-output rounding before the FP32 gate, as the merge.
+         normalized_output = tl.reshape(
+             tl.join(
+@@ -273,6 +411,15 @@ def _launch_config(
+     )
+ 
+ 
++def _physical_selection_width(width: int, compress_ratio: int, dcp_size: int) -> int:
++    if dcp_size > 1:
++        # All ranks reserve a slot for the open group, whose final column
++        # is never visible until it becomes a complete compression group.
++        width = width * dcp_size - 1
++    assert width % compress_ratio == compress_ratio - 1
++    return width
++
++
+ def _launch(
+     q,
+     k,
+@@ -286,6 +433,10 @@ def _launch(
+     gate,
+     config: tuple[int, int],
+     warmup: bool = False,
++    physical_slots: bool = False,
++    dcp_size: int = 1,
++    dcp_rank: int = 0,
++    output_lse=None,
+ ) -> None:
+     """Run (or, with TritonWarmupTensor inputs and `warmup`, only compile) the
+     split-K kernel and its merge."""
+@@ -309,6 +460,23 @@ def _launch(
+         return functools.partial(kernel.warmup, grid=grid) if warmup else kernel[grid]
+ 
+     use_pdl = NUM_SPLITS > 1 and current_platform.is_arch_support_pdl()
++    block_topk = block_ids.shape[1]
++    if physical_slots:
++        block_topk = _physical_selection_width(
++            block_ids.shape[1], compress_ratio, dcp_size
++        ) // compress_ratio
++    # Pipeline more loads for a small SM120 DCP batch. Larger batches
++    # benefit from the lower shared memory footprint of two stages.
++    small_dcp = (
++        output_lse is not None
++        and dcp_size == compress_ratio == 4
++        and BLOCK_N == 32
++        and block_topk == 512
++        and num_kv_heads == 2
++        and GROUP_SIZE == 8
++        and HEAD_DIM == 256
++        and num_rows <= 64
++    )
+     launcher(_qsa_nvfp4_splitk_kernel, (num_rows, num_kv_heads, NUM_SPLITS))(
+         q,
+         k,
+@@ -321,6 +489,7 @@ def _launch(
+         partial_lse,
+         out,
+         gate,
++        out if output_lse is None else output_lse,
+         HEAD_DIM**-0.5,
+         q.stride(0),
+         q.stride(1),
+@@ -334,8 +503,13 @@ def _launch(
+         num_rows,
+         k.shape[0],
+         table.shape[0],
+-        BLOCK_TOPK=block_ids.shape[1],
++        BLOCK_TOPK=block_topk,
+         COMPRESS_RATIO=compress_ratio,
++        PHYSICAL_SLOTS=physical_slots,
++        PHYSICAL_BLOCK_STRIDE_ROWS=k.stride(0) // k.stride(1) if physical_slots else 0,
++        DCP_SIZE=dcp_size,
++        DCP_RANK=dcp_rank,
++        RETURN_LSE=output_lse is not None,
+         PAGE_SIZE=k.shape[1],
+         PAGE_TABLE_WIDTH=table.shape[1],
+         GROUP_SIZE=GROUP_SIZE,
+@@ -345,7 +519,7 @@ def _launch(
+         BLOCK_M=triton.next_power_of_2(GROUP_SIZE),
+         BLOCK_N=BLOCK_N,
+         num_warps=_NUM_WARPS,
+-        num_stages=2,
++        num_stages=5 if small_dcp else 2,
+         maxnreg=_SPLIT_MAX_REGISTERS if NUM_SPLITS > 1 else None,
+         launch_pdl=use_pdl,
+     )
+@@ -381,14 +555,29 @@ def qsa_nvfp4_triton(
+     compress_ratio: int,
+     out: torch.Tensor,
+     gate: torch.Tensor,
++    *,
++    physical_slots: bool = False,
++    dcp_size: int = 1,
++    dcp_rank: int = 0,
++    output_lse: torch.Tensor | None = None,
+ ) -> None:
+-    """NVFP4 QSA paged attention with the Triton split-K kernel."""
++    """Attend to logical QSA blocks or to HiSparse's resolved physical slots."""
+     assert k.stride() == v.stride() and k.stride(3) == 1
+-    assert positions.dtype == torch.int64
++    assert positions.dtype == torch.int64 and positions.stride(0) == 1
++    if physical_slots:
++        assert k.stride(0) % k.stride(1) == 0
++        selection_width = _physical_selection_width(
++            block_ids.shape[1], compress_ratio, dcp_size
++        )
++    else:
++        selection_width = qsa_selection_width(block_ids.shape[1], compress_ratio)
+     if not q.shape[0]:
+         return
+-    selection_width = qsa_selection_width(block_ids.shape[1], compress_ratio)
+     config = _launch_config(q.shape[0], k.shape[2], selection_width)
++    if output_lse is not None:
++        # Export a normalized partial and its base-2 LSE before applying gates.
++        assert output_lse.shape == q.shape[:2] and output_lse.is_contiguous()
++        config = (config[0], 1)
+     gate = gate.view_as(q)
+     _launch(
+         q,
+@@ -402,6 +591,10 @@ def qsa_nvfp4_triton(
+         out,
+         gate,
+         config,
++        physical_slots=physical_slots,
++        dcp_size=dcp_size,
++        dcp_rank=dcp_rank,
++        output_lse=output_lse,
+     )
+ 
+ 
+diff --git a/vllm/models/qwen4_exp/nvidia/qsa.py b/vllm/models/qwen4_exp/nvidia/qsa.py
+index f92fa9d..4050fbe 100644
+--- a/vllm/models/qwen4_exp/nvidia/qsa.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa.py
+@@ -17,7 +17,7 @@ from vllm import _custom_ops as ops
+ from vllm.compilation.breakable_cudagraph import eager_break_during_capture
+ from vllm.config import VllmConfig, get_current_vllm_config_or_none
+ from vllm.config.cache import CacheDType
+-from vllm.distributed import get_tensor_model_parallel_world_size
++from vllm.distributed import get_dcp_group, get_tensor_model_parallel_world_size
+ from vllm.forward_context import get_forward_context
+ from vllm.model_executor.layers.attention.attention import (
+     set_default_quant_scales,
+@@ -38,6 +38,7 @@ from vllm.model_executor.models.utils import (
+     WeightsMapper,
+ )
+ from vllm.platforms import current_platform
++from vllm.v1.attention.ops.dcp import CPTritonContext, cp_lse_ag_out_rs
+ from vllm.triton_utils import triton
+ from vllm.utils.math_utils import cdiv
+ from vllm.utils.torch_utils import (
+@@ -74,7 +75,12 @@ from .ops.qsa_flashinfer import (
+     is_flashinfer_qsa_supported,
+     qsa_sparse_paged_prefill,
+ )
+-from .ops.qsa_indexer import _TOPK_WORKSPACE_BYTES
++from .ops.qsa_indexer import (
++    _DCP_MAX_CHUNK_ROWS,
++    _TOPK_WORKSPACE_BYTES,
++    dcp_logits_bytes,
++    qsa_prefill_logits_width,
++)
+ from .ops.qsa_nvfp4 import (
+     QSAPrimTSMetadata,
+     build_qsa_nvfp4_primts_metadata,
+@@ -83,7 +89,7 @@ from .ops.qsa_nvfp4 import (
+     qsa_nvfp4_primts_attention,
+     qsa_store_nvfp4_cache,
+ )
+-from .ops.qsa_nvfp4_triton import qsa_nvfp4_triton
++from .ops.qsa_nvfp4_triton import gather_nvfp4_resident_rows, qsa_nvfp4_triton
+ from .qsa_hisparse import (
+     Qwen4ExpQSAHiSparseMetadata,
+     Qwen4ExpQSAHiSparseMetadataBuilder,
+@@ -204,7 +210,9 @@ class Qwen4ExpQSANvidiaMetadataBuilder(
+         device: torch.device,
+     ) -> None:
+         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+-        self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
++        self._init_reorder_batch_threshold(
++            1, supports_spec_as_decode=True, supports_dcp_with_varlen=True
++        )
+         text_config = vllm_config.model_config.hf_text_config
+         self.block_size = text_config.indexer_compress_ratio
+         block_topk = text_config.indexer_budget // self.block_size
+@@ -422,6 +430,8 @@ class Qwen4ExpQSAImpl(
+     """Run paged sparse GQA with the QSA Triton kernel, or FlashInfer for
+     prefill rows on Blackwell."""
+ 
++    can_return_lse_for_decode = True
++
+     def __init__(
+         self,
+         num_heads: int,
+@@ -431,10 +441,13 @@ class Qwen4ExpQSAImpl(
+         kv_cache_dtype: str,
+         index_group: HiSparseMLAIndexGroup | None = None,
+     ) -> None:
+-        if self.dcp_world_size != 1:
++        if self.dcp_world_size != 1 and (
++            self.dcp_world_size != 4 or kv_cache_dtype != "nvfp4"
++        ):
+             raise NotImplementedError(
+-                "Qwen4Exp QSA does not support decode context parallelism"
++                "Qwen4Exp QSA DCP requires four ranks and NVFP4 KV"
+             )
++        self.dcp_combine_ctx = CPTritonContext() if self.dcp_world_size > 1 else None
+         if kv_cache_dtype not in ("auto", "bfloat16", "fp8", "fp8_e4m3", "nvfp4"):
+             raise NotImplementedError(
+                 "Qwen4Exp QSA requires a BF16, FP8-e4m3 or NVFP4 main KV cache"
+@@ -455,14 +468,20 @@ class Qwen4ExpQSAImpl(
+             nvfp4_kv_cache_full_dim(head_size) if self.is_nvfp4 else head_size
+         )
+         self.index_group = index_group
++        if (
++            self.is_nvfp4
++            and index_group is not None
++            and not current_platform.is_device_capability(120)
++        ):
++            raise NotImplementedError("QSA NVFP4 HiSparse requires SM120")
+         if self.is_nvfp4 and index_group is not None:
+-            raise NotImplementedError("QSA NVFP4 does not support HiSparse")
++            index_group.cache(0).runtime.gather_resident_rows = gather_nvfp4_resident_rows
+ 
+     def kv_view(self, rows: torch.Tensor) -> torch.Tensor:
+         """View `[blocks, block_size, row_width]` rows as this impl's KV cache."""
+-        return rows.unflatten(-1, (self.num_kv_heads, 2 * self.head_size)).transpose(
+-            1, 2
+-        )
++        return rows.unflatten(
++            -1, (self.num_kv_heads, 2 * self.cache_head_size)
++        ).transpose(1, 2)
+ 
+     def do_kv_cache_update(
+         self,
+@@ -518,7 +537,13 @@ class Qwen4ExpQSAImpl(
+         token_to_req = token_to_req[:num_tokens]
+         out = output[:num_tokens]
+         output_gate = output_gate[:num_tokens]
+-        if self.is_nvfp4:
++        if self.dcp_world_size > 1 and self.index_group is None:
++            self.attend(
++                layer, query, kv_cache, block_indices, attn_metadata.block_table,
++                token_to_req, use_prefill_config, out, output_gate, positions=positions,
++            )
++            return output
++        if self.is_nvfp4 and self.index_group is None:
+             nvidia_metadata = cast(Qwen4ExpQSANvidiaMetadata, attn_metadata)
+             key_cache, value_cache = kv_cache.transpose(1, 2).split(
+                 self.cache_head_size, dim=-1
+@@ -677,7 +702,43 @@ class Qwen4ExpQSAImpl(
+     ) -> None:
+         if query.shape[0] == 0:
+             return
+-        key_cache, value_cache = kv_cache.transpose(1, 2).split(self.head_size, dim=-1)
++        key_cache, value_cache = kv_cache.transpose(1, 2).split(
++            self.cache_head_size, dim=-1
++        )
++        if self.is_nvfp4:
++            assert positions is not None
++            if self.dcp_world_size > 1:
++                group = get_dcp_group()
++                all_queries = group.all_gather(query.contiguous(), dim=1)
++                partial = torch.empty_like(all_queries, dtype=torch.float32)
++                lse = torch.empty(all_queries.shape[:2], dtype=torch.float32, device=query.device)
++                qsa_nvfp4_triton(
++                    all_queries, key_cache, value_cache, selected_indices, block_table,
++                    token_to_req, positions, layer.indexer.compress_ratio, partial, partial,
++                    physical_slots=valid_counts is not None,
++                    dcp_size=self.dcp_world_size, dcp_rank=self.dcp_rank, output_lse=lse,
++                )
++                assert self.dcp_combine_ctx is not None
++                merged = cp_lse_ag_out_rs(
++                    partial, lse, group, ctx=self.dcp_combine_ctx, is_lse_base_on_e=False,
++                )
++                normalized = merged.to(output.dtype).float()
++                output.copy_(normalized * torch.sigmoid(output_gate.view_as(output).float()))
++                return
++            qsa_nvfp4_triton(
++                query,
++                key_cache,
++                value_cache,
++                selected_indices,
++                block_table,
++                token_to_req,
++                positions,
++                layer.indexer.compress_ratio,
++                output,
++                output_gate,
++                physical_slots=valid_counts is not None,
++            )
++            return
+         k_scale = v_scale = None
+         if self.kv_cache_dtype in ("fp8", "fp8_e4m3"):
+             # The cache is allocated as uint8; on sm_89+ reinterpret the e4m3
+@@ -722,7 +783,7 @@ class Qwen4ExpQSAImpl(
+ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+     """Merged Qwen full-attention owner with a QSA indexer branch."""
+ 
+-    supports_dcp = False
++    supports_dcp = True
+ 
+     def __init__(
+         self,
+@@ -768,9 +829,13 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+         if getattr(quant_config, "kv_cache_scheme", None) is not None:
+             raise NotImplementedError("Qwen4Exp QSA does not support KV quantization")
+         parallel_config = vllm_config.parallel_config
++        replicate_dcp_kv = model_config.qwen4_replicates_dcp_kv(parallel_config)
+         if (
+             parallel_config.prefill_context_parallel_size > 1
+-            or parallel_config.decode_context_parallel_size > 1
++            or (
++                parallel_config.decode_context_parallel_size > 1
++                and (not replicate_dcp_kv or cache_config.cache_dtype != "nvfp4")
++            )
+         ):
+             raise NotImplementedError(
+                 "Qwen4Exp QSA does not support context parallelism"
+@@ -796,7 +861,11 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+                 raise ValueError("QSA KV heads must be divisible by TP size")
+         elif tp_size % self.total_num_kv_heads:
+             raise ValueError("TP size must be divisible by replicated QSA KV heads")
+-        self.num_kv_heads = max(1, self.total_num_kv_heads // tp_size)
++        self.num_kv_heads = (
++            self.total_num_kv_heads
++            if replicate_dcp_kv
++            else max(1, self.total_num_kv_heads // tp_size)
++        )
+         self.head_dim = int(config.head_dim or self.hidden_size // self.total_num_heads)
+         self.q_size = self.num_heads * self.head_dim
+         self.kv_size = self.num_kv_heads * self.head_dim
+@@ -813,6 +882,7 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+             bias=False,
+             quant_config=model.without_modelopt_fp4(quant_config),
+             prefix=f"{prefix}.qkv_proj",
++            replicate_kv_heads=replicate_dcp_kv,
+         )
+         self.o_proj = RowParallelLinear(
+             self.total_num_heads * self.head_dim,
+@@ -869,16 +939,26 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+         self.kv_cache = torch.tensor([])
+         set_default_quant_scales(self, register_buffer=True)
+ 
++        cache_head_size = (
++            nvfp4_kv_cache_full_dim(self.head_dim)
++            if self.kv_cache_dtype == "nvfp4"
++            else self.head_dim
++        )
+         index_group = build_qsa_hisparse_index_group(
+             vllm_config,
+             config.indexer_budget // config.indexer_compress_ratio,
+             config.indexer_compress_ratio,
+-            row_width=self.num_kv_heads * 2 * self.head_dim,
++            row_width=self.num_kv_heads * 2 * cache_head_size,
+             kv_cache_dtype=self.kv_cache_dtype,
+             device=topk_indices_buffer.device,
+         )
+         self.index_group = index_group
+         self.hisparse_cache = index_group.cache(0) if index_group else None
++        if self.hisparse_cache is not None and self.kv_cache_dtype == "nvfp4":
++            self.hisparse_cache.runtime.prefill_staging_context_tokens = cdiv(
++                vllm_config.model_config.max_model_len,
++                parallel_config.decode_context_parallel_size,
++            )
+         self.attn_backend = (
+             Qwen4ExpQSAHiSparseBackend if index_group else Qwen4ExpQSABackend
+         )
+@@ -986,7 +1066,10 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+             dtype=self.kv_cache_torch_dtype,
+             kv_quant_mode=get_kv_quant_mode(self.kv_cache_dtype),
+             cache_role=SparseCacheRole.SPARSE,
+-            topk_buffer_width=self.indexer.output_width,
++            topk_buffer_width=cdiv(
++                self.indexer.output_width,
++                vllm_config.parallel_config.decode_context_parallel_size,
++            ),
+             is_index_group_leader=True,
+             state_content_bytes=(
+                 2 * self.impl.cache_head_size if self.impl.is_nvfp4 else None
+@@ -1030,7 +1113,22 @@ class Qwen4ExpQSAAttention(Qwen3NextAttention, AttentionLayerBase):
+                 columns = cdiv(cfg.model_config.max_model_len, block_size) * cdiv(
+                     block_size, self.indexer.compress_ratio
+                 )
+-                logits_bytes = max(logits_bytes, decode_tokens * columns * 4)
++                merge_bytes = 0
++                if self.indexer.dcp_size > 1:
++                    rows = cfg.scheduler_config.max_num_batched_tokens
++                    width = qsa_prefill_logits_width(
++                        cfg.model_config.max_model_len,
++                        self.indexer.compress_ratio * self.indexer.dcp_size,
++                        columns,
++                    )
++                    logits_bytes = dcp_logits_bytes(rows, width, logits_bytes)
++                    # Include local and gathered candidates in the profiler's
++                    # peak. Keep the global column bound for padded decode pages.
++                    merge_rows = max(decode_tokens, min(rows, _DCP_MAX_CHUNK_ROWS))
++                    merge_bytes = (
++                        merge_rows * self.block_topk * 8 * (1 + self.indexer.dcp_size)
++                    )
++                logits_bytes = max(logits_bytes, decode_tokens * columns * 4) + merge_bytes
+                 if self.flashinfer_qsa_supported:
+                     logits_bytes += get_workspace_size(
+                         cfg.scheduler_config.max_num_batched_tokens,
+diff --git a/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py b/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
+index a3a63a8..bb6d177 100644
+--- a/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa_hisparse.py
+@@ -4,21 +4,28 @@
+ 
+ from collections.abc import Callable
+ from dataclasses import dataclass
++from functools import cached_property
+ from typing import TYPE_CHECKING
+ 
+ import torch
+ 
+ from vllm.config import VllmConfig
++from vllm.distributed import get_dcp_group
+ from vllm.platforms import current_platform
+ from vllm.triton_utils import tl, triton
++from vllm.utils.math_utils import cdiv
+ from vllm.v1.attention.backend import CommonAttentionMetadata
+ from vllm.v1.attention.backends.mla.index_group import (
+     HiSparseMLAIndexGroup,
+     SparseMLAIndexGroupBuilder,
+     get_sparse_mla_index_group_max_rows,
+ )
+-from vllm.v1.attention.backends.utils import split_decodes_and_prefills
++from vllm.v1.attention.backends.utils import (
++    get_dcp_local_seq_lens,
++    split_decodes_and_prefills,
++)
+ from vllm.v1.hisparse.runtime import (
++    HiSparseCacheHandle,
+     HiSparsePrefillStagingPlan,
+     build_hisparse_prefill_staging_plan,
+     hisparse_staging_block_capacity,
+@@ -48,30 +55,40 @@ def _expand_qsa_indices_kernel(
+     BLOCK_TOPK: tl.constexpr,
+     COMPRESS_RATIO: tl.constexpr,
+     COLUMN_BLOCK: tl.constexpr,
++    DCP_SIZE: tl.constexpr,
++    DCP_RANK: tl.constexpr,
+     launch_pdl: tl.constexpr = False,
+ ) -> None:
+-    OUTPUT_WIDTH: tl.constexpr = BLOCK_TOPK * COMPRESS_RATIO + COMPRESS_RATIO - 1
++    tl.static_assert(COMPRESS_RATIO % DCP_SIZE == 0)
++    OUTPUT_WIDTH: tl.constexpr = tl.cdiv(
++        BLOCK_TOPK * COMPRESS_RATIO + COMPRESS_RATIO - 1, DCP_SIZE
++    )
+     row = tl.program_id(0)
+     columns = tl.program_id(1) * COLUMN_BLOCK + tl.arange(0, COLUMN_BLOCK)
+     if launch_pdl:
+         tl.extra.cuda.gdc_wait()
+     query_position = tl.load(query_positions_ptr + row)
++    # Complete compression groups start on a DCP boundary. Read only this
++    # rank's columns, including its share of an incomplete causal tail.
+     token = qsa_selected_tokens(
+         block_indices_ptr + row * stride_blocks_row,
+         query_position,
+-        columns,
++        columns * DCP_SIZE + DCP_RANK,
+         BLOCK_TOPK,
+         COMPRESS_RATIO,
+     )
++    if DCP_SIZE > 1:
++        token = tl.where(token >= 0, token // DCP_SIZE, -1)
+     tl.store(
+         output_ptr + row * stride_output_row + columns,
+         token,
+         mask=columns < OUTPUT_WIDTH,
+     )
+     if valid_counts_ptr is not None and tl.program_id(1) == 0:
++        count = qsa_selection_count(query_position, BLOCK_TOPK, COMPRESS_RATIO)
+         tl.store(
+             valid_counts_ptr + row * stride_counts_row,
+-            qsa_selection_count(query_position, BLOCK_TOPK, COMPRESS_RATIO),
++            (count + DCP_SIZE - 1 - DCP_RANK) // DCP_SIZE,
+         )
+     if launch_pdl:
+         tl.extra.cuda.gdc_launch_dependents()
+@@ -84,10 +101,12 @@ def expand_qsa_block_indices(
+     out: torch.Tensor,
+     *,
+     valid_counts_out: torch.Tensor | None = None,
++    dcp_size: int = 1,
++    dcp_rank: int = 0,
+ ) -> None:
+     """Expand compressed blocks and open-group causal tail for HiSparse / FlashInfer."""
+     block_topk = block_indices.shape[1]
+-    output_width = qsa_selection_width(block_topk, compress_ratio)
++    output_width = cdiv(qsa_selection_width(block_topk, compress_ratio), dcp_size)
+     assert block_indices.shape == (query_positions.numel(), block_topk)
+     assert block_indices.stride(1) == 1 and out.stride(1) == 1
+     assert out.shape == (block_indices.shape[0], output_width)
+@@ -106,11 +125,107 @@ def expand_qsa_block_indices(
+         BLOCK_TOPK=block_topk,
+         COMPRESS_RATIO=compress_ratio,
+         COLUMN_BLOCK=column_block,
++        DCP_SIZE=dcp_size,
++        DCP_RANK=dcp_rank,
+         launch_pdl=current_platform.is_arch_support_pdl(),
+         num_warps=4,
+     )
+ 
+ 
++@triton.jit(
++    do_not_specialize=[
++        "num_requests", "first_request", "num_pages", "num_rows", "num_slots", "padded_slots",
++    ]
++)
++def _compact_qsa_sources_kernel(
++    slots_ptr, requests_ptr, table_ptr, host_ptr, gpu_ptr, miss_ptr,
++    owners_ptr, selected_host_ptr, selected_gpu_ptr, selected_miss_ptr,
++    stride_table, num_requests, first_request, num_pages, num_rows,
++    num_slots, padded_slots,
++    WIDTH: tl.constexpr, PAGE: tl.constexpr, TILE: tl.constexpr,
++):
++    i = tl.program_id(0) * TILE + tl.arange(0, TILE)
++    keep = i < num_slots
++    request = tl.load(requests_ptr + i // WIDTH, mask=keep, other=-1) - first_request
++    token = tl.load(slots_ptr + i, mask=keep, other=-1)
++    page = tl.maximum(token, 0) // PAGE
++    valid = (request >= 0) & (request < num_requests) & (token >= 0)
++    mapped = tl.load(
++        table_ptr + request * stride_table + page,
++        mask=valid & (page < num_pages), other=0,
++    )
++    src = mapped * PAGE + tl.maximum(token, 0) % PAGE
++    valid = (mapped > 0) & (src < num_rows)
++    # The remap reserves page 0 for padding. One column copies each
++    # distinct source row, including when requests share a prefix page.
++    empty = tl.full((TILE,), -1, tl.int32)
++    prev = tl.atomic_cas(owners_ptr + tl.where(valid, src, 0), empty, i, sem="relaxed")
++    unique = valid & (prev == -1)
++    slot = tl.where(prev == -1, i, prev)
++    tl.store(slots_ptr + i, tl.where(valid, slot, -1), mask=keep)
++    host = tl.load(host_ptr + src, mask=unique, other=-1)
++    gpu = tl.load(gpu_ptr + src, mask=unique, other=-1)
++    miss = tl.load(miss_ptr + src, mask=unique, other=0)
++    tl.store(selected_host_ptr + i, host, mask=i < padded_slots)
++    tl.store(selected_gpu_ptr + i, gpu, mask=i < padded_slots)
++    tl.store(selected_miss_ptr + i, miss, mask=i < padded_slots)
++
++
++def _compact_qsa_sources(
++    plan: HiSparsePrefillStagingPlan, slots: torch.Tensor, requests: torch.Tensor
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Rewrite logical columns in place, without a data-dependent allocation."""
++    table = plan.block_table
++    page = plan.block_size
++    padded = cdiv(slots.numel(), page) * page
++    assert plan.gpu_row_ids is not None and padded <= plan.row_ids.numel()
++    assert slots.is_contiguous() and slots.shape[0] <= requests.numel()
++    assert requests.stride(0) == table.stride(1) == 1
++    owners = torch.full_like(plan.row_ids, -1)
++    host, gpu, miss = slots.new_empty((3, 1, padded)).unbind()
++    tile = 256
++    _compact_qsa_sources_kernel[(cdiv(padded, tile),)](
++        slots, requests, table, plan.row_ids, plan.gpu_row_ids, plan.miss_mask,
++        owners, host, gpu, miss,
++        table.stride(0), table.shape[0], plan.first_request, table.shape[1],
++        plan.row_ids.numel(), slots.numel(), padded,
++        WIDTH=slots.shape[1], PAGE=page, TILE=tile,
++    )
++    return host, gpu, miss
++
++
++def _stage_selected_nvfp4(
++    cache: HiSparseCacheHandle,
++    plan: HiSparsePrefillStagingPlan,
++    requests: torch.Tensor,
++    positions: torch.Tensor,
++    indices: torch.Tensor,
++    dcp_rank: int,
++    source: torch.Tensor,
++) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
++    """Stage only the packed rows addressed by a short DCP4 suffix."""
++    assert cache.view is not None
++    cache.ensure_prefill_gpu_sources(plan)
++    # One local row per complete compression group, plus the causal tail.
++    slots = plan.row_ids.new_empty((indices.shape[0], indices.shape[1] + 1))
++    counts = slots.new_empty((slots.shape[0],))
++    expand_qsa_block_indices(
++        indices, positions, 4, slots,
++        valid_counts_out=counts, dcp_size=4, dcp_rank=dcp_rank,
++    )
++    host, gpu, miss = _compact_qsa_sources(plan, slots, requests)
++    n = host.numel()
++    width = source.shape[-1]
++    staged = slots.new_empty(
++        (n // plan.block_size, plan.block_size, width), dtype=source.dtype
++    )
++    cache.runtime.gather_resident_rows(cache.view.cache, staged.view(-1, width), gpu[0])
++    cache.runtime.cache_ops.hisparse_gather_plan(
++        source.view(-1, width), staged, host, plan.dst_rows[:, :n], miss,
++    )
++    return staged, slots, counts
++
++
+ def build_qsa_hisparse_index_group(
+     vllm_config: VllmConfig,
+     block_topk: int,
+@@ -124,9 +239,12 @@ def build_qsa_hisparse_index_group(
+     if vllm_config.attention_config.hisparse_config is None:
+         return None
+     max_rows = get_sparse_mla_index_group_max_rows(vllm_config)
++    dcp_size = vllm_config.parallel_config.decode_context_parallel_size
++    if compress_ratio % dcp_size:
++        raise ValueError("QSA compression groups must span whole DCP stripes")
+     logical_topk_indices = torch.empty(
+         max_rows,
+-        qsa_selection_width(block_topk, compress_ratio),
++        cdiv(qsa_selection_width(block_topk, compress_ratio), dcp_size),
+         dtype=torch.int32,
+         device=device,
+     )
+@@ -145,7 +263,25 @@ def build_qsa_hisparse_index_group(
+ 
+ @dataclass
+ class Qwen4ExpQSAHiSparsePrefillMetadata:
+-    host_staging_plan: HiSparsePrefillStagingPlan
++    block_table: torch.Tensor
++    local_lens: torch.Tensor
++    block_size: int
++    block_capacity: int
++    first_request: int
++    host_blocks: int | None
++
++    @cached_property
++    def host_staging_plan(self) -> HiSparsePrefillStagingPlan:
++        # The connector publishes residency after metadata construction.
++        # Resident batches read the block table directly and need no remap.
++        return build_hisparse_prefill_staging_plan(
++            self.block_table,
++            self.local_lens,
++            self.block_size,
++            self.block_capacity,
++            self.first_request,
++            host_blocks=self.host_blocks,
++        )
+ 
+ 
+ @dataclass(kw_only=True)
+@@ -172,7 +308,11 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
+         device: torch.device,
+     ) -> None:
+         super().__init__(kv_cache_spec, layer_names, vllm_config, device)
+-        self._init_reorder_batch_threshold(1, supports_spec_as_decode=True)
++        # DCP expands QSA selections into rank-local rows. Keep MTP
++        # verification on that path instead of staging a prefill for it.
++        self._init_reorder_batch_threshold(
++            1, supports_spec_as_decode=True, supports_dcp_with_varlen=True
++        )
+         self.token_to_req_buffer = torch.empty(
+             vllm_config.scheduler_config.max_num_batched_tokens,
+             dtype=torch.int32,
+@@ -194,16 +334,29 @@ class Qwen4ExpQSAHiSparseMetadataBuilder(Qwen4ExpQSAMetadataBuilder):
+         if num_prefills:
+             seq_lens_cpu = common_attn_metadata.seq_lens_cpu_upper_bound
+             assert seq_lens_cpu is not None
++            local_lens = common_attn_metadata.seq_lens[num_decodes:]
++            local_upper = seq_lens_cpu[num_decodes:]
++            dcp_size = self.vllm_config.parallel_config.decode_context_parallel_size
++            host_blocks = None
++            if dcp_size > 1:
++                rank = get_dcp_group().rank_in_group
++                local_lens = get_dcp_local_seq_lens(local_lens, dcp_size, rank, 1)
++                local_upper = get_dcp_local_seq_lens(local_upper, dcp_size, rank, 1)
++            # Every distinct page, including block zero, belongs to the
++            # same host pool. Read the live binding after cache setup.
++            layers = self.vllm_config.compilation_config.static_forward_context
++            cache = getattr(layers.get(self.layer_names[0]), "hisparse_cache", None)
++            if cache is not None:
++                host = getattr(cache.runtime, "host_cache", None)
++                if host is not None:
++                    host_blocks = host.shape[0] // block_size
+             prefill = Qwen4ExpQSAHiSparsePrefillMetadata(
+-                build_hisparse_prefill_staging_plan(
+-                    common_attn_metadata.block_table_tensor[num_decodes:],
+-                    common_attn_metadata.seq_lens[num_decodes:],
+-                    block_size,
+-                    hisparse_staging_block_capacity(
+-                        seq_lens_cpu[num_decodes:], block_size
+-                    ),
+-                    first_request=num_decodes,
+-                )
++                common_attn_metadata.block_table_tensor[num_decodes:],
++                local_lens,
++                block_size,
++                hisparse_staging_block_capacity(local_upper, block_size),
++                first_request=num_decodes,
++                host_blocks=host_blocks,
+             )
+         return Qwen4ExpQSAHiSparseMetadata(
+             **vars(metadata),
+@@ -262,6 +415,8 @@ def run_hisparse_qsa_attention(
+             positions[:num_decode_tokens],
+             layer.indexer.compress_ratio,
+             logical,
++            dcp_size=impl.dcp_world_size,
++            dcp_rank=impl.dcp_rank,
+         )
+         group.set_logical_topk_ready(0)
+         physical, valid_counts = group.convert_logical_to_physical_topk(
+@@ -281,24 +436,50 @@ def run_hisparse_qsa_attention(
+             use_prefill_config,
+             out[:num_decode_tokens],
+             output_gate[:num_decode_tokens],
++            positions=positions[:num_decode_tokens] if impl.is_nvfp4 else None,
+             valid_counts=valid_counts,
+         )
+     if num_decode_tokens < num_tokens:
+         host_rows = cache.runtime.host_cache.view(
+             -1, metadata.block_size, cache.runtime.row_width
+         )
+-        staged_cache, block_table, req_ids = group.stage_prefill_rows(
+-            0, host_rows, metadata
+-        )
++        assert metadata.prefill is not None
++        plan = metadata.prefill.host_staging_plan
++        indices = block_indices[num_decode_tokens:]
++        prefill_positions = positions[num_decode_tokens:]
++        counts = None
++        dcp4 = impl.is_nvfp4 and impl.dcp_world_size == 4
++        max_rows = indices.shape[0] * (indices.shape[1] + 1)
++        max_pages = cdiv(max_rows, plan.block_size)
++        # Keep the shared full-page gather for bulk prefill. The row plan
++        # pays for itself when even disjoint selections halve the payload.
++        if (
++            dcp4
++            and layer.indexer.compress_ratio == 4
++            and cache.view is not None
++            and cache.block_table is not None
++            and cache.view.block_size == plan.block_size
++            and 2 * max_pages * plan.block_size <= plan.row_ids.numel()
++        ):
++            block_table = plan.block_table
++            req_ids = metadata.req_id_per_token[num_decode_tokens:]
++            staged_cache, indices, counts = _stage_selected_nvfp4(
++                cache, plan, req_ids, prefill_positions, indices, impl.dcp_rank, host_rows
++            )
++        else:
++            staged_cache, block_table, req_ids = group.stage_prefill_rows(
++                0, host_rows, metadata
++            )
+         impl.attend(
+             layer,
+             query[num_decode_tokens:],
+             kv_view(staged_cache),
+-            block_indices[num_decode_tokens:],
++            indices,
+             block_table,
+             req_ids,
+             use_prefill_config,
+             out[num_decode_tokens:],
+             output_gate[num_decode_tokens:],
+-            positions=positions[num_decode_tokens:],
++            positions=prefill_positions,
++            valid_counts=counts,
+         )
+diff --git a/vllm/models/qwen4_exp/nvidia/qsa_indexer.py b/vllm/models/qwen4_exp/nvidia/qsa_indexer.py
+index be74795..17dfe46 100644
+--- a/vllm/models/qwen4_exp/nvidia/qsa_indexer.py
++++ b/vllm/models/qwen4_exp/nvidia/qsa_indexer.py
+@@ -124,6 +124,7 @@ class QSAIndexer(nn.Module):
+             use_gvr2_topk,
+         )
+ 
++        self.dcp_size = vllm_config.parallel_config.decode_context_parallel_size
+         self.topk_backend = vllm_config.kernel_config.sparse_indexer_topk_backend
+         if self.topk_backend not in QSA_TOPK_BACKENDS:
+             raise ValueError(
+@@ -426,6 +427,7 @@ class QSAIndexer(nn.Module):
+                 decode_query_len,
+                 block_indices[decode_slice],
+                 self.topk_backend,
++                dcp_size=self.dcp_size,
+             )
+ 
+         # Prefill requests follow the leading decode rows in the reordered batch.
+@@ -444,6 +446,7 @@ class QSAIndexer(nn.Module):
+                 block_indices[prefill_slice],
+                 compressed_metadata.max_seq_len,
+                 self.topk_backend,
++                dcp_size=self.dcp_size,
+             )
+         return out, main_outputs
+ 
+diff --git a/vllm/v1/core/sched/scheduler.py b/vllm/v1/core/sched/scheduler.py
+index 9f3b816..20fad27 100644
+--- a/vllm/v1/core/sched/scheduler.py
++++ b/vllm/v1/core/sched/scheduler.py
+@@ -624,10 +624,25 @@ class Scheduler(SchedulerInterface):
+         ckpt_block_size = (
+             self.hash_block_size if self.mamba_partial_cache_hit else self.block_size
+         )
++        # Qwen4 DCP workers fit their state pages after engine startup.
++        # The scheduler's mamba_block_size can still be the initial hint.
++        # Use the resolved hash span to stop at the last reusable stripe.
++        cache_alignment = block_size
++        if (
++            self.mamba_partial_cache_hit
++            and block_size < self.hash_block_size
++            and self.cache_config.cache_dtype == "nvfp4"
++            and self.vllm_config.model_config.qwen4_replicates_dcp_kv(
++                self.vllm_config.parallel_config
++            )
++            and self.hash_block_size
++            == block_size * self.vllm_config.parallel_config.decode_context_parallel_size
++        ):
++            cache_alignment = self.hash_block_size
+         last_cache_position = get_reusable_prefix_length(
+             request.num_tokens,
+             num_hash_lookahead_tokens=self.num_hash_lookahead_tokens,
+-            alignment_tokens=block_size,
++            alignment_tokens=cache_alignment,
+         )
+ 
+         end = start + num_new_tokens
+diff --git a/vllm/v1/hisparse/binding.py b/vllm/v1/hisparse/binding.py
+index bc92b33..bf5ec78 100644
+--- a/vllm/v1/hisparse/binding.py
++++ b/vllm/v1/hisparse/binding.py
+@@ -124,25 +124,36 @@ def fit_mamba_blocks_to_attention(
+     layer_configs: dict[str, KVCacheLayerConfig],
+     layers: Mapping[str, "AttentionLayerBase"],
+ ) -> dict[str, KVCacheLayerConfig]:
+-    """Shrink prefix-caching Mamba blocks that would grow the scheduler block.
+-
+-    Mamba blocks start at `cache_config.block_size`, which resized attention
+-    specs may no longer use. Rebuilds the Mamba specs at the largest size up to
+-    it that divides the attention blocks' lcm.
+-    """
++    """Fit Mamba checkpoints to the token spans of prefix-cacheable groups."""
+     if not any(isinstance(lc.spec, MambaSpec) for lc in layer_configs.values()):
+         return layer_configs
+     cache_config = vllm_config.cache_config
+     if not cache_config.enable_prefix_caching:
+         return layer_configs
+-    attn_block_sizes = [
+-        lc.spec.block_size
++    attn_specs = [
++        lc.spec
+         for lc in layer_configs.values()
+         if not isinstance(lc.spec, MambaSpec)
+         and lc.manager_cls.prefix_cacheable(lc.manager_config)
+     ]
+-    if not attn_block_sizes:
++    if not attn_specs:
+         return layer_configs
++    # Qwen4 state is not token-sharded. One host KV page spans a stripe
++    # across the DCP ranks, so checkpoints and prefix hashes can share its
++    # logical boundary even when several index pages share one pool block.
++    parallel = vllm_config.parallel_config
++    span = 1
++    if (
++        parallel.decode_context_parallel_size > 1
++        and vllm_config.attention_config.hisparse_config is not None
++        and cache_config.cache_dtype == "nvfp4"
++        and not cache_config.user_specified_block_size
++        and cache_config.prefix_match_unit is None
++        and vllm_config.model_config.qwen4_replicates_dcp_kv(parallel)
++        and all(spec.dcp_sharded for spec in attn_specs)
++    ):
++        span = parallel.decode_context_parallel_size
++    attn_block_sizes = [spec.block_size * span for spec in attn_specs]
+     scheduler_block_size = lcm(*attn_block_sizes)
+     step = lcm(
+         gcd(*attn_block_sizes),
+@@ -152,7 +163,7 @@ def fit_mamba_blocks_to_attention(
+         (
+             size
+             for size in range(
+-                step, min(cache_config.block_size, scheduler_block_size) + 1, step
++                step, min(cache_config.block_size * span, scheduler_block_size) + 1, step
+             )
+             if scheduler_block_size % size == 0
+         ),
+diff --git a/vllm/v1/hisparse/layout.py b/vllm/v1/hisparse/layout.py
+index a2d3530..bd5d201 100644
+--- a/vllm/v1/hisparse/layout.py
++++ b/vllm/v1/hisparse/layout.py
+@@ -120,7 +120,22 @@ def _lay_out_hisparse_groups(
+     )
+     if not block_bytes or vllm_config.cache_config.kv_cache_layout is None:
+         return groups
+-    if _pool_bytes_per_block(vllm_config, groups) == block_bytes:
++    parallel = vllm_config.parallel_config
++    pack_qwen4 = (
++        getattr(vllm_config.model_config, "architecture", None)
++        == "Qwen4MoeForConditionalGeneration"
++        and vllm_config.cache_config.cache_dtype == "nvfp4"
++        and (
++            (
++                parallel.tensor_parallel_size,
++                parallel.data_parallel_size,
++                parallel.decode_context_parallel_size,
++            ) == (1, 1, 1)
++            or vllm_config.model_config.qwen4_replicates_dcp_kv(parallel)
++        )
++        and vllm_config.cache_config.get_resolved_kv_cache_layout().is_block_outermost
++    )
++    if not pack_qwen4 and _pool_bytes_per_block(vllm_config, groups) == block_bytes:
+         return groups
+     other_groups = [
+         group for group in groups if group.role is not KVCacheGroupRole.HISPARSE_INDEXER
+@@ -135,17 +150,52 @@ def _lay_out_hisparse_groups(
+             spread_indexer_pages=True,
+         ),
+     ]
+-    return min(
+-        candidates,
+-        key=lambda groups: (
+-            _pool_bytes_per_block(vllm_config, groups)
+-            * sum(
+-                group.max_allocated_blocks_per_request(vllm_config)
+-                for group in groups
+-                if not group.host_resident
++    def request_bytes(candidate: list[KVCacheGroup]) -> int:
++        blocks = sum(
++            group.max_allocated_blocks_per_request(vllm_config)
++            for group in candidate
++            if not group.host_resident
++        )
++        return _pool_bytes_per_block(vllm_config, candidate) * blocks
++
++    if pack_qwen4:
++        source, indexer = _partition_hisparse_specs(
++            {name: lc.spec for name, lc in sparse_layers.items()}
++        )
++        source_sizes = {spec.page_size_bytes for spec in source.values()}
++        regular_blocks = sum(
++            group.max_allocated_blocks_per_request(vllm_config)
++            for group in regular_groups
++        )
++        if (
++            len(source_sizes) == 1
++            and all(spec.is_index_group_leader for spec in source.values())
++            and regular_blocks
++        ):
++            # Wider pool blocks can hold another indexer page or another QSA
++            # layer. Between those boundaries the same groups need blocks, so
++            # test only the exact packing thresholds.
++            bound = min(map(request_bytes, candidates)) // regular_blocks
++            index_page = sum(spec.page_size_bytes for spec in indexer.values())
++            source_page = next(iter(source_sizes))
++            thresholds = set()
++            for size in (index_page, source_page):
++                thresholds.update(range(cdiv(block_bytes, size) * size, bound + 1, size))
++            candidates.extend(
++                _fill_hisparse_groups(vllm_config, sparse_layers, regular_groups, size)
++                for size in sorted(thresholds)
+             )
+-        ),
+-    )
++    chosen = min(candidates, key=request_bytes)
++    if pack_qwen4:
++        logger.info_once(
++            "Qwen4 TP%d HiSparse page packing: %d candidate layouts, "
++            "%d -> %d GPU bytes per rank per admitted request.",
++            parallel.tensor_parallel_size,
++            len(candidates),
++            request_bytes(groups),
++            request_bytes(chosen),
++        )
++    return chosen
+ 
+ 
+ def get_hisparse_host_pool_bytes(vllm_config: VllmConfig) -> int:
+@@ -228,6 +278,23 @@ def get_hisparse_page_layer_configs(
+     )
+     assert config is not None
+     resident_manager = HiSparseResidentManager.config()
++    sharded_resident = (
++        all(
++            spec.dcp_sharded and not isinstance(spec, MLAAttentionSpec)
++            for spec in source_specs.values()
++        )
++        and vllm_config.parallel_config.decode_context_parallel_size > 1
++        and vllm_config.model_config.qwen4_replicates_dcp_kv(vllm_config.parallel_config)
++    )
++    if sharded_resident:
++        resident_manager = _DCPResidentManager.config(
++            dcp_size=vllm_config.parallel_config.decode_context_parallel_size,
++            writeback_tokens=(
++                vllm_config.scheduler_config.max_num_batched_tokens
++                + vllm_config.num_reprefillable_tokens
++                + vllm_config.num_lookahead_tokens
++            ),
++        )
+     hot_manager = HiSparseHotManager.config(
+         blocks_per_request=cdiv(config.device_buffer_size, gpu_block_size)
+     )
+@@ -235,7 +302,11 @@ def get_hisparse_page_layer_configs(
+     for name, spec in source_specs.items():
+         layer_configs[f"{name}{HISPARSE_RESIDENT_SUFFIX}"] = KVCacheLayerConfig(
+             resident_manager,
+-            HiSparsePageSpec(block_size=gpu_block_size, page_size=spec.page_size_bytes),
++            HiSparsePageSpec(
++                block_size=gpu_block_size,
++                page_size=spec.page_size_bytes,
++                dcp_sharded=sharded_resident,
++            ),
+         )
+         layer_configs[f"{name}{HISPARSE_HOT_SUFFIX}"] = KVCacheLayerConfig(
+             hot_manager,

@@ -11,8 +11,10 @@ from pathlib import Path
 FLASH_ARCHITECTURE = "Glm5NextForConditionalGeneration"
 FULL_ARCHITECTURE = "GlmMoeDsaForCausalLM"
 QWEN38_FLASH_ARCHITECTURE = "Qwen4ExpForConditionalGeneration"
+QWEN4_35B_ARCHITECTURE = "Qwen4MoeForConditionalGeneration"
 INDEX_TOPK = 2048
 QWEN38_CONTEXT_LIMIT = 262144
+QWEN4_35B_CONTEXT_LIMIT = 1048576
 
 
 class CheckpointKind(StrEnum):
@@ -20,6 +22,7 @@ class CheckpointKind(StrEnum):
     FLASH_FP8 = "glm53-flash-fp8"
     MODEL_OPT_MIXED = "glm53-modelopt-mixed"
     QWEN38_FLASH_FP8 = "qwen38-flash-next-fp8"
+    QWEN4_35B_NVFP4 = "qwen4-35b-a3b-nvfp4"
 
 
 @dataclass(frozen=True)
@@ -230,6 +233,89 @@ def _inspect_qwen38(
     )
 
 
+def _inspect_qwen4_35b(
+    path: Path, config: dict, quantization: dict
+) -> CheckpointMetadata:
+    text = config.get("text_config")
+    expected = {
+        "model_type": "qwen4_moe_text",
+        "dtype": "bfloat16",
+        "hidden_size": 2048,
+        "num_hidden_layers": 40,
+        "num_attention_heads": 16,
+        "num_key_value_heads": 2,
+        "head_dim": 256,
+        "max_position_embeddings": QWEN4_35B_CONTEXT_LIMIT,
+        "full_attention_interval": 4,
+        "indexer_budget": INDEX_TOPK,
+        "indexer_head_dim": 128,
+        "indexer_compress_ratio": 4,
+        "indexer_n_heads": 4,
+        "indexer_kv_heads": 1,
+        "linear_num_key_heads": 16,
+        "linear_num_value_heads": 32,
+        "linear_key_head_dim": 128,
+        "linear_value_head_dim": 128,
+        "linear_conv_kernel_dim": 4,
+        "num_experts": 256,
+        "num_experts_per_tok": 8,
+        "moe_intermediate_size": 512,
+        "hc_count": 4,
+        "hc_lowrank": 256,
+        "mtp_num_hidden_layers": 1,
+    }
+    if not isinstance(text, dict) or any(
+        text.get(name) != value for name, value in expected.items()
+    ):
+        raise ValueError("Unsupported Qwen4-35B-A3B layer, head or context geometry")
+    layers = ("linear_attention", "linear_attention", "linear_attention", "full_attention") * 10
+    if text.get("layer_types") != list(layers):
+        raise ValueError("Qwen4-35B-A3B requires 30 GDN and 10 target QSA layers")
+    mtp = text.get("mtp")
+    if (
+        not isinstance(mtp, dict)
+        or mtp.get("num_hidden_layers") != 1
+        or mtp.get("layer_types") != ["full_attention"]
+    ):
+        raise ValueError("Qwen4-35B-A3B requires one native draft QSA layer")
+
+    quantized_layers = {
+        f"model.language_model.layers.{i}.mlp.experts": {
+            "quant_algo": "NVFP4", "group_size": 16,
+        }
+        for i in range(40)
+    }
+    quantized_layers["model.language_model.layers.1.ple.ple_embedding.ngram_embedding"] = {
+        "quant_algo": "FP8",
+    }
+    sidecar = _sidecar_quantization(path)
+    if (
+        quantization.get("quant_method") != "modelopt"
+        or any(
+            source.get("quant_algo") != "MIXED_PRECISION"
+            or source.get("quantized_layers") != quantized_layers
+            or source.get("kv_cache_quant_algo") is not None
+            for source in (quantization, sidecar)
+        )
+    ):
+        raise ValueError("Expected Qwen4-35B-A3B ModelOpt NVFP4 experts and FP8 PLE")
+
+    shard_count, shard_bytes, tensor_bytes = _inspect_shards(path)
+    return CheckpointMetadata(
+        path=path,
+        kind=CheckpointKind.QWEN4_35B_NVFP4,
+        architecture=QWEN4_35B_ARCHITECTURE,
+        context_limit=QWEN4_35B_CONTEXT_LIMIT,
+        index_topk=INDEX_TOPK,
+        num_hidden_layers=len(layers),
+        layer_types=layers,
+        shard_count=shard_count,
+        shard_file_bytes=shard_bytes,
+        declared_tensor_bytes=tensor_bytes,
+        qwen=QwenCheckpointGeometry(16, 2, 256, 10, 30, 1, INDEX_TOPK, 128, 4),
+    )
+
+
 def inspect_checkpoint(model_dir: Path) -> CheckpointMetadata:
     """Describe a recognized checkpoint without asserting any launch support."""
     path = model_dir.expanduser().resolve()
@@ -245,6 +331,8 @@ def inspect_checkpoint(model_dir: Path) -> CheckpointMetadata:
         and model_type == "qwen4_exp"
     ):
         return _inspect_qwen38(path, config, quantization)
+    if architectures == [QWEN4_35B_ARCHITECTURE] and model_type == "qwen4_moe":
+        return _inspect_qwen4_35b(path, config, quantization)
 
     if architectures == [FLASH_ARCHITECTURE] and model_type == "glm5_next":
         architecture = FLASH_ARCHITECTURE
@@ -260,7 +348,8 @@ def inspect_checkpoint(model_dir: Path) -> CheckpointMetadata:
         read_kind = _full_kind
     else:
         raise ValueError(
-            "Expected a supported GLM-5.3 or Qwen3.8-Flash-Next-FP8 checkpoint"
+            "Expected a supported GLM-5.3 or Qwen3.8-Flash-Next-FP8 checkpoint, "
+            "or Qwen4-35B-A3B-NVFP4"
         )
 
     if text.get("num_hidden_layers") != expected_layers or text.get("index_topk") != INDEX_TOPK:

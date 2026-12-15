@@ -4,60 +4,53 @@ Date: Fri, 20 Nov 2026 02:29:32 +0000
 Subject: [PATCH 2/7] Support rank-local HiSparse execution with SM120 DCP8
 
 ---
- docs/design/hisparse.md                       | 100 +++++
- .../test_flashinfer_sparse_mla_sm120_api.py   | 121 ++++-
- .../attention/test_glm53_full_sm120_dcp8.py   | 301 +++++++++++++
- tests/v1/core/test_kv_cache_planning.py       |  99 ++++-
- tests/v1/core/test_kv_cache_utils.py          | 105 ++++-
- .../cudagraph/test_hisparse_mla_piecewise.py  |  96 ++++
- tests/v1/hisparse/_native_plan.py             | 141 ++++++
- tests/v1/hisparse/test_dcp_decode_topk.py     | 398 +++++++++++++++++
- .../test_dcp_mixed_sparse_metadata.py         | 326 ++++++++++++++
- tests/v1/hisparse/test_dcp_weight_formats.py  | 129 ++++++
- .../unit/test_hisparse_host_memory_lease.py   |  62 ++-
- .../worker/test_default_model_state_dummy.py  |  36 ++
- tests/v1/worker/test_gpu_kv_connector.py      |  27 ++
- tests/v1/worker/test_mixed_warmup_gate.py     |  37 +-
- tests/v1/worker/test_utils.py                 |  72 ++-
- vllm/config/attention.py                      |  25 ++
- vllm/config/vllm.py                           |  18 +-
- .../kv_connector/v1/hisparse/worker.py        |  79 ++++
- .../layers/attention/mla_attention.py         |  33 +-
- .../layers/attention/sparse_mla_attention.py  | 213 +++++++--
- vllm/models/deepseek_v32/attention.py         |   6 +-
- vllm/models/glm5next/common/attention.py      |   8 +-
- vllm/models/glm5next/nvidia/sparse_indexer.py |   3 +
- vllm/platforms/interface.py                   |   5 +-
- vllm/v1/attention/backend.py                  |   3 +
- .../backends/mla/flashinfer_mla_sparse.py     | 108 +++++
- .../mla/flashinfer_mla_sparse_sm120.py        | 135 +++++-
- vllm/v1/attention/backends/mla/index_group.py |  37 +-
- vllm/v1/attention/backends/mla/indexer.py     |  43 ++
- .../v1/attention/backends/mla/sparse_utils.py |  62 ++-
- vllm/v1/core/kv_cache_coordinator.py          |  10 +-
- vllm/v1/core/kv_cache_manager.py              |   9 +-
- vllm/v1/core/kv_cache_planning.py             |  14 +-
- vllm/v1/core/single_type_kv_cache_manager.py  |  13 +-
- vllm/v1/hisparse/binding.py                   |   9 +-
- vllm/v1/hisparse/dcp_layout.py                | 354 +++++++++++++++
- vllm/v1/hisparse/layout.py                    | 187 +++++++-
- vllm/v1/hisparse/runtime.py                   | 416 +++++++++++++++---
- vllm/v1/kv_cache_interface.py                 |  34 +-
- vllm/v1/worker/gpu/attn_utils.py              |   2 +
- vllm/v1/worker/gpu/input_batch.py             |   4 +
- vllm/v1/worker/gpu/model_runner.py            |  57 ++-
- vllm/v1/worker/gpu/model_states/default.py    |   1 +
- .../worker/gpu/model_states/mamba_hybrid.py   |   1 +
- vllm/v1/worker/gpu/warmup.py                  |  16 +
- vllm/v1/worker/gpu_worker.py                  |   6 +
- 46 files changed, 3799 insertions(+), 162 deletions(-)
+ docs/design/hisparse.md                           | 100 +++++
+ .../test_flashinfer_sparse_mla_sm120_api.py       | 121 +++++-
+ tests/v1/attention/test_glm53_full_sm120_dcp8.py  | 301 ++++++++++++++
+ tests/v1/core/test_kv_cache_planning.py           |  99 ++++-
+ tests/v1/core/test_kv_cache_utils.py              | 105 ++++-
+ tests/v1/cudagraph/test_hisparse_mla_piecewise.py |  96 +++++
+ tests/v1/hisparse/_native_plan.py                 | 141 +++++++
+ tests/v1/hisparse/test_dcp_decode_topk.py         | 398 +++++++++++++++++++
+ .../v1/hisparse/test_dcp_mixed_sparse_metadata.py | 326 +++++++++++++++
+ tests/v1/hisparse/test_dcp_weight_formats.py      | 129 ++++++
+ .../unit/test_hisparse_host_memory_lease.py       |  62 ++-
+ tests/v1/worker/test_gpu_kv_connector.py          |  27 ++
+ tests/v1/worker/test_mixed_warmup_gate.py         |  37 +-
+ tests/v1/worker/test_utils.py                     |  72 +++-
+ vllm/config/attention.py                          |  25 ++
+ vllm/config/vllm.py                               |  18 +-
+ .../kv_connector/v1/hisparse/worker.py            |  25 ++
+ .../layers/attention/mla_attention.py             |  33 +-
+ .../layers/attention/sparse_mla_attention.py      | 213 +++++++---
+ vllm/models/deepseek_v32/attention.py             |   6 +-
+ vllm/models/glm5next/common/attention.py          |   8 +-
+ vllm/models/glm5next/nvidia/sparse_indexer.py     |   3 +
+ vllm/platforms/interface.py                       |   5 +-
+ .../backends/mla/flashinfer_mla_sparse.py         | 108 +++++
+ .../backends/mla/flashinfer_mla_sparse_sm120.py   | 135 ++++++-
+ vllm/v1/attention/backends/mla/index_group.py     |  37 +-
+ vllm/v1/attention/backends/mla/indexer.py         |  43 ++
+ vllm/v1/attention/backends/mla/sparse_utils.py    |  62 ++-
+ vllm/v1/core/kv_cache_coordinator.py              |  10 +-
+ vllm/v1/core/kv_cache_manager.py                  |   9 +-
+ vllm/v1/core/kv_cache_planning.py                 |  14 +-
+ vllm/v1/core/single_type_kv_cache_manager.py      |  13 +-
+ vllm/v1/hisparse/binding.py                       |   9 +-
+ vllm/v1/hisparse/dcp_layout.py                    | 354 +++++++++++++++++
+ vllm/v1/hisparse/layout.py                        | 187 ++++++++-
+ vllm/v1/hisparse/runtime.py                       | 416 +++++++++++++++++---
+ vllm/v1/kv_cache_interface.py                     |  31 +-
+ vllm/v1/worker/gpu/model_runner.py                |  57 ++-
+ vllm/v1/worker/gpu/warmup.py                      |  16 +
+ vllm/v1/worker/gpu_worker.py                      |   6 +
+ 40 files changed, 3695 insertions(+), 162 deletions(-)
  create mode 100644 tests/v1/attention/test_glm53_full_sm120_dcp8.py
  create mode 100644 tests/v1/cudagraph/test_hisparse_mla_piecewise.py
  create mode 100644 tests/v1/hisparse/_native_plan.py
  create mode 100644 tests/v1/hisparse/test_dcp_decode_topk.py
  create mode 100644 tests/v1/hisparse/test_dcp_mixed_sparse_metadata.py
  create mode 100644 tests/v1/hisparse/test_dcp_weight_formats.py
- create mode 100644 tests/v1/worker/test_default_model_state_dummy.py
  create mode 100644 vllm/v1/hisparse/dcp_layout.py
 
 diff --git a/docs/design/hisparse.md b/docs/design/hisparse.md
@@ -2129,48 +2122,6 @@ index 0e3e6868..6235e631 100644
 +    runtime.release_rank_local_hisparse_host_pool(config)
 +    assert "driver busy" in caplog.text
 +    assert registration() is None
-diff --git a/tests/v1/worker/test_default_model_state_dummy.py b/tests/v1/worker/test_default_model_state_dummy.py
-new file mode 100644
-index 00000000..ba88d2eb
---- /dev/null
-+++ b/tests/v1/worker/test_default_model_state_dummy.py
-@@ -0,0 +1,36 @@
-+# SPDX-License-Identifier: Apache-2.0
-+# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-+
-+from dataclasses import replace
-+from types import SimpleNamespace
-+
-+import pytest
-+import torch
-+
-+from vllm.config.compilation import CUDAGraphMode
-+from vllm.v1.worker.gpu.input_batch import InputBatch, InputBuffers
-+from vllm.v1.worker.gpu.model_states import default
-+
-+
-+@pytest.mark.parametrize("for_capture", [False, True])
-+def test_default_model_state_preserves_dummy_writer_boundary(monkeypatch, for_capture):
-+    """The non-hybrid state must keep synthetic slots distinct from real ones."""
-+    device = torch.device("cpu")
-+    state = object.__new__(default.DefaultModelState)
-+    state.supports_mm_inputs = False
-+    state.model_config = SimpleNamespace(max_model_len=128)
-+    batch = InputBatch.make_dummy(2, 19, InputBuffers(2, 19, device))
-+    monkeypatch.setattr(default, "build_attn_metadata", lambda **kwargs: kwargs)
-+
-+    for is_dummy in (True, False):
-+        result = state.prepare_attn(
-+            replace(batch, is_dummy=is_dummy),
-+            CUDAGraphMode.PIECEWISE,
-+            (),
-+            torch.empty(0),
-+            [],
-+            None,
-+            for_capture=for_capture,
-+        )
-+        assert result["is_dummy"] is is_dummy
-+        assert result["for_cudagraph_capture"] is for_capture
 diff --git a/tests/v1/worker/test_gpu_kv_connector.py b/tests/v1/worker/test_gpu_kv_connector.py
 index 07eb32f2..1c0fefdc 100644
 --- a/tests/v1/worker/test_gpu_kv_connector.py
@@ -2497,7 +2448,7 @@ index c7990e79..1fb8b468 100644
                  raise ValueError(
                      "HiSparse is only supported for DSA models with index_topk."
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py b/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py
-index 3ea0b7db..86c8fb64 100644
+index 396f9b29..00c71424 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/hisparse/worker.py
 @@ -19,6 +19,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.stats import (
@@ -2508,68 +2459,7 @@ index 3ea0b7db..86c8fb64 100644
      get_tensor_model_parallel_rank,
      get_tp_group,
  )
-@@ -104,6 +105,60 @@ def _flatten_row_mirrors(
-     )
- 
- 
-+def _localize_dcp_row_mirrors(
-+    mirrors: tuple[SparseKVRowMirror, ...],
-+    *,
-+    block_size: int,
-+    dcp_size: int,
-+    dcp_rank: int,
-+    interleave: int,
-+) -> tuple[SparseKVRowMirror, ...]:
-+    """Convert scheduler logical-page spans into this worker's DMA rows."""
-+    if (
-+        not 0 <= dcp_rank < dcp_size
-+        or interleave <= 0
-+        or block_size <= 0
-+        or block_size % interleave
-+    ):
-+        raise ValueError("Invalid HiSparse DCP mirror geometry.")
-+    logical_block_size = block_size * dcp_size
-+    stripe_width = interleave * dcp_size
-+
-+    def local_prefix(offset: int) -> int:
-+        stripes, remainder = divmod(offset, stripe_width)
-+        return stripes * interleave + min(
-+            max(remainder - dcp_rank * interleave, 0), interleave
-+        )
-+
-+    localized = []
-+    for mirror in mirrors:
-+        destination_page, offset = divmod(mirror.destination_start, logical_block_size)
-+        end = offset + mirror.num_rows
-+        if destination_page <= 0 or mirror.num_rows <= 0 or end > logical_block_size:
-+            raise ValueError("Invalid HiSparse DCP mirror destination span.")
-+
-+        source_pages = []
-+        for start in mirror.source_starts:
-+            source_page, source_offset = divmod(start, logical_block_size)
-+            if source_page <= 0 or source_offset != offset:
-+                raise ValueError("Invalid HiSparse DCP mirror source span.")
-+            source_pages.append(source_page)
-+
-+        local_begin = local_prefix(offset)
-+        local_count = local_prefix(end) - local_begin
-+        if local_count:
-+            localized.append(
-+                SparseKVRowMirror(
-+                    source_starts=tuple(
-+                        page * block_size + local_begin for page in source_pages
-+                    ),
-+                    destination_start=destination_page * block_size + local_begin,
-+                    num_rows=local_count,
-+                )
-+            )
-+    return tuple(localized)
-+
-+
- def _select_written_row_mirrors(
-     candidates: tuple[SparseKVRowMirror, ...],
-     source_slots: np.ndarray,
-@@ -190,6 +245,7 @@ class HiSparseConnectorWorker:
+@@ -195,6 +196,7 @@ class HiSparseConnectorWorker:
  
      _in_step = False
      kv_sharing_handles: tuple[HiSparseCacheHandle, ...] = ()
@@ -2577,7 +2467,7 @@ index 3ea0b7db..86c8fb64 100644
  
      def __init__(self, vllm_config: VllmConfig, kv_cache_config: KVCacheConfig) -> None:
          self.backend = get_hisparse_backend()
-@@ -236,6 +292,20 @@ class HiSparseConnectorWorker:
+@@ -241,6 +243,20 @@ class HiSparseConnectorWorker:
          host_num_blocks = self.kv_cache_config.hisparse_host_num_blocks
          assert host_num_blocks is not None
          try:
@@ -2598,7 +2488,7 @@ index 3ea0b7db..86c8fb64 100644
              self.initialize(
                  cache_handles,
                  cache_layer_names,
-@@ -424,6 +494,15 @@ class HiSparseConnectorWorker:
+@@ -429,6 +445,15 @@ class HiSparseConnectorWorker:
          self._release_completed_dma_descriptors()
          self._dma_submitted = False
          mirrors = _flatten_row_mirrors(metadata.row_mirrors, request_ids)
@@ -3019,20 +2909,6 @@ index a779b4d7..95ee5c0c 100644
              cls._align_hybrid_block_size(vllm_config, backend_classes[0])
  
          # Phase 3: Align block/page sizes when multiple KV dtypes share the
-diff --git a/vllm/v1/attention/backend.py b/vllm/v1/attention/backend.py
-index ab0857f8..7669777f 100644
---- a/vllm/v1/attention/backend.py
-+++ b/vllm/v1/attention/backend.py
-@@ -471,6 +471,9 @@ class CommonAttentionMetadata:
-     fixed sliding window. None disables R-SWA. The attention backend copies this
-     into its own persistent buffer and reads ``rswa_window`` from model config."""
- 
-+    # Synthetic batches have no scheduler-owned KV writes.
-+    is_dummy: bool = False
-+
-     _num_computed_tokens_cache: torch.Tensor | None = None
-     _token_to_req_indices_cache: torch.Tensor | None = None
- 
 diff --git a/vllm/v1/attention/backends/mla/flashinfer_mla_sparse.py b/vllm/v1/attention/backends/mla/flashinfer_mla_sparse.py
 index 03db83ff..1487a78b 100644
 --- a/vllm/v1/attention/backends/mla/flashinfer_mla_sparse.py
@@ -3700,10 +3576,10 @@ index 4914fa04..680f6cbf 100644
                  )
          # Fine-grained hash hits require Mamba "align" and compatible cache
 diff --git a/vllm/v1/core/kv_cache_manager.py b/vllm/v1/core/kv_cache_manager.py
-index 3fb3e3df..44e14484 100644
+index 8053c7b8..653e28dd 100644
 --- a/vllm/v1/core/kv_cache_manager.py
 +++ b/vllm/v1/core/kv_cache_manager.py
-@@ -761,7 +761,12 @@ class KVCacheManager:
+@@ -766,7 +766,12 @@ class KVCacheManager:
          """Get block ids covering the request's computed tokens."""
          block_ids = self.get_block_ids(request_id)
          clipped_block_ids: list[list[int]] = []
@@ -3717,7 +3593,7 @@ index 3fb3e3df..44e14484 100644
              spec = group.kv_cache_spec
              if not isinstance(spec, AttentionSpec) or isinstance(
                  spec, (CrossAttentionSpec, EncoderOnlyAttentionSpec)
-@@ -769,7 +774,7 @@ class KVCacheManager:
+@@ -774,7 +779,7 @@ class KVCacheManager:
                  clipped_block_ids.append(ids)
                  continue
  
@@ -5150,7 +5026,7 @@ index bf772097..6e6204f4 100644
  
  
 diff --git a/vllm/v1/kv_cache_interface.py b/vllm/v1/kv_cache_interface.py
-index 9e8d3373..75faee40 100644
+index 82eb27ef..94918518 100644
 --- a/vllm/v1/kv_cache_interface.py
 +++ b/vllm/v1/kv_cache_interface.py
 @@ -20,6 +20,7 @@ from vllm.logger import init_logger
@@ -5179,13 +5055,9 @@ index 9e8d3373..75faee40 100644
  
      @property
      def block_table_token_alignment(self) -> int | None:
-@@ -537,16 +540,36 @@ class HiSparseResidentSpec(KVCacheSpec):
-     def page_size_bytes(self) -> int:
+@@ -541,15 +544,32 @@ class HiSparseResidentSpec(KVCacheSpec):
          return self.page_size
  
-+    def _logical_page_span(self, dcp_size: int) -> int:
-+        return self.block_size * (dcp_size if self.dcp_sharded else 1)
-+
      def max_admission_blocks_per_request(
 -        self, max_in_flight_tokens: int, max_model_len: int
 +        self, max_in_flight_tokens: int, max_model_len: int, *, dcp_size: int = 1
@@ -5219,7 +5091,7 @@ index 9e8d3373..75faee40 100644
          )
          return max_blocks * self.page_size
  
-@@ -1587,6 +1610,9 @@ class KVCacheConfig:
+@@ -1590,6 +1610,9 @@ class KVCacheConfig:
      hisparse_host_block_stride: int | None = None
      """Physical bytes between consecutive HiSparse host blocks."""
  
@@ -5228,48 +5100,6 @@ index 9e8d3373..75faee40 100644
 +
      hisparse_shared_host_pool: bool = False
      """Whether local TP ranks share one physical HiSparse host pool."""
- 
-diff --git a/vllm/v1/worker/gpu/attn_utils.py b/vllm/v1/worker/gpu/attn_utils.py
-index 94e8268f..c625c25c 100644
---- a/vllm/v1/worker/gpu/attn_utils.py
-+++ b/vllm/v1/worker/gpu/attn_utils.py
-@@ -494,6 +494,7 @@ def build_attn_metadata(
-     ubatch_idx: int = 0,
-     fast_prefill: FastPrefillBatchMetadata | None = None,
-     req_idx: np.ndarray | None = None,
-+    is_dummy: bool = False,
- ) -> dict[str, Any]:
-     seq_lens = seq_lens[:num_reqs]
-     if rswa_prefix_lens is not None and rswa_prefix_lens.shape[0] < num_reqs:
-@@ -563,6 +564,7 @@ def build_attn_metadata(
-             mm_req_doc_ranges=mm_req_doc_ranges,
-             rswa_prefix_lens=rswa_prefix_lens,
-             req_idx=req_idx,
-+            is_dummy=is_dummy,
-             _token_to_req_indices_cache=token_to_req_indices,
-             **common_attn_metadata_extra_kwargs,
-         )
-diff --git a/vllm/v1/worker/gpu/input_batch.py b/vllm/v1/worker/gpu/input_batch.py
-index b2040891..3a394b7c 100644
---- a/vllm/v1/worker/gpu/input_batch.py
-+++ b/vllm/v1/worker/gpu/input_batch.py
-@@ -131,6 +131,9 @@ class InputBatch:
-     # adaptive verification with batch-sharded sampling, when the budget binds.
-     num_admitted_draft_tokens: "AdmittedDraftCounts | None" = None
- 
-+    # Capture, warmup, or an idle DP participant with no request owner.
-+    is_dummy: bool = False
-+
-     @classmethod
-     def make_dummy(
-         cls,
-@@ -225,6 +228,7 @@ class InputBatch:
-             has_structured_output_reqs=False,
-             prompt_lens=None,
-             max_query_len=max_query_len,
-+            is_dummy=True,
-         )
- 
  
 diff --git a/vllm/v1/worker/gpu/model_runner.py b/vllm/v1/worker/gpu/model_runner.py
 index d885b6a2..7cf4542f 100644
@@ -5374,30 +5204,6 @@ index d885b6a2..7cf4542f 100644
                  if ubatch_state is not None:
                      assert self.ubatch_runner is not None
                      model_output = self.ubatch_runner.run(
-diff --git a/vllm/v1/worker/gpu/model_states/default.py b/vllm/v1/worker/gpu/model_states/default.py
-index a17bc779..0ea8f3dd 100644
---- a/vllm/v1/worker/gpu/model_states/default.py
-+++ b/vllm/v1/worker/gpu/model_states/default.py
-@@ -237,6 +237,7 @@ class DefaultModelState(ModelState):
-             is_prefilling=torch.from_numpy(input_batch.is_prefilling_np),
-             mm_req_doc_ranges=req_doc_ranges,
-             for_cudagraph_capture=for_capture,
-+            is_dummy=input_batch.is_dummy,
-             rswa_prefix_lens=input_batch.prompt_lens,
-             req_idx=input_batch.idx_mapping_np,
-             ubatch_idx=ubatch_idx,
-diff --git a/vllm/v1/worker/gpu/model_states/mamba_hybrid.py b/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
-index c0205c7c..2b65c5d1 100644
---- a/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
-+++ b/vllm/v1/worker/gpu/model_states/mamba_hybrid.py
-@@ -359,6 +359,7 @@ class MambaHybridModelState(DefaultModelState):
-             model_specific_attn_metadata=mamba_attn_metadata,
-             for_cudagraph_capture=for_capture,
-             rswa_prefix_lens=input_batch.prompt_lens,
-+            is_dummy=input_batch.is_dummy,
-         )
-         if self._use_flashinfer_replayssm:
-             self._replayssm_query_start_loc = None
 diff --git a/vllm/v1/worker/gpu/warmup.py b/vllm/v1/worker/gpu/warmup.py
 index 95999ba2..1602252b 100644
 --- a/vllm/v1/worker/gpu/warmup.py

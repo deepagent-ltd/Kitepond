@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "kitepond"
-version = "0.2.1"
+version = "0.2.2"
 description = "Kitepond cache integration tools"
 requires-python = ">=3.12"
 license = {file = "LICENSE"}
@@ -19,8 +19,17 @@ kitepond = "kitepond.ops.cli:main"
 kitepond-dp8 = "kitepond.dp8:main"
 kitepond-glm-native = "kitepond.glm_native:main"
 
-[tool.setuptools.packages.find]
-where = ["src"]
+[tool.setuptools]
+include-package-data = false
+
+[tool.setuptools.package-dir]
+"" = "src"
+kitepond = "src/kitepond"
+"kitepond.compat" = "compat"
 
 [tool.setuptools.package-data]
 kitepond = ["v034-runtime.zip", "qwen-runtime.zip", "qwen-runtime.json"]
+"kitepond.compat" = [
+    "vllm/v035/framework/*.patch",
+    "vllm/v035/models/*/*.patch",
+]

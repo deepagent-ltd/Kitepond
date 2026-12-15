@@ -8,16 +8,15 @@ from unittest.mock import MagicMock
 import pytest
 import torch
 
+from vllm.config import KVTransferConfig
 from vllm.config.compilation import CUDAGraphMode
+from vllm.distributed.kv_transfer.kv_connector.v1.base import KVConnectorRole
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse import (
     worker as worker_module,
 )
 from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.connector import (
     HiSparseConnector,
     HiSparseConnectorMetadata,
-)
-from vllm.distributed.kv_transfer.kv_connector.v1.hisparse.worker import (
-    HiSparseConnectorWorker,
 )
 from vllm.v1.hisparse import runtime as runtime_module
 from vllm.v1.hisparse.coordinator import HiSparseCoordinator
@@ -30,7 +29,6 @@ from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.spec_decode.autoregressive import speculator as autoregressive
 from vllm.v1.worker.gpu.spec_decode.mtp import speculator as mtp
 from vllm.v1.worker.gpu.spec_decode.target_dependent_ar import speculator as target_ar
-
 
 
 class _FakeEvent:
@@ -117,13 +115,25 @@ def test_dcp8_draft_mirror_covers_draft_owned_rows(monkeypatch, rank, accepted):
 
     backend = SimpleNamespace(swap_blocks_batch=swap_blocks_batch)
     monkeypatch.setattr(worker_module, "get_hisparse_backend", lambda: backend)
-    worker = HiSparseConnectorWorker(
+    connector = HiSparseConnector(
         SimpleNamespace(
+            attention_config=SimpleNamespace(
+                hisparse_config=SimpleNamespace(enable_dcp8=True)
+            ),
+            cache_config=SimpleNamespace(enable_prefix_caching=False),
+            kv_transfer_config=KVTransferConfig(
+                kv_connector="HiSparseConnector", kv_role="kv_both"
+            ),
+            model_config=None,
             scheduler_config=SimpleNamespace(max_num_batched_tokens=16),
+            speculative_config=SimpleNamespace(method="mtp", num_speculative_tokens=3),
             num_lookahead_tokens=3,
         ),
-        MagicMock(),
+        KVConnectorRole.WORKER,
+        SimpleNamespace(hisparse_host_num_blocks=6),
     )
+    worker = connector.connector_worker
+    assert worker is not None
     worker._dcp_mirror_geometry = (8, rank, 4)
     worker.initialize(handles, ["target", "draft"], 1, 6, torch.device("cpu"), [])
     worker._invalidate_written_slots = MagicMock()
@@ -153,10 +163,8 @@ def test_dcp8_draft_mirror_covers_draft_owned_rows(monkeypatch, rank, accepted):
     envelope = coordinator.build_row_mirrors(
         (("req", start_token, len(lookahead_positions)),)
     )
-    connector = object.__new__(HiSparseConnector)
-    connector.connector_worker = worker
-    connector._get_connector_metadata = MagicMock(
-        return_value=HiSparseConnectorMetadata(
+    connector.bind_connector_metadata(
+        HiSparseConnectorMetadata(
             SparseKVOffloadCommand([transfer]),
             (),
             (),
@@ -295,8 +303,9 @@ def test_dcp8_draft_mirror_covers_draft_owned_rows(monkeypatch, rank, accepted):
     )
 
     compute_stream.wait_event.reset_mock()
-    connector._get_connector_metadata.return_value = HiSparseConnectorMetadata(
-        None, (), (), {}, True, {}
+    connector.clear_connector_metadata()
+    connector.bind_connector_metadata(
+        HiSparseConnectorMetadata(None, (), (), {}, True, {})
     )
     connector.start_load_kv(SimpleNamespace(), request_ids=[], num_tokens=0)
     ((completion_event, _),) = worker._pending_transfer_events

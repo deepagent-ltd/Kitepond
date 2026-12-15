@@ -1,16 +1,3 @@
-From cfc3df40d27f771cf26ded89c8b6d8201dbe1d39 Mon Sep 17 00:00:00 2001
-From: deepagent-ai <deepagent-ai@deepagent.ltd>
-Date: Fri, 20 Nov 2026 03:14:50 +0000
-Subject: [PATCH 6/7] Carry Mooncake Store host-page retention in the product
- runtime
-
----
- .../unit/test_mooncake_store_scheduler.py     | 146 +++++++++++++++---
- .../v1/mooncake/store/connector.py            |   7 +-
- .../v1/mooncake/store/scheduler.py            | 115 ++++++++------
- vllm/v1/core/kv_cache_manager.py              |   5 +
- 4 files changed, 204 insertions(+), 69 deletions(-)
-
 diff --git a/tests/v1/kv_connector/unit/test_mooncake_store_scheduler.py b/tests/v1/kv_connector/unit/test_mooncake_store_scheduler.py
 index b95bbf70..51c20f5f 100644
 --- a/tests/v1/kv_connector/unit/test_mooncake_store_scheduler.py
@@ -286,6 +273,407 @@ index b95bbf70..51c20f5f 100644
 +    assert req_meta.store_job_id is None
 +    assert scheduler._pinned_saves == {}
 +    assert scheduler._gpu_block_pool.blocks[7].ref_cnt == 0
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
+index f90a26ce..e5bcc8c0 100644
+--- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
+@@ -9,7 +9,7 @@ import secrets
+ import threading
+ import time
+ from collections import OrderedDict, defaultdict
+-from collections.abc import Collection
++from collections.abc import Awaitable, Callable, Collection
+ from concurrent.futures import ThreadPoolExecutor
+ from dataclasses import dataclass
+ from enum import IntEnum
+@@ -49,6 +49,11 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.mooncake_utils import
+     MooncakeBootstrapServer,
+     RegisterWorkerPayload,
+ )
++from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.named_control import (
++    decode_mooncake_control_message,
++    validate_mooncake_control_body,
++    validate_mooncake_control_name,
++)
+ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake.stats import (
+     MooncakeKVConnectorStats,
+     MooncakePromMetrics,
+@@ -1365,6 +1370,9 @@ class MooncakeConnectorWorker:
+         engine_id: str,
+         kv_cache_config: "KVCacheConfig",
+     ):
++        self._shutdown_lock = threading.Lock()
++        self._shutdown_complete = False
++        self._sender_listener_task: asyncio.Task | None = None
+         if TransferEngine is None:
+             logger.error("Mooncake is not available")
+             raise RuntimeError("Mooncake is not available")
+@@ -1565,6 +1573,10 @@ class MooncakeConnectorWorker:
+         self._xfer_meta_decoder = msgspec.msgpack.Decoder(MooncakeXferMetadata)
+         self._xfer_resp_decoder = msgspec.msgpack.Decoder(MooncakeXferResponse)
+         self._heartbeat_decoder = msgspec.msgpack.Decoder(MooncakeLeaseHeartbeat)
++        self._named_control_handlers: dict[
++            str, Callable[[bytes], Awaitable[bytes]]
++        ] = {}
++        self._named_control_only = False
+ 
+     def _sync_block_size_with_kernel(self) -> None:
+         # When speculative decoding (e.g. Eagle) is enabled, the main model
+@@ -1596,20 +1608,37 @@ class MooncakeConnectorWorker:
+         self.shutdown()
+ 
+     def shutdown(self):
+-        """Cleanup background threads on destruction."""
+-        self.async_zmq_ctx.term()
+-        if not self.is_kv_consumer:
+-            self._sender_executor.shutdown(wait=False)
+-            if self.sender_loop.is_running():
++        """Stop the sender before terminating the shared ZeroMQ context."""
++        with self._shutdown_lock:
++            if self._shutdown_complete:
++                return
++
++            sender_thread = getattr(self, "_sender_listener_t", None)
++            if sender_thread is not None and sender_thread.is_alive():
++                stopped = asyncio.run_coroutine_threadsafe(
++                    self._stop_sender_listener(), self.sender_loop
++                )
++                stopped.result()
++
++            context = getattr(self, "async_zmq_ctx", None)
++            if context is not None and not context.closed:
++                context.term()
++            executor = getattr(self, "_sender_executor", None)
++            if executor is not None:
++                executor.shutdown(wait=False)
++            if sender_thread is not None and sender_thread.is_alive():
+                 self.sender_loop.call_soon_threadsafe(self.sender_loop.stop)
+-                self._sender_listener_t.join()
+-            if should_launch_bootstrap_server(self.vllm_config) and hasattr(
+-                self, "bootstrap_server"
+-            ):
+-                self.bootstrap_server.shutdown()
+-        if not self.is_kv_producer and self.receiver_loop.is_running():
+-            self.receiver_loop.call_soon_threadsafe(self.receiver_loop.stop)
+-            self._mooncake_receiver_t.join()
++                sender_thread.join()
++
++            bootstrap = getattr(self, "bootstrap_server", None)
++            if bootstrap is not None:
++                bootstrap.shutdown()
++
++            receiver_thread = getattr(self, "_mooncake_receiver_t", None)
++            if receiver_thread is not None and receiver_thread.is_alive():
++                self.receiver_loop.call_soon_threadsafe(self.receiver_loop.stop)
++                receiver_thread.join()
++            self._shutdown_complete = True
+ 
+     async def register_worker_with_bootstrap(self):
+         host, port = get_mooncake_bootstrap_addr(self.vllm_config)
+@@ -1665,47 +1694,56 @@ class MooncakeConnectorWorker:
+         """Background thread that listens for Mooncake requests, dispatches them
+         to a thread pool, and sends acknowledgments upon completion.
+         """
+-        sock = self.async_zmq_ctx.socket(zmq.ROUTER)
+-        self.side_channel_port = sock.bind_to_random_port(f"tcp://{self.hostname}")
+-        logger.debug(
+-            "Mooncake sender starting listening on path: tcp://%s:%d",
+-            self.hostname,
+-            self.side_channel_port,
+-        )
+-
+-        await self.register_worker_with_bootstrap()
+-
+-        # Create async worker tasks that process items from the queue
+-        sender_tasks = [
+-            asyncio.create_task(self._sender_worker(sock))
+-            for _ in range(self.num_sender_tasks)
+-        ]
++        self._sender_listener_task = asyncio.current_task()
++        sock = None
++        sender_tasks: list[asyncio.Task] = []
++        try:
++            sock = self.async_zmq_ctx.socket(zmq.ROUTER)
++            self.side_channel_port = sock.bind_to_random_port(f"tcp://{self.hostname}")
++            logger.debug(
++                "Mooncake sender starting listening on path: tcp://%s:%d",
++                self.hostname,
++                self.side_channel_port,
++            )
++            await self.register_worker_with_bootstrap()
+ 
+-        ready_event.set()
++            # Create async worker tasks that process items from the queue
++            sender_tasks = [
++                asyncio.create_task(self._sender_worker(sock))
++                for _ in range(self.num_sender_tasks)
++            ]
+ 
+-        try:
+-            while True:
+-                identity, metadata_bytes = await sock.recv_multipart()
+-                # Renew here, not in a sender worker: those can all be
+-                # waiting for prefills, and the renewal must not wait.
+-                heartbeat = self._decode_heartbeat(metadata_bytes)
+-                if heartbeat is not None:
+-                    response = self._renew_kv_leases(heartbeat.lease_transfer_ids)
+-                    await sock.send_multipart(
+-                        (identity, self._encoder.encode(response))
++            ready_event.set()
++            try:
++                while True:
++                    identity, metadata_bytes = await sock.recv_multipart()
++                    # Renew here, not in a sender worker: those can all be
++                    # waiting for prefills, and the renewal must not wait.
++                    heartbeat = (
++                        None if self._named_control_only
++                        else self._decode_heartbeat(metadata_bytes)
+                     )
+-                    continue
+-                await self.sender_worker_queue.put((identity, metadata_bytes))
+-        except zmq.ContextTerminated:
+-            logger.debug("ZMQ context terminated, exiting Mooncake sender thread.")
+-        except Exception as e:
+-            logger.error("Error in Mooncake sender thread: %s. Exiting thread.", str(e))
++                    if heartbeat is not None:
++                        response = self._renew_kv_leases(heartbeat.lease_transfer_ids)
++                        await sock.send_multipart(
++                            (identity, self._encoder.encode(response))
++                        )
++                        continue
++                    await self.sender_worker_queue.put((identity, metadata_bytes))
++            except zmq.ContextTerminated:
++                logger.debug("ZMQ context terminated, exiting Mooncake sender thread.")
++            except Exception as e:
++                logger.error("Error in Mooncake sender thread: %s. Exiting thread.", str(e))
+         finally:
+             # Clean up worker tasks
+             for task in sender_tasks:
+                 task.cancel()
+-            await asyncio.gather(*sender_tasks, return_exceptions=True)
+-            sock.close()
++            try:
++                await asyncio.gather(*sender_tasks, return_exceptions=True)
++            finally:
++                if sock is not None:
++                    sock.close(linger=0)
++                self._sender_listener_task = None
+ 
+     def _decode_heartbeat(self, message: bytes) -> MooncakeLeaseHeartbeat | None:
+         try:
+@@ -1730,11 +1768,61 @@ class MooncakeConnectorWorker:
+                 send_meta.expire_time = max(send_meta.expire_time, new_expire_time)
+         return MooncakeXferResponse(status=MooncakeXferResponseStatus.FINISH)
+ 
++    async def _stop_sender_listener(self) -> None:
++        listener = self._sender_listener_task
++        if listener is not None:
++            listener.cancel()
++            await asyncio.gather(listener, return_exceptions=True)
++
++    def bind_named_control_handler(
++        self,
++        namespace: str,
++        handler: Callable[[bytes], Awaitable[bytes]],
++        *,
++        reject_native_requests: bool = False,
++    ) -> None:
++        """Explicitly bind an authenticated control handler before P listens."""
++        validate_mooncake_control_name(namespace)
++        if (
++            self.is_kv_consumer
++            or type(reject_native_requests) is not bool
++            or self.side_channel_port
++            or namespace in self._named_control_handlers
++            or not callable(handler)
++        ):
++            raise ValueError("Mooncake control handler must bind once before listening")
++        self._named_control_handlers[namespace] = handler
++        self._named_control_only |= reject_native_requests
++
++    async def _dispatch_named_control(self, identity, sock, packet) -> bool:
++        control = decode_mooncake_control_message(packet)
++        if control is None:
++            return False
++        namespace, body = control
++        handler = self._named_control_handlers.get(namespace)
++        if handler is None:
++            raise ValueError("Mooncake control namespace is unavailable")
++        response = await handler(body)
++        validate_mooncake_control_body(response)
++        await sock.send_multipart((identity, response))
++        return True
++
+     async def _sender_worker(self, sock: zmq.asyncio.Socket):
+         while True:
+             try:
+                 identity, metadata_bytes = await self.sender_worker_queue.get()
+                 try:
++                    if (
++                        self._named_control_handlers
++                        and await self._dispatch_named_control(
++                            identity, sock, metadata_bytes
++                        )
++                    ):
++                        continue
++                    if self._named_control_only:
++                        raise ValueError(
++                            "This Mooncake producer requires named control"
++                        )
+                     metadata = self._xfer_meta_decoder.decode(metadata_bytes)
+                     await self.send_kv_to_decode(identity, sock, metadata)
+                 except Exception as e:
+@@ -2280,7 +2368,29 @@ class MooncakeConnectorWorker:
+         return ret_value
+ 
+     def register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+-        """Register the KV Cache data in mooncake."""
++        """Register native memory and wait until the sender is reachable."""
++        with self._shutdown_lock:
++            if self._shutdown_complete:
++                raise RuntimeError("Mooncake worker has already shut down.")
++            startup = self._register_kv_caches(kv_caches)
++        if startup is None:
++            return
++        fut, ready_event, ready_timeout = startup
++        deadline = time.monotonic() + ready_timeout
++        while not ready_event.wait(timeout=1.0):
++            if fut.done():
++                fut.result()
++                raise RuntimeError(
++                    "Mooncake sender listener exited before becoming ready."
++                )
++            if time.monotonic() > deadline:
++                fut.cancel()
++                raise RuntimeError(
++                    "Mooncake sender listener did not become ready within "
++                    f"{ready_timeout:.0f}s."
++                )
++
++    def _register_kv_caches(self, kv_caches: dict[str, torch.Tensor]):
+         logger.info("Registering KV_Caches. use_mla: %s", self.use_mla)
+ 
+         kv_data_ptrs: list[int] = []
+@@ -2507,19 +2617,7 @@ class MooncakeConnectorWorker:
+         fut = asyncio.run_coroutine_threadsafe(
+             self._mooncake_sender_listener(ready_event), self.sender_loop
+         )
+-        deadline = time.monotonic() + ready_timeout
+-        while not ready_event.wait(timeout=1.0):
+-            if fut.done():
+-                fut.result()
+-                raise RuntimeError(
+-                    "Mooncake sender listener exited before becoming ready."
+-                )
+-            if time.monotonic() > deadline:
+-                fut.cancel()
+-                raise RuntimeError(
+-                    "Mooncake sender listener did not become ready within "
+-                    f"{ready_timeout:.0f}s."
+-                )
++        return fut, ready_event, ready_timeout
+ 
+     def unregister_kv_caches(self) -> None:
+         if self._kv_unregistered or not self.seen_base_addresses:
+@@ -2857,6 +2955,47 @@ class MooncakeConnectorWorker:
+         self._pending_bootstrap_queries[remote_bootstrap_addr].set()
+         del self._pending_bootstrap_queries[remote_bootstrap_addr]
+ 
++    async def resolve_named_control_peer(
++        self,
++        remote_engine_id: EngineId,
++        bootstrap_address: str,
++        *,
++        remote_tp_rank: int | None = None,
++    ) -> str:
++        """Discover the explicit producer TP rank, defaulting to the local rank."""
++        if self.is_kv_producer or asyncio.get_running_loop() is not self.receiver_loop:
++            raise ValueError("Mooncake control discovery requires the D receiver loop")
++        if remote_tp_rank is None:
++            remote_tp_rank = self.tp_rank
++        if type(remote_tp_rank) is not int or remote_tp_rank < 0:
++            raise ValueError("Mooncake control requires a valid producer TP rank")
++
++        def peer():
++            return (
++                self._remote_agents.get(remote_engine_id, {})
++                .get(remote_tp_rank, {})
++                .get(self.pp_rank)
++            )
++
++        address = peer()
++        if address is None:
++            ready = self._pending_bootstrap_queries.get(bootstrap_address)
++            if ready is None:
++                ready = asyncio.Event()
++                self._pending_bootstrap_queries[bootstrap_address] = ready
++                try:
++                    await self._connect_to_prefiller_bootstrap(bootstrap_address)
++                finally:
++                    if self._pending_bootstrap_queries.get(bootstrap_address) is ready:
++                        del self._pending_bootstrap_queries[bootstrap_address]
++                        ready.set()
++            else:
++                await ready.wait()
++            address = peer()
++        if address is None:
++            raise ValueError("Mooncake named control peer is absent from bootstrap")
++        return address
++
+     def _select_remote_workers(
+         self, remote_engine_id: EngineId
+     ) -> dict[int, list[int]]:
+diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/named_control.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/named_control.py
+new file mode 100644
+index 00000000..2cfeece3
+--- /dev/null
++++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/named_control.py
+@@ -0,0 +1,45 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM project
++"""An explicitly bound control frame on Mooncake's native peer socket."""
++
++from typing import Final
++
++# c1 is reserved by MessagePack and cannot prefix a native request.
++_CONTROL_FRAME: Final = b"\xc1vllm-mc-control\x01"
++MOONCAKE_CONTROL_BODY_MAX: Final = 192 * 1024
++_NAME_CHARS: Final = frozenset(b"abcdefghijklmnopqrstuvwxyz0123456789._-")
++
++
++def validate_mooncake_control_name(name: str) -> bytes:
++    if type(name) is not str or not name.isascii():
++        raise ValueError("Invalid Mooncake control namespace")
++    value = name.encode("ascii")
++    if not 1 <= len(value) <= 63 or not all(char in _NAME_CHARS for char in value):
++        raise ValueError("Invalid Mooncake control namespace")
++    return value
++
++
++def validate_mooncake_control_body(data: bytes) -> None:
++    if type(data) is not bytes or not 0 < len(data) <= MOONCAKE_CONTROL_BODY_MAX:
++        raise ValueError("Invalid Mooncake control body length")
++
++
++def encode_mooncake_control_message(name: str, data: bytes) -> bytes:
++    namespace = validate_mooncake_control_name(name)
++    validate_mooncake_control_body(data)
++    return _CONTROL_FRAME + namespace + b"\x00" + data
++
++
++def decode_mooncake_control_message(packet: bytes) -> tuple[str, bytes] | None:
++    if not packet.startswith(_CONTROL_FRAME):
++        return None
++    if len(packet) > len(_CONTROL_FRAME) + 64 + MOONCAKE_CONTROL_BODY_MAX:
++        raise ValueError("Invalid Mooncake control frame length")
++    frame = packet[len(_CONTROL_FRAME) :]
++    name, separator, body = frame.partition(b"\x00")
++    if not separator or not name.isascii():
++        raise ValueError("Invalid Mooncake control namespace")
++    namespace = name.decode("ascii")
++    validate_mooncake_control_name(namespace)
++    validate_mooncake_control_body(body)
++    return namespace, body
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/connector.py
 index a45f5d38..749815da 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/store/connector.py
@@ -515,26 +903,3 @@ index 78b2b819..0da6b708 100644
  
      def has_pending_push_work(self) -> bool:
          """Keep the engine stepping while any store job still holds block refs.
-diff --git a/vllm/v1/core/kv_cache_manager.py b/vllm/v1/core/kv_cache_manager.py
-index 44e14484..653e28dd 100644
---- a/vllm/v1/core/kv_cache_manager.py
-+++ b/vllm/v1/core/kv_cache_manager.py
-@@ -9,6 +9,7 @@ from typing import Literal, overload
- from vllm.distributed.kv_events import BlockStored, KVCacheEvent
- from vllm.logger import init_logger
- from vllm.utils.math_utils import cdiv
-+from vllm.v1.core.block_pool import BlockPool
- from vllm.v1.core.kv_cache_coordinator import (
-     HybridKVCacheCoordinator,
-     get_kv_cache_coordinator,
-@@ -753,6 +754,10 @@ class KVCacheManager:
-         """Get the block ids of a request."""
-         return self.get_blocks(request_id).get_block_ids()
- 
-+    def get_group_block_pool(self, group_id: int) -> BlockPool:
-+        """Return the physical pool that owns this group's block IDs."""
-+        return self.coordinator.single_type_managers[group_id].block_pool
-+
-     def get_block_ids_for_computed_tokens(
-         self,
-         request_id: str,
