@@ -14,7 +14,7 @@ from vllm.distributed.kv_transfer.kv_connector.v1.mooncake import mooncake_conne
 
 
 class MooncakePageTests(unittest.TestCase):
-    def test_only_computed_host_pages_are_offered_for_transfer(self):
+    def test_only_computed_host_and_index_pages_are_offered_for_transfer(self):
         verify_qwen4_runtime()
         scheduler = object.__new__(mc.MooncakeConnectorScheduler)
         scheduler._lease_reqs = {}
@@ -26,27 +26,42 @@ class MooncakePageTests(unittest.TestCase):
             parallel_config=SimpleNamespace(decode_context_parallel_size=4),
         )
         host = SimpleNamespace(host_resident=True, block_size=576, dcp_sharded=True)
+        index = SimpleNamespace(
+            host_resident=False, block_size=1600, dcp_sharded=True,
+            manager_cls=mc.FullAttentionManager,
+        )
+        state = SimpleNamespace(host_resident=False, dcp_sharded=False)
         scheduler.kv_cache_config = SimpleNamespace(
-            transfer_group_ids=[0, 1, 2],
-            transfer_groups=[
-                host, SimpleNamespace(host_resident=False), SimpleNamespace(host_resident=False),
-            ],
+            transfer_group_ids=[0, 1, 2], transfer_groups=[host, index, state],
         )
         request = SimpleNamespace(
             request_id="producer", status=mc.RequestStatus.FINISHED_LENGTH_CAPPED,
             kv_transfer_params={"do_remote_decode": True, "transfer_id": "transfer"},
         )
-        # Indexer blocks and GDN state/scratch blocks must remain intact.
-        blocks = ([11, 22, 33, 44], [21, 32, 43, 54], [0, 0, 64, 65, 66, 67])
-        for tokens, expected in ((6908, 3), (6912, 3), (6916, 4)):
-            with self.subTest(tokens=tokens):
+        # MTP may reserve a new page at an exact host or index boundary.
+        # A decoder with a partial hit takes a suffix of the offered pages.
+        blocks = (list(range(11, 23)), [31, 32, 33], [0, 0, 64, 65, 66, 67])
+        scheduler.qsa_handoff_group_size = 4
+        for rows, tokens, host_count, index_count in (
+            (576, 6908, 3, 2), (576, 6912, 3, 2), (576, 6916, 4, 2),
+            (320, 1276, 1, 1), (320, 1280, 1, 1), (320, 1284, 2, 1),
+            (320, 6396, 5, 1), (320, 6400, 5, 1), (320, 6404, 6, 2),
+            (320, 12796, 10, 2), (320, 12800, 10, 2), (320, 12804, 11, 3),
+        ):
+            with self.subTest(rows=rows, tokens=tokens):
+                host.block_size = rows
                 request.num_prompt_tokens = tokens
-                scheduler.qsa_handoff_group_size = 4
                 scheduler.request_finished(request, blocks)
                 _, selected = scheduler._reqs_need_send[request.request_id]
-                self.assertEqual(selected, [blocks[0][:expected], *blocks[1:]])
-                self.assertEqual(len(blocks[0]), 4)
-        request.num_prompt_tokens = 6912
+                self.assertEqual(selected[0], blocks[0][:host_count])
+                self.assertEqual(selected[1], blocks[1][:index_count])
+                self.assertEqual(selected[2], blocks[2])
+                self.assertEqual(list(map(len, blocks)), [12, 3, 6])
+        request.num_prompt_tokens = 1280
+        index.dcp_sharded = False
+        scheduler.request_finished(request, blocks)
+        self.assertEqual(scheduler._reqs_need_send["producer"][1][1], blocks[1])
+        index.dcp_sharded = True
         scheduler.qsa_handoff_group_size = 0
         scheduler.request_finished(request, blocks)
         self.assertEqual(scheduler._reqs_need_send["producer"][1], list(blocks))

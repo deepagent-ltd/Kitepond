@@ -62,7 +62,7 @@ index 0a64759..7b9569e 100644
                      "HiSparse does not support decode context parallelism."
                  )
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
-index ebc7db3..9b26023 100644
+index ebc7db3..7f90952 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
 @@ -648,6 +648,18 @@ def _get_tensor_dense_flag(tensor: torch.Tensor) -> bool | None:
@@ -207,7 +207,7 @@ index ebc7db3..9b26023 100644
              # Also include the case of a P/D Prefill request with immediate
              # block free (eg abort). Stop tracking this request.
              self._reqs_not_processed.add(params["transfer_id"])
-@@ -1455,10 +1515,17 @@ class MooncakeConnectorScheduler:
+@@ -1455,10 +1515,22 @@ class MooncakeConnectorScheduler:
          delay_free_blocks = any(len(group) > 0 for group in block_ids)
  
          if delay_free_blocks:
@@ -217,19 +217,24 @@ index ebc7db3..9b26023 100644
 -            )
 +            selected = self.get_sw_clipped_blocks(block_ids)
 +            if self.qsa_handoff_group_size:
-+                # HiSparse can reserve host pages beyond the truncated prompt.
-+                # Mooncake matches suffixes on a partial hit, so an unused tail
-+                # page would shift every imported page by one.
++                # MTP may reserve a host or index page past the QSA cut.
++                # Mooncake matches suffixes on a partial hit, so dropping
++                # unused pages must precede that match. State slots are not
++                # addressed by prompt position.
 +                dcp = self.vllm_config.parallel_config.decode_context_parallel_size
 +                for i, group in enumerate(self.kv_cache_config.transfer_groups):
-+                    if group.host_resident:
++                    if group.host_resident or (
++                        group.dcp_sharded
++                        and issubclass(group.manager_cls, FullAttentionManager)
++                    ):
 +                        span = group.block_size * (dcp if group.dcp_sharded else 1)
-+                        selected[i] = selected[i][: cdiv(request.num_prompt_tokens, span)]
++                        pages = cdiv(request.num_prompt_tokens, span)
++                        selected[i] = selected[i][:pages]
 +            self._reqs_need_send[request.request_id] = (request, selected)
  
          return delay_free_blocks, None
  
-@@ -1658,6 +1725,13 @@ class MooncakeConnectorWorker:
+@@ -1658,6 +1730,13 @@ class MooncakeConnectorWorker:
          self.cache_config = vllm_config.cache_config
          self.kv_cache_config = kv_cache_config
          self.use_mla = self.model_config.use_mla
@@ -243,7 +248,7 @@ index ebc7db3..9b26023 100644
          self._physical_blocks_per_logical_kv_block = 1
          self._sync_block_size_with_kernel()
  
-@@ -1755,6 +1829,8 @@ class MooncakeConnectorWorker:
+@@ -1755,6 +1834,8 @@ class MooncakeConnectorWorker:
              tp_rank=self.tp_rank,
              pp_rank=self.pp_rank,
              addr=worker_addr,
@@ -252,7 +257,7 @@ index ebc7db3..9b26023 100644
          )
          timeout = envs.VLLM_MOONCAKE_CONNECTOR_TIMEOUT
          max_attempts = _BOOTSTRAP_MAX_ATTEMPTS
-@@ -1891,6 +1967,22 @@ class MooncakeConnectorWorker:
+@@ -1891,6 +1972,22 @@ class MooncakeConnectorWorker:
          self, identity: bytes, sock: zmq.asyncio.Socket, meta: MooncakeXferMetadata
      ):
          pending_reqs: dict[ReqId, SendBlockMeta] = {}
@@ -275,7 +280,7 @@ index ebc7db3..9b26023 100644
          remote_tp_ranks = self.transfer_topo.handshake_target_ranks(meta.remote_tp_size)
          if meta.remote_tp_rank not in remote_tp_ranks:
              # This D worker does not pair with the P worker.
-@@ -2003,8 +2095,21 @@ class MooncakeConnectorWorker:
+@@ -2003,8 +2100,21 @@ class MooncakeConnectorWorker:
          async def wait_and_ret(
              d_req_id: ReqId, send_meta: SendBlockMeta
          ) -> tuple[ReqId, SendBlockMeta]:
@@ -299,7 +304,7 @@ index ebc7db3..9b26023 100644
  
          wait_tasks = [
              asyncio.create_task(wait_and_ret(d_req_id, send_meta))
-@@ -2041,11 +2146,12 @@ class MooncakeConnectorWorker:
+@@ -2041,11 +2151,12 @@ class MooncakeConnectorWorker:
                  else MooncakeXferResponseStatus.FINISH
              )
              ready_reqs: list[tuple[ReqId, SendBlockMeta]] = []
@@ -313,7 +318,7 @@ index ebc7db3..9b26023 100644
                      # Mark it sending to avoid expiration.
                      send_meta.sending += 1
                      if not send_meta.need_send:
-@@ -2053,8 +2159,11 @@ class MooncakeConnectorWorker:
+@@ -2053,8 +2164,11 @@ class MooncakeConnectorWorker:
                              send_meta, remote_tp_ranks, meta.remote_pp_size
                          )
                      ready_reqs.append((d_req_id, send_meta))
@@ -326,7 +331,7 @@ index ebc7db3..9b26023 100644
                      logger.warning(
                          "Request %s expired before sending on P side.", d_req_id
                      )
-@@ -2071,6 +2180,9 @@ class MooncakeConnectorWorker:
+@@ -2071,6 +2185,9 @@ class MooncakeConnectorWorker:
                  local_regions,
                  remote_regions,
              )
@@ -336,7 +341,7 @@ index ebc7db3..9b26023 100644
              err_req_set = set(err_reqs)
              ok_ready_reqs = [
                  (d_req_id, send_meta)
-@@ -3104,6 +3216,18 @@ class MooncakeConnectorWorker:
+@@ -3104,6 +3221,18 @@ class MooncakeConnectorWorker:
                  data: dict = response.json()
                  for _, dp_entry in data.items():
                      remote_engine_id = dp_entry["engine_id"]
@@ -355,7 +360,7 @@ index ebc7db3..9b26023 100644
                      self._remote_agents[remote_engine_id] = {
                          int(tp_rank): {
                              int(pp_rank): worker_addr
-@@ -3289,10 +3413,20 @@ class MooncakeConnectorWorker:
+@@ -3289,10 +3418,20 @@ class MooncakeConnectorWorker:
                          local_block_ids=[],
                          ready=asyncio.Event(),
                      )
@@ -376,7 +381,7 @@ index ebc7db3..9b26023 100644
  
      async def _send_lease_heartbeats(
          self, lease_heartbeats: dict[EngineId, LeaseHeartbeat]
-@@ -3519,6 +3653,9 @@ class MooncakeConnectorWorker:
+@@ -3519,6 +3658,9 @@ class MooncakeConnectorWorker:
                  remote_tp_size=self.tp_size,
                  remote_tp_rank=self.tp_rank,
                  remote_pp_size=self.pp_size,
@@ -386,7 +391,7 @@ index ebc7db3..9b26023 100644
                  layout_id=self._kv_layout_id,
                  req_blocks=req_blocks,
                  kv_caches_base_addr=[],
-@@ -3531,6 +3668,9 @@ class MooncakeConnectorWorker:
+@@ -3531,6 +3673,9 @@ class MooncakeConnectorWorker:
              remote_tp_size=self.tp_size,
              remote_tp_rank=self.tp_rank,
              remote_pp_size=self.pp_size,
