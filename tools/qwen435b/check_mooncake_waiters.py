@@ -66,6 +66,48 @@ class MooncakePageTests(unittest.TestCase):
         scheduler.request_finished(request, blocks)
         self.assertEqual(scheduler._reqs_need_send["producer"][1], list(blocks))
 
+    def test_only_live_state_crosses_a_complete_qwen4_mtp_window(self):
+        worker = object.__new__(mc.MooncakeConnectorWorker)
+        worker._physical_blocks_per_logical_kv_block = 1
+        attention = SimpleNamespace(manager_cls=mc.FullAttentionManager)
+        state = SimpleNamespace(manager_cls=mc.MambaManager)
+        worker.kv_cache_config = SimpleNamespace(transfer_groups=[attention, state])
+        regions = [mc.TransferRegion(str(i), i, 0, 32, 32, i) for i in (0, 1)]
+        # The producer still holds the previous state. Neither endpoint's
+        # live page has the lowest physical id. A prefix hit skips KV page 1.
+        source = [0, 24, 0, 23, 12, 14, 16]
+        dest = [0, 31, 17, 21, 19]
+        for qsa, apc, drafts, local, remote, expected in (
+            (4, True, 3, source, dest, [(23, 31)]),
+            (4, True, 3, source, [], []),
+            (4, True, 3, source, [0, 31], [(16, 31)]),
+            (4, True, 3, source, [31, 0, 17, 21, 19], None),
+            (4, True, 3, [23, 0, 12, 14, 16], dest, None),
+            (4, True, 0, source, dest, None),
+            (4, False, 3, source, dest, None),
+            (0, True, 3, source, dest, None),
+        ):
+            with self.subTest(qsa=qsa, apc=apc, drafts=drafts, src=local, dst=remote):
+                worker.qsa_handoff_group_size = qsa
+                state.manager_config = SimpleNamespace(
+                    params=mc.MambaManager.Params(
+                        enable_prefix_caching=apc, num_speculative_blocks=drafts,
+                    ),
+                )
+                src = SimpleNamespace(local_block_ids=[[1, 2], local.copy()])
+                dst = SimpleNamespace(req_blocks={"d": ("x", [[3], remote.copy()])})
+                kv, recurrent = worker._get_request_block_runs(
+                    "d", src, dst, regions, regions,
+                )
+                self.assertEqual(list(zip(*kv[:2])), [(2, 3)])
+                self.assertCountEqual(
+                    list(zip(*recurrent[:2])),
+                    expected if expected is not None
+                    else [(23, 31), (12, 17), (14, 21), (16, 19)],
+                )
+                self.assertEqual(src.local_block_ids[1], local)
+                self.assertEqual(dst.req_blocks["d"][1][1], remote)
+
     def test_stopped_prefill_hands_off_only_a_completed_qwen4_prefix(self):
         from vllm.v1.core.sched.utils import check_stop
 

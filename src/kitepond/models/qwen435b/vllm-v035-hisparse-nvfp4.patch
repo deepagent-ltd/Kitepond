@@ -62,7 +62,7 @@ index 0a64759..7b9569e 100644
                      "HiSparse does not support decode context parallelism."
                  )
 diff --git a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
-index ebc7db3..7f90952 100644
+index ebc7db3..71e9134 100644
 --- a/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
 +++ b/vllm/distributed/kv_transfer/kv_connector/v1/mooncake/mooncake_connector.py
 @@ -648,6 +648,18 @@ def _get_tensor_dense_flag(tensor: torch.Tensor) -> bool | None:
@@ -341,7 +341,31 @@ index ebc7db3..7f90952 100644
              err_req_set = set(err_reqs)
              ok_ready_reqs = [
                  (d_req_id, send_meta)
-@@ -3104,6 +3221,18 @@ class MooncakeConnectorWorker:
+@@ -2363,6 +2480,23 @@ class MooncakeConnectorWorker:
+                 elif n_local > n_remote:
+                     # Partial prefix cache hit: just read uncomputed blocks.
+                     local_group = local_group[-n_remote:] if n_remote > 0 else []
++                if is_mamba_group and getattr(self, "qsa_handoff_group_size", 0):
++                    params = group_specs[group_index].manager_config.params
++                    offered = send_meta.local_block_ids[group_index]
++                    requested = remote_block_ids_per_group[group_index]
++                    # Match the suffix before selecting the live state. In a
++                    # complete Qwen4 MTP window only its first slot holds the
++                    # prefill result. Decode overwrites the draft slots.
++                    if (
++                        isinstance(params, MambaManager.Params)
++                        and params.enable_prefix_caching
++                        and params.num_speculative_blocks > 0
++                        and n_remote == 1 + params.num_speculative_blocks
++                        and local_group == offered[-n_remote:]
++                        and remote_group == requested[-n_remote:]
++                    ):
++                        local_group = local_group[:1]
++                        remote_group = remote_group[:1]
+                 local_block_ids_by_group.append(local_group)
+                 remote_block_ids_by_group.append(remote_group)
+ 
+@@ -3104,6 +3238,18 @@ class MooncakeConnectorWorker:
                  data: dict = response.json()
                  for _, dp_entry in data.items():
                      remote_engine_id = dp_entry["engine_id"]
@@ -360,7 +384,7 @@ index ebc7db3..7f90952 100644
                      self._remote_agents[remote_engine_id] = {
                          int(tp_rank): {
                              int(pp_rank): worker_addr
-@@ -3289,10 +3418,20 @@ class MooncakeConnectorWorker:
+@@ -3289,10 +3435,20 @@ class MooncakeConnectorWorker:
                          local_block_ids=[],
                          ready=asyncio.Event(),
                      )
@@ -381,7 +405,7 @@ index ebc7db3..7f90952 100644
  
      async def _send_lease_heartbeats(
          self, lease_heartbeats: dict[EngineId, LeaseHeartbeat]
-@@ -3519,6 +3658,9 @@ class MooncakeConnectorWorker:
+@@ -3519,6 +3675,9 @@ class MooncakeConnectorWorker:
                  remote_tp_size=self.tp_size,
                  remote_tp_rank=self.tp_rank,
                  remote_pp_size=self.pp_size,
@@ -391,7 +415,7 @@ index ebc7db3..7f90952 100644
                  layout_id=self._kv_layout_id,
                  req_blocks=req_blocks,
                  kv_caches_base_addr=[],
-@@ -3531,6 +3673,9 @@ class MooncakeConnectorWorker:
+@@ -3531,6 +3690,9 @@ class MooncakeConnectorWorker:
              remote_tp_size=self.tp_size,
              remote_tp_rank=self.tp_rank,
              remote_pp_size=self.pp_size,
