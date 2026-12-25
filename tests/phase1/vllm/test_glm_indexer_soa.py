@@ -5,6 +5,7 @@ from dataclasses import replace
 
 import pytest
 import torch
+
 from kitepond.integrations.mooncake.window import manifest_digest, plan_windows
 from kitepond.integrations.vllm.glm_terminal_manifest import FencedTerminalSource
 from kitepond.models.glm5next.cold_restore import ColdRestoreLayout, RestoreLayer
@@ -23,25 +24,28 @@ def _layout(boundary):
     )
 
 
-def _cache(layout, rank, blocks, fill):
+def _cache(layout, rank, blocks, fill, tile_rows=None):
     tensor = torch.full((8, 1, _PAGE_ROWS, _ROW_BYTES), fill, dtype=torch.uint8)
-    ref = RestoreLayer(_INDEXER, tensor, blocks)
+    ref = RestoreLayer(_INDEXER, tensor, blocks, indexer_tile_rows=tile_rows)
     return ColdRestoreLayout(layout, rank, (ref,)), tensor.view(8, -1)
 
 
-def _populate_native(pages, blocks, boundary, rank):
+def _populate_native(pages, blocks, boundary, rank, tile_rows):
+    tile_rows = tile_rows or _PAGE_ROWS
     rows = []
     for pool in range(rank, boundary // 4, 4):
         local = pool // 4
-        # Mirror the stock CUDA KPool writer: keys first, then scales at 8192.
-        page, offset = divmod(local, _PAGE_ROWS)
+        # The CUDA writer places scales after all keys of each kernel tile.
+        page, row = divmod(local, _PAGE_ROWS)
+        tile, offset = divmod(row, tile_rows)
+        base = tile * tile_rows * _ROW_BYTES
         k = (torch.arange(_KEYS, dtype=torch.int) + 31 + pool) % 255
         ks = k.to(torch.uint8)
         scale = torch.tensor([0.125 + pool / 256], dtype=torch.float32).view(
             torch.uint8
         )
-        dst_key = offset * _KEYS
-        dst_scale = _PAGE_ROWS * _KEYS + offset * _SCALE
+        dst_key = base + offset * _KEYS
+        dst_scale = base + tile_rows * _KEYS + offset * _SCALE
         pages[blocks[page], dst_key : dst_key + _KEYS] = ks
         pages[blocks[page], dst_scale : dst_scale + _SCALE] = scale
         rows.append(torch.cat((ks, scale)))
@@ -50,17 +54,22 @@ def _populate_native(pages, blocks, boundary, rank):
 
 @pytest.mark.parametrize("boundary", (1032, 2064, 4128))
 @pytest.mark.parametrize("rank", range(4))
-def test_indexer_streams_only_actual_stock_key_and_scale_bytes(boundary, rank):
+@pytest.mark.parametrize("src_tile,dst_tile", ((None, None), (16, 32)))
+def test_indexer_streams_only_actual_stock_key_and_scale_bytes(
+    boundary, rank, src_tile, dst_tile
+):
     layout = _layout(boundary)
     source_blocks = (7, 3, 5, 2, 1)
     destination_blocks = (1, 4, 6, 2, 7)
-    source, source_pages = _cache(layout, rank, source_blocks, 211)
-    expected = _populate_native(source_pages, source_blocks, boundary, rank)
+    source, source_pages = _cache(layout, rank, source_blocks, 211, src_tile)
+    expected = _populate_native(source_pages, source_blocks, boundary, rank, src_tile)
     fenced = FencedTerminalSource(source, "a" * 64, "b" * 64, ())
 
-    cold, cold_pages = _cache(replace(layout, epoch=4), rank, destination_blocks, 221)
+    cold, cold_pages = _cache(
+        replace(layout, epoch=4), rank, destination_blocks, 221, dst_tile
+    )
     reference = torch.full_like(cold_pages, 221)
-    _populate_native(reference, destination_blocks, boundary, rank)
+    _populate_native(reference, destination_blocks, boundary, rank, dst_tile)
 
     # FSL2 can split across physical pages. Verify direct stock offsets,
     # so using the same wrong read and write cannot make the probe pass.
@@ -76,7 +85,7 @@ def test_indexer_streams_only_actual_stock_key_and_scale_bytes(boundary, rank):
     # The positive warm reverse and ordinary forward use the same format.
     outgoing = GlmRankWindowPlan(source, 0)
     for read_final in (None, fenced.read_chunk):
-        live, live_pages = _cache(layout, rank, destination_blocks, 221)
+        live, live_pages = _cache(layout, rank, destination_blocks, 221, dst_tile)
         incoming = GlmRankWindowPlan(live, 0)
         assert outgoing.manifest() == incoming.manifest()
         for window in plan_windows(outgoing.manifest()):

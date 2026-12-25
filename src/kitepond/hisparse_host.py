@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Provide exclusive, page-aligned host backing for single-node DP8 HiSparse."""
+"""Provide exclusive, page-aligned host backing for single-node HiSparse."""
 
 from __future__ import annotations
 
@@ -22,8 +22,10 @@ DP_SIZE = 8
 logger = logging.getLogger(__name__)
 
 
-def read_policy(path: Path) -> tuple[Path, int, int]:
+def read_policy(path: Path, *, num_ranks: int = DP_SIZE) -> tuple[Path, int, int]:
     """Resolve one policy file and validate its per-rank and aggregate budgets."""
+    if type(num_ranks) is not int or num_ranks < 1:
+        raise ValueError("HiSparse host policy needs a positive rank count")
     path = path.resolve(strict=True)
     with path.open(encoding="utf-8") as file:
         budgets = json.load(file)
@@ -40,10 +42,10 @@ def read_policy(path: Path) -> tuple[Path, int, int]:
         or rank_bytes < mmap.PAGESIZE
         or rank_bytes % mmap.PAGESIZE
         or type(total_bytes) is not int
-        or DP_SIZE * rank_bytes > total_bytes
+        or num_ranks * rank_bytes > total_bytes
     ):
         raise ValueError(
-            "Eight positive page-aligned rank_bytes budgets must fit in total_bytes"
+            f"{num_ranks} page-aligned rank_bytes budgets must fit in total_bytes"
         )
     return path, rank_bytes, total_bytes
 
@@ -54,8 +56,7 @@ def _unlock_rank(fds: list[int]) -> None:
 
 
 def _reserve_rank(path: Path, rank: int) -> list[int]:
-    # Honor both legacy lock names. One policy budgets one set of eight
-    # slots, even when workers use different provider entry points.
+    # All providers using one policy share the same rank slots.
     fds: list[int] = []
     try:
         for suffix in (f"rank{rank}", f"dcp-rank{rank}"):
@@ -70,7 +71,14 @@ def _reserve_rank(path: Path, rank: int) -> list[int]:
 
 
 def _acquire_rank_backing(
-    *, instance_id: str, rank: int, size: int, policy_env: str, owner: str
+    *,
+    instance_id: str,
+    rank: int,
+    size: int,
+    policy_env: str,
+    owner: str,
+    num_ranks: int = DP_SIZE,
+    allocate: Callable[[int], mmap.mmap] | None = None,
 ) -> tuple[torch.Tensor, Callable[[], None]]:
     if not isinstance(instance_id, str) or not instance_id:
         raise ValueError(f"HiSparse {owner} backing requires a non-empty instance_id")
@@ -78,7 +86,7 @@ def _acquire_rank_backing(
     value = os.environ.get(policy_env)
     if not value or not Path(value).is_absolute():
         raise ValueError(f"{policy_env} must name an absolute policy file")
-    policy, rank_bytes, total_bytes = read_policy(Path(value))
+    policy, rank_bytes, total_bytes = read_policy(Path(value), num_ranks=num_ranks)
     mapped = (size + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE
     if mapped > rank_bytes:
         raise ValueError(
@@ -96,8 +104,10 @@ def _acquire_rank_backing(
         ) from error
 
     try:
-        region: mmap.mmap | None = mmap.mmap(
-            -1, mapped, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS
+        region: mmap.mmap | None = (
+            allocate(mapped)
+            if allocate is not None
+            else mmap.mmap(-1, mapped, flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS)
         )
         backing = torch.frombuffer(region, dtype=torch.int8)
     except BaseException:
@@ -137,6 +147,94 @@ def _acquire_rank_backing(
     return backing, release
 
 
+def acquire_peer_backing(
+    *,
+    instance_id: str,
+    dp_rank: int,
+    size_bytes: int,
+    boot_id: str,
+    layout_sha256: str,
+    directory: Path,
+    dp_size: int = DP_SIZE,
+) -> tuple[torch.Tensor, Callable[..., bool], Callable[[], None]]:
+    """Share one host tensor with read-only GLM peers on the same node.
+
+    Call instead of acquire, before native registration. The returned functions
+    serve one peer mapping request and retire the publisher respectively. Stop
+    serving, drain all reads and unregister before retirement. Torch views
+    retain the rank lock independently of the publisher. Pass the same dp_size
+    for every owner using this policy.
+    """
+    from .models.glm5next.region_socket import RegionPublisher
+    from .models.glm5next.shared_region import NativeHiSparseMemfdRegion
+
+    _validate_dp(dp_rank, size_bytes, dp_size)
+    publisher: RegionPublisher | None = None
+
+    def allocate(nbytes: int) -> mmap.mmap:
+        nonlocal publisher
+        region = NativeHiSparseMemfdRegion.create(
+            nbytes,
+            authority_engine_id=instance_id,
+            authority_boot_id=boot_id,
+            source_rank=dp_rank,
+            layout_sha256=layout_sha256,
+            peer=True,
+        )
+        try:
+            publisher = RegionPublisher(directory, region)
+        except BaseException:
+            region.close()
+            raise
+        return region.mapping
+
+    try:
+        backing, release = _acquire_rank_backing(
+            instance_id=instance_id,
+            rank=dp_rank,
+            size=size_bytes,
+            policy_env=POLICY_ENV,
+            owner="DP",
+            num_ranks=dp_size,
+            allocate=allocate,
+        )
+    except BaseException:
+        if publisher is not None:
+            try:
+                publisher.close()
+            finally:
+                publisher.region.close()
+        raise
+
+    def serve_one(*, accept_timeout: float) -> bool:
+        if publisher is None:
+            raise RuntimeError("DP peer region retired")
+        return publisher.serve_one(accept_timeout=accept_timeout)
+
+    def retire() -> None:
+        nonlocal publisher
+        if publisher is None:
+            return
+        active, publisher = publisher, None
+        try:
+            active.close()
+        finally:
+            # Do not close the mmap while a native alias may still exist.
+            os.close(active.region.fd)
+            release()
+
+    return backing, serve_one, retire
+
+
+def _validate_dp(dp_rank: int, size_bytes: int, dp_size: int = DP_SIZE) -> None:
+    if type(dp_size) is not int or dp_size < 1:
+        raise ValueError("HiSparse host backing needs a positive DP size")
+    if type(dp_rank) is not int or not 0 <= dp_rank < dp_size:
+        raise ValueError(f"HiSparse host backing requires a DP rank in [0, {dp_size})")
+    if type(size_bytes) is not int or size_bytes <= 0 or size_bytes % mmap.PAGESIZE:
+        raise ValueError("HiSparse host backing size must be positive and page-aligned")
+
+
 def acquire(
     *, instance_id: str, dp_rank: int, size_bytes: int
 ) -> HiSparseHostMemoryLease:
@@ -145,10 +243,7 @@ def acquire(
     vLLM registers the pages and calls release after unregistering them.
     A surviving tensor view keeps the reservation until its storage dies.
     """
-    if type(dp_rank) is not int or not 0 <= dp_rank < DP_SIZE:
-        raise ValueError("HiSparse host backing requires a DP rank from 0 through 7")
-    if type(size_bytes) is not int or size_bytes <= 0 or size_bytes % mmap.PAGESIZE:
-        raise ValueError("HiSparse host backing size must be positive and page-aligned")
+    _validate_dp(dp_rank, size_bytes)
 
     from vllm.v1.hisparse.runtime import HiSparseHostMemoryLease
 

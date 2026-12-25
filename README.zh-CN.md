@@ -50,7 +50,7 @@ DP8 的 `--max-num-seqs` 按 rank 生效。TP8/DCP1 使用默认 384 GiB 共享�
 
 ### 安装 WHL 并启动
 
-从 [GitHub Releases](https://github.com/deepagent-ltd/Kitepond/releases) 获取 WHL 和校验文件，或[从源码构建](#从源码构建-whl)。每次合入 `main` 都会发布带源码提交标签的预发布包。启动示例默认开启 MTP3 和自动前缀缓存，三个 GLM 示例各使用 384 GiB 主存 KV 池。将 `KITEPOND_DIR` 指向同版本的源码目录或解压后的源码包，在 GPU 宿主机执行下面的命令。
+从 [GitHub Releases](https://github.com/deepagent-ltd/Kitepond/releases) 获取 WHL 和校验文件，或[从源码构建](#从源码构建-whl)。稳定版本号更新合入 `main` 后会自动发布。启动示例默认开启 MTP3 和自动前缀缓存，三个 GLM 示例各使用 384 GiB 主存 KV 池。将 `KITEPOND_DIR` 指向同版本的源码目录或解压后的源码包，在 GPU 宿主机执行下面的命令。
 
 ```bash
 VLLM_IMAGE=vllm/vllm-openai@sha256:cf5b2fdd087eb4f6d261736967cc5cde974bd22ff4df50365f8fa419b6b4c484
@@ -69,7 +69,7 @@ docker run --rm -it --gpus all --network host --shm-size 16g \
 
 ```bash
 uv pip install --system --offline --no-index --no-deps \
-  /artifacts/kitepond-0.2.2-py3-none-any.whl
+  /artifacts/kitepond-0.2.3-py3-none-any.whl
 
 policy_dir=$(mktemp -d)
 printf '%s\n' '{"rank_bytes":51539607552,"total_bytes":412316860416}' > "$policy_dir/policy.json"
@@ -124,7 +124,7 @@ Qwen3.8-Flash-Next-FP8 使用 DCP4。在上面的 WHL 示例中，将权重挂�
 ```bash
 vllm_overlay=$(mktemp -d)
 bash tools/qwen435b/install_vllm.sh "$vllm_overlay"
-python3 -m pip install --no-index --no-deps /artifacts/kitepond-0.2.2-py3-none-any.whl
+python3 -m pip install --no-index --no-deps /artifacts/kitepond-0.2.3-py3-none-any.whl
 export PYTHONPATH="$vllm_overlay${PYTHONPATH:+:$PYTHONPATH}"
 bash examples/serve_qwen4_35b_nvfp4.sh /models/Qwen4-35B-A3B-NVFP4 tp1
 ```

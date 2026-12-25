@@ -11,7 +11,7 @@ from pathlib import Path
 from types import ModuleType
 from unittest.mock import patch
 
-from kitepond.hisparse_host import POLICY_ENV, acquire
+from kitepond.hisparse_host import POLICY_ENV, acquire, acquire_peer_backing
 
 
 @dataclass(frozen=True)
@@ -80,7 +80,9 @@ class HostBackingTest(unittest.TestCase):
     def test_exact_alignment_and_independent_backing(self):
         leases = [self._acquire(rank) for rank in range(8)]
         buffers = [lease.buffer for lease in leases]
-        addresses = [ctypes.addressof(ctypes.c_byte.from_buffer(buf)) for buf in buffers]
+        addresses = [
+            ctypes.addressof(ctypes.c_byte.from_buffer(buf)) for buf in buffers
+        ]
         self.assertEqual(len(set(addresses)), 8)
         for rank, (address, buf) in enumerate(zip(addresses, buffers)):
             self.assertEqual(address % mmap.PAGESIZE, 0)
@@ -130,7 +132,63 @@ class HostBackingTest(unittest.TestCase):
         self.assertTrue(contender())
 
     def test_mapping_failure_releases_rank(self):
-        with patch("kitepond.hisparse_host.mmap.mmap", side_effect=OSError("failed")):
-            with self.assertRaisesRegex(OSError, "failed"):
-                self._acquire()
+        with (
+            patch("kitepond.hisparse_host.mmap.mmap", side_effect=OSError("failed")),
+            self.assertRaisesRegex(OSError, "failed"),
+        ):
+            self._acquire()
         self._acquire().release()
+
+    def _peer(self, rank, **kwargs):
+        return acquire_peer_backing(
+            instance_id="worker",
+            dp_rank=rank,
+            size_bytes=mmap.PAGESIZE,
+            boot_id="session",
+            layout_sha256="f" * 64,
+            directory=self.policy.parent,
+            **kwargs,
+        )
+
+    @unittest.skipUnless(hasattr(os, "memfd_create"), "Linux memfd registration")
+    def test_peer_budget_uses_the_actual_number_of_owners(self):
+        for count in (2, 12):
+            self._write_policy(total_bytes=count * mmap.PAGESIZE)
+            with self.assertRaisesRegex(ValueError, "DP rank"):
+                self._peer(count, dp_size=count)
+            with self.assertRaisesRegex(ValueError, "must fit in total_bytes"):
+                self._peer(0, dp_size=count + 1)
+            backing, _, retire = self._peer(count - 1, dp_size=count)
+            self.assertEqual(backing.nbytes, mmap.PAGESIZE)
+            retire()
+            del backing
+
+    @unittest.skipUnless(hasattr(os, "memfd_create"), "Linux memfd registration")
+    def test_failed_peer_publication_returns_the_slot_for_immediate_retry(self):
+        path = self.policy.parent / "peer-region-0.sock"
+        path.write_bytes(b"busy")
+        with self.assertRaises(OSError):
+            self._peer(0)
+        self.assertEqual(path.read_bytes(), b"busy")
+        path.unlink()
+        with (
+            patch("torch.frombuffer", side_effect=RuntimeError("registration failed")),
+            self.assertRaisesRegex(RuntimeError, "registration failed"),
+        ):
+            self._peer(0)
+        self.assertFalse(path.exists())
+        self._acquire(0).release()
+
+    @unittest.skipUnless(hasattr(os, "memfd_create"), "Linux memfd registration")
+    def test_peer_publication_uses_the_same_budget_and_follows_tensor_lifetime(self):
+        backing, serve, retire = self._peer(7)
+        alias = backing[:1]
+        retire()
+        retire()
+        del backing
+        with self.assertRaises(RuntimeError):
+            serve(accept_timeout=0.1)
+        with self.assertRaisesRegex(RuntimeError, "already holds a host lease"):
+            self._acquire(7)
+        del alias
+        self._acquire(7).release()

@@ -268,9 +268,16 @@ jobs:
               exit 1
             fi
             if [[ "$release" == '{}' ]]; then
+              # Web merges may leave the notes on the PR commit before the merge commit.
+              body=$(jq -r --arg sha "$SOURCE_SHA" '
+                [select(.head_commit.id == $sha) | (.commits // [.head_commit])[]
+                  | (.message // "") | split("\n")[]
+                  | select(startswith("Release-note: ")) | ltrimstr("Release-note: ")
+                  | select(length > 0)] + ["Built from \($sha)."] | join("\n\n")
+              ' "$GITHUB_EVENT_PATH")
               release=$(gh api --method POST "repos/$GITHUB_REPOSITORY/releases" \
                 -f tag_name="$RELEASE_TAG" -f target_commitish="$SOURCE_SHA" \
-                -f name="Kitepond $RELEASE_TAG" -f body="Built from $SOURCE_SHA." \
+                -f name="Kitepond $RELEASE_TAG" -f body="$body" \
                 -F draft=true -F prerelease=false -f make_latest=false)
             fi
             STAGE_DRAFT=$(jq -er '.draft | tostring' <<<"$release")
