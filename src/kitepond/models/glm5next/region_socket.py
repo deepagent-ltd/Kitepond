@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
-"""Pass the existing D region to local GLM P workers without copying pages."""
+"""Share native GLM host pages with local workers or read-only DP peers."""
 
 from __future__ import annotations
 
@@ -13,16 +13,24 @@ import struct
 from dataclasses import asdict
 from pathlib import Path
 
-from .shared_region import NativeHiSparseMemfdRegion, NativeHiSparseRegionDescriptor
+from .shared_region import (
+    PEER_REGION,
+    NativeHiSparseMemfdRegion,
+    NativeHiSparseRegionDescriptor,
+)
 
 _MAX_PACKET = 16 * 1024
 _CREDENTIALS = struct.Struct("iII")
 _FD_SIZE = array.array("i").itemsize
 
 
-def _scope(engine_id, boot_id, rank, layout_sha256) -> dict:
+def _scope(engine_id, boot_id, rank, layout_sha256, peer) -> dict:
     return {
-        "schema": "kitepond.glm-host-region-request.v1",
+        "schema": (
+            "kitepond.glm-dp-peer-region-request.v1"
+            if peer
+            else "kitepond.glm-host-region-request.v1"
+        ),
         "engine_id": engine_id,
         "boot_id": boot_id,
         "rank": rank,
@@ -37,9 +45,11 @@ def _identities(conn: socket.socket) -> tuple[int, int]:
     return pid, uid
 
 
-def _endpoint(directory: Path, rank: int) -> Path:
-    if type(rank) is not int or not 0 <= rank < 4:
-        raise ValueError("GLM rank must be in [0, 4)")
+def _endpoint(directory: Path, rank: int, peer: bool) -> Path:
+    if type(peer) is not bool:
+        raise ValueError("Expected a boolean peer mode")
+    if type(rank) is not int or rank < 0 or (not peer and rank >= 4):
+        raise ValueError("Invalid GLM region rank")
     metadata = directory.lstat()
     if (
         not stat.S_ISDIR(metadata.st_mode)
@@ -47,7 +57,8 @@ def _endpoint(directory: Path, rank: int) -> Path:
         or metadata.st_mode & 0o077
     ):
         raise ValueError("GLM region socket needs a private owner-only directory")
-    return directory / f"host-region-{rank}.sock"
+    name = "peer-region" if peer else "host-region"
+    return directory / f"{name}-{rank}.sock"
 
 
 class RegionPublisher:
@@ -57,15 +68,19 @@ class RegionPublisher:
         if not region.owner or region.descriptor.owner_pid != os.getpid():
             raise ValueError("Only the native region owner can publish its FD")
         self.region = region
-        self.path = _endpoint(directory, region.descriptor.source_rank)
+        self.peer = region.descriptor.schema == PEER_REGION
+        region.descriptor.validate(peer=self.peer)
+        self.path = _endpoint(directory, region.descriptor.source_rank, self.peer)
         self.listener = socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET)
+        self.inode: int | None = None
         try:
             self.listener.bind(str(self.path))
-            self.listener.listen(4)
+            self.inode = self.path.lstat().st_ino
+            # DP peers can all attach at startup, independently of DCP size.
+            self.listener.listen(socket.SOMAXCONN if self.peer else 4)
         except BaseException:
-            self.listener.close()
+            self.close()
             raise
-        self.inode = self.path.lstat().st_ino
 
     def serve_one(self, *, accept_timeout: float) -> bool:
         self.listener.settimeout(accept_timeout)
@@ -84,19 +99,27 @@ class RegionPublisher:
                     desc.authority_boot_id,
                     desc.source_rank,
                     desc.layout_sha256,
+                    self.peer,
                 ):
                     return False
-                socket.send_fds(
-                    conn, [json.dumps(asdict(desc)).encode()], [self.region.fd]
-                )
+                metadata = [json.dumps(asdict(desc)).encode()]
+                if self.peer:
+                    # dup() would retain the owner's writable file description.
+                    with open(f"/proc/self/fd/{self.region.fd}", "rb") as src:
+                        socket.send_fds(conn, metadata, [src.fileno()])
+                else:
+                    socket.send_fds(conn, metadata, [self.region.fd])
             except (OSError, ValueError, RecursionError):
                 return False
         return True
 
     def close(self) -> None:
         self.listener.close()
+        inode, self.inode = self.inode, None
+        if inode is None:
+            return
         try:
-            if self.path.lstat().st_ino == self.inode:
+            if self.path.lstat().st_ino == inode:
                 self.path.unlink()
         except FileNotFoundError:
             pass
@@ -110,17 +133,23 @@ def join_region(
     source_rank: int,
     layout_sha256: str,
     map_bytes: int | None = None,
+    peer: bool = False,
 ) -> NativeHiSparseMemfdRegion:
+    """Attach to a writable DCP authority or a separate read-only DP endpoint."""
     with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as conn:
         conn.settimeout(5)
-        conn.connect(str(_endpoint(directory, source_rank)))
+        conn.connect(str(_endpoint(directory, source_rank, peer)))
         owner_pid, uid = _identities(conn)
         if uid != os.geteuid():
             raise PermissionError("Wrong GLM region owner UID")
         conn.sendall(
             json.dumps(
                 _scope(
-                    authority_engine_id, authority_boot_id, source_rank, layout_sha256
+                    authority_engine_id,
+                    authority_boot_id,
+                    source_rank,
+                    layout_sha256,
+                    peer,
                 )
             ).encode()
         )
@@ -145,6 +174,7 @@ def join_region(
             source_rank=source_rank,
             layout_sha256=layout_sha256,
             map_bytes=map_bytes,
+            peer=peer,
         )
     finally:
         for fd in fds:

@@ -50,7 +50,7 @@ The commands below serve on a single node. P/D handoff and NVMe tiering need sep
 
 ### Start with a wheel
 
-Get the wheel and checksum from [GitHub Releases](https://github.com/deepagent-ltd/Kitepond/releases) or [build from source](#build-the-wheel-from-source). Each merge to `main` publishes a prerelease tagged with its source commit. The launch examples enable MTP3 and automatic prefix caching. The three GLM examples use a 384 GiB host KV pool. Set `KITEPOND_DIR` to the matching Kitepond checkout or extracted source archive and run on the GPU host.
+Get the wheel and checksum from [GitHub Releases](https://github.com/deepagent-ltd/Kitepond/releases) or [build from source](#build-the-wheel-from-source). A stable version bump on `main` triggers a release. The launch examples enable MTP3 and automatic prefix caching. The three GLM examples use a 384 GiB host KV pool. Set `KITEPOND_DIR` to the matching Kitepond checkout or extracted source archive and run on the GPU host.
 
 ```bash
 VLLM_IMAGE=vllm/vllm-openai@sha256:cf5b2fdd087eb4f6d261736967cc5cde974bd22ff4df50365f8fa419b6b4c484
@@ -69,7 +69,7 @@ In the container, install the wheel and start GLM-5.3-Flash-NVFP4 on DP8 + EP8.
 
 ```bash
 uv pip install --system --offline --no-index --no-deps \
-  /artifacts/kitepond-0.2.2-py3-none-any.whl
+  /artifacts/kitepond-0.2.3-py3-none-any.whl
 
 policy_dir=$(mktemp -d)
 printf '%s\n' '{"rank_bytes":51539607552,"total_bytes":412316860416}' > "$policy_dir/policy.json"
@@ -124,7 +124,7 @@ Use `vllm/vllm-openai@sha256:626d4b152473e627bf5e90e91e4e37a654e9e3701c27926e89a
 ```bash
 vllm_overlay=$(mktemp -d)
 bash tools/qwen435b/install_vllm.sh "$vllm_overlay"
-python3 -m pip install --no-index --no-deps /artifacts/kitepond-0.2.2-py3-none-any.whl
+python3 -m pip install --no-index --no-deps /artifacts/kitepond-0.2.3-py3-none-any.whl
 export PYTHONPATH="$vllm_overlay${PYTHONPATH:+:$PYTHONPATH}"
 bash examples/serve_qwen4_35b_nvfp4.sh /models/Qwen4-35B-A3B-NVFP4 tp1
 ```

@@ -17,6 +17,9 @@ import os
 from dataclasses import asdict, dataclass
 from typing import Any
 
+AUTHORITY_REGION = "glm53f-hisparse-authority-region-v1"
+PEER_REGION = "glm53f-hisparse-dp-peer-region-v1"
+
 
 def _start_ticks(pid: int) -> int:
     # /proc/<pid>/stat comm may contain spaces and parentheses.
@@ -46,8 +49,10 @@ class NativeHiSparseRegionDescriptor:
     nbytes: int
     layout_sha256: str
 
-    def validate(self) -> None:
-        if self.schema != "glm53f-hisparse-authority-region-v1":
+    def validate(self, *, peer: bool = False) -> None:
+        if type(peer) is not bool or self.schema != (
+            PEER_REGION if peer else AUTHORITY_REGION
+        ):
             raise ValueError("Wrong authority-region schema")
         for name in ("authority_engine_id", "authority_boot_id"):
             if not isinstance(getattr(self, name), str) or not getattr(self, name):
@@ -62,8 +67,8 @@ class NativeHiSparseRegionDescriptor:
         ):
             if type(getattr(self, name)) is not int:
                 raise ValueError(f"{name} must be an integer")
-        if not 0 <= self.source_rank < 4:
-            raise ValueError("The first authority candidate requires DCP4")
+        if self.source_rank < 0 or (not peer and self.source_rank >= 4):
+            raise ValueError("Invalid rank for the selected GLM region")
         if min(self.owner_pid, self.owner_start_ticks, self.inode, self.nbytes) <= 0:
             raise ValueError("Invalid authority-region identity")
         if self.device_id < 0 or self.nbytes % mmap.PAGESIZE:
@@ -71,8 +76,8 @@ class NativeHiSparseRegionDescriptor:
         if not _hex64(self.layout_sha256):
             raise ValueError("Missing layout fingerprint")
 
-    def fingerprint(self) -> str:
-        self.validate()
+    def fingerprint(self, *, peer: bool = False) -> str:
+        self.validate(peer=peer)
         return hashlib.sha256(
             json.dumps(asdict(self), sort_keys=True, separators=(",", ":")).encode()
         ).hexdigest()
@@ -103,6 +108,7 @@ class NativeHiSparseMemfdRegion:
         authority_boot_id: str,
         source_rank: int,
         layout_sha256: str,
+        peer: bool = False,
     ) -> NativeHiSparseMemfdRegion:
         if type(nbytes) is not int or nbytes <= 0 or nbytes % mmap.PAGESIZE:
             raise ValueError("Native host extent must be positive and page aligned")
@@ -120,7 +126,7 @@ class NativeHiSparseMemfdRegion:
             )
             stat = os.fstat(fd)
             descriptor = NativeHiSparseRegionDescriptor(
-                schema="glm53f-hisparse-authority-region-v1",
+                schema=PEER_REGION if peer else AUTHORITY_REGION,
                 authority_engine_id=authority_engine_id,
                 authority_boot_id=authority_boot_id,
                 source_rank=source_rank,
@@ -131,7 +137,7 @@ class NativeHiSparseMemfdRegion:
                 nbytes=nbytes,
                 layout_sha256=layout_sha256,
             )
-            descriptor.validate()
+            descriptor.validate(peer=peer)
             mapping = mmap.mmap(fd, nbytes, flags=mmap.MAP_SHARED)
             return cls(fd, mapping, descriptor, owner=True)
         except BaseException:
@@ -151,12 +157,13 @@ class NativeHiSparseMemfdRegion:
         source_rank: int,
         layout_sha256: str,
         map_bytes: int | None = None,
+        peer: bool = False,
     ) -> NativeHiSparseMemfdRegion:
         # Own the received fd on entry, including all validation failures.
         fd = received_fd
         mapping = None
         try:
-            descriptor.validate()
+            descriptor.validate(peer=peer)
             if (
                 descriptor.authority_engine_id != authority_engine_id
                 or descriptor.authority_boot_id != authority_boot_id
@@ -182,7 +189,12 @@ class NativeHiSparseMemfdRegion:
                 or size % mmap.PAGESIZE
             ):
                 raise ValueError("Invalid native region mapping prefix")
-            mapping = mmap.mmap(fd, size, flags=mmap.MAP_SHARED)
+            if peer:
+                if fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE != os.O_RDONLY:
+                    raise ValueError("Peer reads require a read-only region FD")
+                mapping = mmap.mmap(fd, size, access=mmap.ACCESS_READ)
+            else:
+                mapping = mmap.mmap(fd, size, flags=mmap.MAP_SHARED)
             return cls(fd, mapping, descriptor, owner=False)
         except BaseException:
             if mapping is not None:
@@ -192,6 +204,8 @@ class NativeHiSparseMemfdRegion:
             raise
 
     def tensor(self) -> Any:
+        if not self.owner and self.descriptor.schema == PEER_REGION:
+            raise ValueError("A read-only peer mapping cannot back a writable tensor")
         import torch
 
         return torch.frombuffer(self.mapping, dtype=torch.uint8)

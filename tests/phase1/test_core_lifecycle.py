@@ -4,10 +4,12 @@
 """Exercise portable policy with one CPU ownership model."""
 
 import unittest
-from dataclasses import dataclass
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, replace
 
 from kitepond.core.contracts import Wait
 from kitepond.core.foreground import ForegroundInterestTable
+from kitepond.core.peer_prefix import NativePin, PeerPrefixDirectory, PeerReceive
 from kitepond.core.policy import (
     ColdJobScheduler,
     IdlePolicy,
@@ -18,6 +20,226 @@ from kitepond.core.policy import (
 
 NS = 1_000_000_000
 NOW = 1_800 * NS
+
+
+class PeerReadLifecycle(unittest.TestCase):
+    def setUp(self):
+        self.page = Handle(0)
+        self.directory = PeerPrefixDirectory(3, self.pin, max_tokens=32, max_entries=2)
+        self.offer = self.directory.publish(
+            range(10), {8: self.page}, namespace_sha256="b" * 64
+        )[0]
+
+    def pin(self, page, start, end):
+        if page.on_disk:
+            return None
+        page.live_reads += 1
+
+        def release():
+            page.live_reads -= 1
+
+        return NativePin((start, end), release)
+
+    def borrow(self, rank):
+        return self.directory.acquire(
+            self.offer, reader_rank=rank, request_id="r", local_tokens=4
+        )
+
+    def test_reset_and_cancellation_do_not_settle_an_inflight_read(self):
+        self.assertEqual(self.page.live_reads, 0)
+        read = self.borrow(1)
+        done = False
+        pages = self.directory.dispatch(read, drained=lambda: done)
+        self.assertEqual(pages, (4, 8))
+        with self.assertRaises(ValueError):
+            self.directory.dispatch(read, drained=lambda: True)
+        self.assertFalse(self.directory.reset())
+        self.assertFalse(self.directory.retire(read))
+        self.assertIsNone(self.borrow(2))
+        self.assertEqual(self.page.live_reads, 1)
+        done = True
+        self.assertTrue(self.directory.retire(read))
+        self.assertTrue(self.directory.reset())
+        self.assertEqual(self.page.live_reads, 0)
+
+    def test_pin_is_per_reader_and_a_replayed_receipt_cannot_free_a_new_pin(self):
+        a = self.borrow(0)
+        self.assertIsNone(self.borrow(0))
+        self.assertIsNone(self.borrow(3))
+        b = self.borrow(1)
+        self.assertEqual(self.page.live_reads, 2)
+        self.assertTrue(self.directory.retire(a))
+        c = self.borrow(0)
+        for stale in (a, replace(c)):
+            with self.assertRaises(ValueError):
+                self.directory.retire(stale)
+        self.assertEqual(self.page.live_reads, 2)
+        self.assertTrue(self.directory.retire(c))
+        self.assertTrue(self.directory.retire(b))
+        self.assertEqual(self.page.live_reads, 0)
+
+    def test_withdrawing_a_hint_does_not_release_a_worker_read(self):
+        read = self.borrow(2)
+        done = False
+        self.directory.dispatch(read, drained=lambda: done)
+        count = self.directory.withdraw_if(
+            lambda handle, end: handle is self.page and end == 8
+        )
+        self.assertEqual(count, 1)
+        self.assertIsNone(self.borrow(1))
+        self.assertFalse(self.directory.retire(read))
+        self.assertEqual(self.page.live_reads, 1)
+        done = True
+        self.assertTrue(self.directory.retire(read))
+        self.assertEqual(self.page.live_reads, 0)
+
+    def test_eviction_before_acquire_withdraws_stale_offer(self):
+        self.page.on_disk = True
+        self.assertIsNone(self.borrow(4))
+        self.assertFalse(self.directory.offers())
+        self.assertEqual(self.page.live_reads, 0)
+
+    def test_temporary_pressure_preserves_a_valid_offer_for_retry(self):
+        attempts = []
+
+        def pin(page, start, end):
+            attempts.append((start, end))
+            if len(attempts) == 1:
+                return Wait("BUSY")
+            return self.pin(page, start, end)
+
+        owner = PeerPrefixDirectory(17, pin, max_tokens=32, max_reads=1)
+        (offer,) = owner.publish(range(10), {8: self.page}, namespace_sha256="b" * 64)
+
+        def borrow(rank):
+            return owner.acquire(
+                offer, reader_rank=rank, request_id="r", local_tokens=3
+            )
+
+        self.assertIsNone(borrow(30))
+        read = borrow(30)
+        self.assertIsNone(borrow(31))
+        self.assertEqual(attempts, [(3, 8), (3, 8)])
+        self.assertTrue(owner.retire(read))
+        self.assertTrue(owner.retire(borrow(31)))
+        self.assertEqual(self.page.live_reads, 0)
+
+    def test_invalidating_during_pin_releases_the_unissued_read(self):
+        def pin(page, start, end):
+            lock = self.pin(page, start, end)
+            owner.reset()
+            return lock
+
+        owner = PeerPrefixDirectory(1, pin, max_tokens=32)
+        (offer,) = owner.publish(range(10), {8: self.page}, namespace_sha256="b" * 64)
+        read = owner.acquire(offer, reader_rank=0, request_id="r", local_tokens=0)
+        self.assertIsNone(read)
+        self.assertEqual(self.page.live_reads, 0)
+        self.assertTrue(owner.reset())
+
+    def test_only_the_owning_scheduler_can_release_a_read(self):
+        read = self.borrow(1)
+        with ThreadPoolExecutor(max_workers=1) as pool, self.assertRaises(RuntimeError):
+            pool.submit(self.directory.retire, read).result()
+        self.assertEqual(self.page.live_reads, 1)
+        self.assertTrue(self.directory.retire(read))
+
+    def test_a_delayed_worker_grant_cannot_start_after_reset(self):
+        read = self.borrow(1)
+        self.assertFalse(self.directory.reset())
+        with self.assertRaisesRegex(ValueError, "withdrawn"):
+            self.directory.dispatch(read, drained=lambda: True)
+        self.assertTrue(self.directory.retire(read))
+        self.assertEqual(self.page.live_reads, 0)
+
+    def test_hint_eviction_cannot_reclaim_a_live_source(self):
+        read = self.borrow(2)
+        self.directory.publish(
+            range(11), {6: Handle(0), 10: Handle(0)}, namespace_sha256="b" * 64
+        )
+        self.assertIsNone(self.borrow(0))
+        self.assertEqual(self.page.live_reads, 1)
+        self.assertTrue(self.directory.retire(read))
+        self.assertEqual(self.page.live_reads, 0)
+
+    def test_failed_batch_is_invisible(self):
+        with self.assertRaises(ValueError):
+            self.directory.publish(
+                range(9), {2: Handle(0), 9: Handle(0)}, namespace_sha256="b" * 64
+            )
+        self.assertEqual(self.directory.offers(), (self.offer,))
+
+    def test_receive_requires_a_fresh_complete_set_and_counts_only_the_suffix(self):
+        read = self.borrow(1)
+        recv = PeerReceive(read, {"part-1": 10, "part-2": 20})
+        with self.assertRaisesRegex(ValueError, "Stale"):
+            recv.complete("earlier attempt", "part-1", 10)
+        recv.complete(read.transfer_id, "part-2", 20)
+        with self.assertRaisesRegex(ValueError, "Unsettled"):
+            recv.finish()
+        recv.complete(read.transfer_id, "part-1", 10)
+        self.assertEqual(recv.finish(), 4)
+        with self.assertRaises(ValueError):
+            recv.finish()
+        self.directory.retire(read)
+
+    def test_cancelled_receiver_rejects_late_parts_and_cannot_release_the_source(self):
+        read = self.borrow(1)
+        recv = PeerReceive(read, {"a": 4, "b": 6})
+        recv.complete(read.transfer_id, "a", 4)
+        recv.cancel()
+        with self.assertRaises(ValueError):
+            recv.complete(read.transfer_id, "b", 6)
+        with self.assertRaises(ValueError):
+            recv.finish()
+        self.assertEqual(self.page.live_reads, 1)
+        self.assertTrue(self.directory.retire(read))
+
+    def test_bad_or_duplicate_payload_invalidates_the_attempt(self):
+        read = self.borrow(1)
+        for part, size in (("a", 10), ("b", 9), ("c", 10)):
+            recv = PeerReceive(read, {"a": 10, "b": 10})
+            recv.complete(read.transfer_id, "a", 10)
+            with self.assertRaises(ValueError):
+                recv.complete(read.transfer_id, part, size)
+            with self.assertRaises(ValueError):
+                recv.finish()
+        self.directory.retire(read)
+
+    def test_same_content_refresh_keeps_old_reads_on_their_original_page(self):
+        active = self.borrow(0)
+        new_page = Handle(0)
+        self.directory.publish(range(10), {8: new_page}, namespace_sha256="b" * 64)
+        self.assertEqual(self.directory.offers(), (self.offer,))
+        later = self.borrow(2)
+        self.assertEqual((self.page.live_reads, new_page.live_reads), (1, 1))
+        self.directory.retire(active)
+        self.assertEqual((self.page.live_reads, new_page.live_reads), (0, 1))
+        self.directory.retire(later)
+
+    def test_reader_rechecks_identity_and_coverage_before_copy(self):
+        read = self.borrow(1)
+        args = {
+            "tokens": range(10),
+            "namespace_sha256": "b" * 64,
+            "reader_rank": 1,
+            "request_id": "r",
+            "local_tokens": 4,
+            "max_tokens": 32,
+        }
+        self.assertTrue(read.matches(**args))
+        for mismatch in (
+            {"tokens": range(1, 11)},
+            {"namespace_sha256": "a" * 64},
+            {"reader_rank": 0},
+            {"request_id": "other"},
+            {"local_tokens": 0},
+        ):
+            self.assertFalse(read.matches(**(args | mismatch)))
+        self.directory.retire(read)
+        retry = self.borrow(1)
+        self.assertNotEqual(read.transfer_id, retry.transfer_id)
+        self.directory.retire(retry)
 
 
 @dataclass(eq=False)

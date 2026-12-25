@@ -69,6 +69,25 @@ class SharedRegionTest(unittest.TestCase):
         self.assertEqual(self.region.mapping[:8], b"KITEPOND")
         self.assertEqual(os.fstat(self.region.fd).st_size, mmap.PAGESIZE)
 
+    def test_peer_rejects_writable_descriptors_and_authority_endpoints(self):
+        scope = {
+            "authority_engine_id": "D-engine",
+            "authority_boot_id": "D-boot",
+            "source_rank": 2,
+            "layout_sha256": "a" * 64,
+        }
+        peer = NativeHiSparseMemfdRegion.create(mmap.PAGESIZE, **scope, peer=True)
+        self.addCleanup(peer.close)
+        for region, reader_mode in ((peer, True), (peer, False), (self.region, True)):
+            received = os.dup(region.fd)
+            with self.assertRaises(ValueError):
+                NativeHiSparseMemfdRegion.join_received_fd(
+                    region.descriptor, received, **scope, peer=reader_mode
+                )
+            with self.assertRaises(OSError):
+                os.fstat(received)
+            self.assertEqual(os.fstat(region.fd).st_ino, region.descriptor.inode)
+
     def test_stale_descriptor_rejects_and_closes_only_received_fd(self):
         received = os.dup(self.region.fd)
         stale = replace(self.region.descriptor, authority_boot_id="old-boot")

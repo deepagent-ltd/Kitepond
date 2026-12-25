@@ -6,8 +6,44 @@ import hashlib
 import json
 from dataclasses import dataclass
 
+from kitepond.core.lookup import HASH_CHUNK_TOKENS
+
+
+def native_token_view(row) -> memoryview:
+    """Expose a fenced host row as signed int32, without boxing each token."""
+    view = memoryview(row)
+    if (
+        view.ndim != 1
+        or view.format != "i"
+        or view.itemsize != 4
+        or not view.c_contiguous
+    ):
+        raise ValueError("Expected a contiguous native int32 token row")
+    return view.toreadonly()
+
 
 def digest(value):
+    if isinstance(value, memoryview):
+        # Keep the scheduler's compact JSON identity without materializing
+        # an entire long prompt as Python integers.
+        row = native_token_view(value)
+        try:
+            import msgspec
+        except ImportError:
+            msgspec = None
+        state = hashlib.sha256(b"[")
+        for start in range(0, len(row), HASH_CHUNK_TOKENS):
+            chunk = row[start : start + HASH_CHUNK_TOKENS].tolist()
+            if start:
+                state.update(b",")
+            encoded = (
+                msgspec.json.encode(chunk)
+                if msgspec is not None
+                else json.dumps(chunk, separators=(",", ":")).encode()
+            )
+            state.update(memoryview(encoded)[1:-1])
+        state.update(b"]")
+        return state.hexdigest()
     return hashlib.sha256(
         json.dumps(value, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()

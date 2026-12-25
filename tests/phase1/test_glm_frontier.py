@@ -1,14 +1,32 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+import sys
+from array import array
 from types import SimpleNamespace
 
 import pytest
+
 from kitepond.models.glm5next.frontier import (
     CPUFrontierReference,
     digest,
+    native_token_view,
     validate_native_terminal_frontier,
 )
+
+
+def test_native_token_digest_agrees_with_scheduler_without_optional_codec(monkeypatch):
+    tokens = [0, 7, 10, 123456, 2147483647] * 2049
+    row = native_token_view(array("i", tokens))
+    assert row.readonly
+    assert digest(row) == digest(tokens)
+    monkeypatch.setitem(sys.modules, "msgspec", None)
+    assert digest(row) == digest(tokens)
+    assert digest(row[:0]) == digest([])
+    with pytest.raises(ValueError):
+        digest(row[::2])
+    with pytest.raises(ValueError):
+        native_token_view(array("q", tokens))
 
 
 def _observed_terminal(*, bad_draft=False):
@@ -68,6 +86,13 @@ def test_terminal_boundary_uses_accepted_rows_and_shifted_draft_ids():
     assert target["frontier"]["independent_draft_frontier"] == 7
     assert target["latest_rows"] == [(4, digest([14])), (5, digest([15]))]
     assert draft["latest_shifted_rows"] == [(4, digest([15])), (5, digest([16]))]
+
+
+def test_native_view_preserves_target_and_draft_acceptance():
+    *evidence, tokens = _observed_terminal()
+    expected = validate_native_terminal_frontier(*evidence, tokens)
+    row = native_token_view(array("i", tokens))
+    assert validate_native_terminal_frontier(*evidence, row) == expected
 
 
 def test_valid_latest_draft_does_not_cover_invalid_previous_induction():
